@@ -62,6 +62,14 @@ jobs:
           python3 experiments/test_m2_gates.py
           for t in experiments/test_m8_*.py experiments/test_pitr_unit.py experiments/test_rpo_*.py experiments/test_sqlite_lane_*.py experiments/test_orphan_deletion.py; do
             echo "== $t"
+            case "$t" in
+              experiments/test_m8_codex_default.py|experiments/test_m8_fencing.py|experiments/test_m8_unreconciled_rollback.py|experiments/test_m8_v010_default.py|experiments/test_orphan_deletion.py)
+                if [ ! -e bin/zerofs-patched ] && [ ! -L bin/zerofs-patched ]; then
+                  echo "[SKIP] $t: requires patched ZeroFS build (not distributed in v0.1.0)"
+                  continue
+                fi
+                ;;
+            esac
             python3 "$t"
           done
 
