@@ -7,6 +7,8 @@ on:
       - fuzz/**
       - .clusterfuzzlite/**
       - lib/s3_epoch.py
+      - lib/sqlite_lane.py
+      - lib/pitr_lib.py
       - .github/workflows/clusterfuzzlite.yml
   pull_request:
   schedule:

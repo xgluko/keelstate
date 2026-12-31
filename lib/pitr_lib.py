@@ -17,6 +17,7 @@ import hmac
 import json
 import math
 import os
+from pathlib import Path
 import re
 import shutil
 import signal
@@ -330,7 +331,7 @@ def backup_and_check_sqlite(src_path: str, tmp_dir: str, rel_path: str) -> Tuple
     """Create a WAL-free atomic backup of a SQLite database and verify integrity."""
     safe_name = hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:16] + ".sqlite"
     dst_path = os.path.join(tmp_dir, safe_name)
-    src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30.0)
+    src_conn = sqlite3.connect(Path(os.path.abspath(src_path)).as_uri() + "?mode=ro", uri=True, timeout=30.0)
     dst_conn = sqlite3.connect(dst_path)
     try:
         src_conn.backup(dst_conn)
@@ -356,7 +357,7 @@ def backup_and_check_sqlite(src_path: str, tmp_dir: str, rel_path: str) -> Tuple
 
 
 def verify_restored_sqlite(path: str) -> Tuple[bool, str]:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn = sqlite3.connect(Path(os.path.abspath(path)).as_uri() + "?mode=ro", uri=True)
     try:
         res = conn.execute("PRAGMA integrity_check").fetchone()[0]
         ok = str(res).lower() == "ok"
@@ -1591,14 +1592,34 @@ class PitrStore:
 
         sqlite_verified: List[Dict[str, Any]] = []
         reconstructed_entries: List[Dict[str, Any]] = []
+        seen_out_paths: set = set()
         try:
             for fe in manifest["files"]:
                 rel = fe["path"]
-                # Prevent path traversal
-                norm = os.path.normpath(rel)
-                if norm.startswith("..") or os.path.isabs(norm):
+                # Prevent path traversal while allowing legitimate names like '..notes'.
+                # Reject raw '..' components before normalization so 'a/../report.txt'
+                # cannot alias another entry.
+                if isinstance(rel, str) and ".." in rel.replace("\\", "/").split("/"):
                     raise VerificationError(f"Unsafe path in manifest: {rel!r}")
-                out_path = os.path.join(stage_dir, norm)
+                norm = os.path.normpath(rel) if isinstance(rel, str) else ""
+                norm_parts = Path(norm).parts
+                if (
+                    not isinstance(rel, str)
+                    or not rel
+                    or "\x00" in rel
+                    or norm in ("", ".")
+                    or os.path.isabs(rel)
+                    or os.path.isabs(norm)
+                    or ".." in norm_parts
+                ):
+                    raise VerificationError(f"Unsafe path in manifest: {rel!r}")
+                stage_abs = os.path.abspath(stage_dir)
+                out_path = os.path.abspath(os.path.join(stage_abs, norm))
+                if os.path.commonpath([stage_abs, out_path]) != stage_abs or out_path == stage_abs:
+                    raise VerificationError(f"Unsafe path in manifest: {rel!r}")
+                if out_path in seen_out_paths:
+                    raise VerificationError(f"Duplicate path in manifest: {rel!r}")
+                seen_out_paths.add(out_path)
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
                 h = hashlib.sha256()

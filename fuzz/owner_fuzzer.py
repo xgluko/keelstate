@@ -35,9 +35,16 @@ def TestOneInput(data: bytes) -> None:
     except RecursionError:
         return
 
+    if not isinstance(expected, dict):
+        try:
+            store.get_owner("fuzz")
+        except s3_epoch.S3RemoteTimeoutError:
+            return
+        raise AssertionError(f"Non-object owner.json ({type(expected).__name__}) was accepted")
+
     record, etag = store.get_owner("fuzz")
     assert etag == "fuzz-etag"
-    assert type(record) is type(expected)
+    assert isinstance(record, dict)
 
 
 if __name__ == "__main__":

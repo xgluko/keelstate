@@ -611,8 +611,16 @@ def _make_epoch_store(cfg: Dict[str, Any], dataset_id: str) -> s3_epoch.EpochSto
     return s3_epoch.EpochStore(cli, base_prefix=cfg["prefix"])
 
 
+def _validate_dataset_id(dataset_id: str) -> str:
+    try:
+        return s3_epoch.EpochStore._validate_segment(dataset_id, "dataset")
+    except s3_epoch.S3ConfigError as e:
+        raise GrailError(str(e), exit_code=2, reason="invalid_dataset_id") from e
+
+
 def _state_path(cfg: Dict[str, Any], dataset_id: str) -> str:
-    return os.path.join(cfg["registry_dir"], "workspaces", dataset_id, "state.json")
+    ds = _validate_dataset_id(dataset_id)
+    return os.path.join(cfg["registry_dir"], "workspaces", ds, "state.json")
 
 
 def _count_active_mounts(cfg: Dict[str, Any], exclude_dataset: Optional[str] = None) -> int:
@@ -3325,6 +3333,9 @@ def main() -> int:
     try:
         cfg, ds = _resolve_config(args)
         _maybe_reexec_via_pp(args, cfg, ds)
+        # SEC-01: reject unsafe dataset identifiers before any command builds local or S3 paths.
+        if getattr(args, "dataset", None) is not None:
+            _validate_dataset_id(args.dataset)
         if args.cmd == "preflight":
             return cmd_preflight(args, cfg, ds)
         if args.cmd == "promote":

@@ -74,6 +74,9 @@ jobs:
             python3 "$t"
           done
 
+      - name: Security & correctness audit regression tests
+        run: python3 tests/test_security_audit_fixes.py
+
       - name: Fleet tools regression suite
         run: tests/regression/run-regression.sh --tools fleet
 

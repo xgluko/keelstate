@@ -11,7 +11,9 @@ Never logs or prints credentials.
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
+import re
 import socket
 import threading
 import time
@@ -79,6 +81,7 @@ class CapTracker:
         self._lock = threading.Lock()
         self.request_count = 0
         self.bytes_transferred = 0
+        self._read_reserved = 0
 
     def reserve(self, body_len: int) -> None:
         with self._lock:
@@ -89,9 +92,36 @@ class CapTracker:
             self.request_count += 1
             self.bytes_transferred += body_len
 
-    def add_response_bytes(self, n: int) -> None:
+    def remaining_bytes(self) -> Optional[int]:
         with self._lock:
+            if self.max_bytes is None:
+                return None
+            return max(0, self.max_bytes - self.bytes_transferred - self._read_reserved)
+
+    def claim_read_budget(self) -> Optional[int]:
+        """Reserve the currently unreserved byte budget for one in-flight response read.
+
+        Concurrent readers sharing this tracker cannot each consume the same remaining
+        budget. Returns None when no byte cap is configured.
+        """
+        with self._lock:
+            if self.max_bytes is None:
+                return None
+            claim = max(0, self.max_bytes - self.bytes_transferred - self._read_reserved)
+            self._read_reserved += claim
+            return claim
+
+    def finish_read(self, claim: Optional[int], n: int) -> bool:
+        """Release a read claim and charge the n bytes actually consumed. Returns True if over cap."""
+        with self._lock:
+            if claim is not None:
+                self._read_reserved -= claim
             self.bytes_transferred += n
+            return self.max_bytes is not None and self.bytes_transferred > self.max_bytes
+
+    def add_response_bytes(self, n: int) -> None:
+        if self.finish_read(None, n):
+            raise S3RemoteTimeoutError(f"S3 byte cap exceeded ({self.max_bytes})")
 
 
 class S3Client:
@@ -147,8 +177,6 @@ class S3Client:
         timeout_override: Optional[float] = None,
         max_attempts_override: Optional[int] = None,
     ) -> Tuple[int, Optional[str], bytes]:
-        self.cap_tracker.reserve(len(body))
-
         u = urlsplit(self.endpoint)
         host = u.netloc
         path = f"/{self.bucket}" + (f"/{key.lstrip('/')}" if key else "")
@@ -192,22 +220,13 @@ class S3Client:
             f"SignedHeaders={signed}, Signature={sig}"
         )
 
-        url = self.endpoint + path + (f"?{canon_query}" if canon_query else "")
+        url = f"{u.scheme}://{u.netloc}{canon_uri}" + (f"?{canon_query}" if canon_query else "")
         req = urllib.request.Request(
             url,
             data=body if method in ("PUT", "POST") else None,
             method=method,
             headers=headers,
         )
-        if r2_usage is not None and self.usage_registry_dir and self.usage_dataset:
-            r2_cls, sub_op = r2_usage.classify_http_op(method, key=key, query=query)
-            deltas = {r2_cls: 1}
-            if sub_op in ("put", "list", "multipart"):
-                deltas[sub_op] = 1
-            try:
-                r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas)
-            except Exception:
-                pass
         req_timeout = self.timeout if timeout_override is None else max(0.2, float(timeout_override))
         if max_attempts_override is not None:
             max_attempts = max(1, int(max_attempts_override))
@@ -215,27 +234,89 @@ class S3Client:
             max_attempts = self.max_get_attempts if method in ("GET", "HEAD") else 1
         last_err: Optional[Exception] = None
         for attempt in range(max_attempts):
+            self.cap_tracker.reserve(len(body))
+            if r2_usage is not None and self.usage_registry_dir and self.usage_dataset:
+                r2_cls, sub_op = r2_usage.classify_http_op(method, key=key, query=query)
+                deltas = {r2_cls: 1}
+                if sub_op in ("put", "list", "multipart"):
+                    deltas[sub_op] = 1
+                try:
+                    r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas)
+                except Exception:
+                    pass
             try:
                 with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                    data = resp.read()
-                    self.cap_tracker.add_response_bytes(len(data))
+                    data = self._read_capped(resp, check_length=(method != "HEAD"))
                     return resp.status, resp.headers.get("ETag"), data
             except urllib.error.HTTPError as e:
                 try:
-                    err_body = e.read()[:512]
+                    err_body = self._read_capped(e, limit=512, check_length=False)
                 except Exception:
                     err_body = b""
+                finally:
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
                 if e.code in (500, 502, 503, 504) and attempt + 1 < max_attempts:
                     time.sleep(0.25 * (3 ** attempt))
                     continue
                 return e.code, e.headers.get("ETag"), err_body
-            except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
+            except (urllib.error.URLError, http.client.HTTPException, socket.timeout, TimeoutError, OSError) as e:
                 last_err = e
                 if attempt + 1 < max_attempts:
                     time.sleep(0.25 * (3 ** attempt))
                     continue
                 raise S3RemoteTimeoutError(f"S3 network/timeout error on {method} {path}: {e}") from e
         raise S3RemoteTimeoutError(f"S3 network/timeout error on {method} {path}: {last_err}")
+
+    def _read_capped(self, resp: Any, limit: Optional[int] = None, check_length: bool = True) -> bytes:
+        """Read a response body within the byte cap and detect prematurely closed bodies.
+
+        http.client's read(amt) can return a short body without raising IncompleteRead when the
+        connection closes early, so the received length is compared with Content-Length.
+        Consumed bytes are charged to the cap tracker even when the cap is exceeded.
+        """
+        claim = self.cap_tracker.claim_read_budget()
+        chunks: List[bytes] = []
+        got = 0
+        allowed: Optional[int] = None
+        if claim is not None:
+            allowed = claim + 1  # one extra byte detects an oversized body
+        if limit is not None:
+            allowed = limit if allowed is None else min(allowed, limit)
+        try:
+            if allowed is None:
+                chunks.append(resp.read())
+            else:
+                while got < allowed:
+                    chunk = resp.read(min(65536, allowed - got))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    got += len(chunk)
+        except BaseException:
+            self.cap_tracker.finish_read(claim, sum(len(c) for c in chunks))
+            raise
+        data = b"".join(chunks)
+        over = self.cap_tracker.finish_read(claim, len(data))
+        if check_length:
+            raw_len = None
+            try:
+                raw_len = resp.headers.get("Content-Length")
+            except Exception:
+                raw_len = None
+            if raw_len is not None:
+                try:
+                    expected = int(raw_len)
+                except (TypeError, ValueError):
+                    expected = None
+                stopped_at_limit = allowed is not None and len(data) >= allowed
+                if expected is not None and len(data) < expected and not stopped_at_limit:
+                    raise http.client.IncompleteRead(data, expected - len(data))
+        if over or (claim is not None and len(data) > claim):
+            raise S3RemoteTimeoutError(f"S3 byte cap exceeded ({self.cap_tracker.max_bytes})")
+        return data
 
     def check_bucket_access(self, prefix: Optional[str] = None) -> bool:
         """Verify bucket exists and credentials can list (ListObjectsV2 max-keys=1, optionally scoped to prefix)."""
@@ -252,20 +333,44 @@ class S3Client:
         raise S3RemoteTimeoutError(f"S3 bucket check failed (HTTP {st}): {body.decode(errors='replace')[:200]}")
 
     def list_keys(self, prefix: str, max_keys: int = 100) -> List[str]:
-        """List object keys under prefix via ListObjectsV2."""
-        q = {"list-type": "2", "prefix": prefix.lstrip("/"), "max-keys": str(max_keys)}
-        st, _, body = self.request("GET", "", query=q)
-        if not (200 <= st < 300):
-            raise S3RemoteTimeoutError(f"S3 list_keys failed (HTTP {st}): {body.decode(errors='replace')[:200]}")
+        """List object keys under prefix via paginated ListObjectsV2.
+
+        If max_keys > 0, returns at most max_keys keys (following continuation tokens
+        across pages if needed). If max_keys <= 0, returns all keys under prefix.
+        """
         keys: List[str] = []
-        try:
-            root = ET.fromstring(body)
-            for elem in root.iter():
-                if elem.tag.endswith("Key") and elem.text:
-                    keys.append(elem.text)
-        except Exception as e:
-            raise S3RemoteTimeoutError(f"Failed to parse ListObjectsV2 XML: {e}") from e
-        return keys
+        token: Optional[str] = None
+        seen_tokens = set()
+        page_limit = 1000 if max_keys <= 0 else min(1000, max_keys)
+        while True:
+            q: Dict[str, str] = {"list-type": "2", "prefix": prefix.lstrip("/"), "max-keys": str(page_limit)}
+            if token:
+                q["continuation-token"] = token
+            st, _, body = self.request("GET", "", query=q)
+            if not (200 <= st < 300):
+                raise S3RemoteTimeoutError(f"S3 list_keys failed (HTTP {st}): {body.decode(errors='replace')[:200]}")
+            truncated = False
+            next_token: Optional[str] = None
+            try:
+                root = ET.fromstring(body)
+                for elem in root.iter():
+                    tag = elem.tag.rsplit("}", 1)[-1]
+                    if tag == "Key" and elem.text:
+                        keys.append(elem.text)
+                        if max_keys > 0 and len(keys) >= max_keys:
+                            return keys[:max_keys]
+                    elif tag == "IsTruncated" and elem.text:
+                        truncated = elem.text.strip().lower() == "true"
+                    elif tag == "NextContinuationToken" and elem.text:
+                        next_token = elem.text.strip()
+            except Exception as e:
+                raise S3RemoteTimeoutError(f"Failed to parse ListObjectsV2 XML: {e}") from e
+            if not truncated:
+                return keys
+            if not next_token or next_token in seen_tokens:
+                raise S3RemoteTimeoutError("ListObjectsV2 pagination did not advance")
+            seen_tokens.add(next_token)
+            token = next_token
 
 
 _RESERVED_OWNER_FIELDS = frozenset({
@@ -328,16 +433,27 @@ class EpochStore:
             except Exception:
                 pass
 
+    @staticmethod
+    def _validate_segment(name: str, label: str) -> str:
+        if not isinstance(name, str) or not name or name in (".", ".."):
+            raise S3ConfigError(f"Invalid {label}: {name!r}")
+        # Same single-path-component policy as pitr_lib.validate_dataset_id: any character
+        # except '/', '\\', NUL and control characters; '.' and '..' are rejected above.
+        if len(name) > 255 or "/" in name or "\\" in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise S3ConfigError(f"Invalid {label} (must be one path component, max 255 chars): {name!r}")
+        return name
+
     def owner_key(self, dataset: str) -> str:
-        ds = dataset.strip("/")
+        ds = self._validate_segment(dataset, "dataset")
         if self.base_prefix:
             return f"{self.base_prefix}/_grail_meta/{ds}/owner.json"
         return f"_grail_meta/{ds}/owner.json"
 
     def usage_prefix(self, month: str) -> str:
+        m = self._validate_segment(month, "month")
         if self.base_prefix:
-            return f"{self.base_prefix}/_grail_meta/_usage/{month}/"
-        return f"_grail_meta/_usage/{month}/"
+            return f"{self.base_prefix}/_grail_meta/_usage/{m}/"
+        return f"_grail_meta/_usage/{m}/"
 
     def usage_key(self, month: str, host_id: str) -> str:
         safe_host = "".join(c if c.isalnum() or c in "._-" else "_" for c in host_id)
@@ -369,6 +485,10 @@ class EpochStore:
             rec = json.loads(body.decode("utf-8"))
         except Exception as e:
             raise S3RemoteTimeoutError(f"Corrupted owner record JSON for '{dataset}': {e}") from e
+        if not isinstance(rec, dict):
+            raise S3RemoteTimeoutError(
+                f"Corrupted owner record JSON for '{dataset}': expected JSON object, got {type(rec).__name__}"
+            )
         etag_clean = (etag or "").strip('"') if etag else None
         return rec, etag_clean
 
@@ -484,9 +604,9 @@ class EpochStore:
             return new_rec, (new_etag or "").strip('"') if new_etag else None
 
         cur_epoch = int(cur.get("epoch", 0))
+        if promote_id and cur.get("promote_id") == pid:
+            return cur, etag
         if expect_epoch is not None and expect_epoch != cur_epoch:
-            if promote_id and cur.get("promote_id") == pid:
-                return cur, etag
             raise EpochConflictError(
                 f"Epoch mismatch for '{dataset}': expected {expect_epoch}, actual {cur_epoch} "
                 f"(owner={cur.get('owner')})"
@@ -722,7 +842,7 @@ class EpochStore:
 
     def aggregate_month_usage(self, month: str) -> Dict[str, Any]:
         """Aggregate monthly usage across all hosts that published snapshots to S3."""
-        keys = self.client.list_keys(self.usage_prefix(month), max_keys=100)
+        keys = self.client.list_keys(self.usage_prefix(month), max_keys=0)
         fleet_total = {"class_a": 0, "put": 0, "list": 0, "multipart": 0, "class_b": 0, "delete": 0}
         by_host: Dict[str, Any] = {}
         for k in keys:
