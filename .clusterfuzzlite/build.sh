@@ -1,5 +1,7 @@
 #!/bin/bash -eu
 cd "$SRC/keelstate"
+# pitr_lib imports cryptography (AESGCM); install the same hash-pinned versions CI uses.
+python3 -m pip install --require-hashes -r .github/locks/ci.txt
 
 build_target() {
   local name="$1"
