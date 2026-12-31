@@ -1,0 +1,3122 @@
+{
+  "timestamp_utc": "2026-12-26T17:08:47Z",
+  "status": "WARN",
+  "logical_live_mib": 384,
+  "initial_s3_mib": 387.69,
+  "peak_s3_mib_with_2cp": 1161.19,
+  "checkpoints_held_15s_mib": 1161.19,
+  "final_s3_mib_after_gc": 1161.19,
+  "reclaimed_mib": 0.0,
+  "reclaimed_pct_of_dead": 0.0,
+  "objects_peak": 109,
+  "objects_after_gc": 109,
+  "first_reclaim_drop_s": null,
+  "full_reclaim_s": null,
+  "post_gc_integrity_ok": true,
+  "total_elapsed_s": 450.3,
+  "reclaim_log_count": 10,
+  "reclaim_log_sample": [
+    "2026-12-26T17:01:17.804745Z  INFO zerofs::fs::store::extent::reclaim::driver: Starting activity-driven segment reclamation task (4 concurrent repack job(s), 256 MiB/job nominal gather budget, 5s activity coalescing)",
+    "2026-12-26T17:01:17.805989Z DEBUG zerofs::fs::store::extent::reclaim::cycle: segment reclamation: durable barrier done (sealed + flushed), scanning counters",
+    "2026-12-26T17:01:17.807123Z DEBUG zerofs::fs::store::extent::reclaim::cycle: segment reclamation: counter scan done, 0 segments (0 dead, 0 repack candidates)",
+    "2026-12-26T17:01:17.807146Z  INFO zerofs::fs::store::extent::reclaim::cycle: segment reclamation: 0 segments, 0 B appended (0 B live, ~0 B reclaimable, 0% dead); idle",
+    "2026-12-26T17:01:17.823298Z  INFO zerofs::fs::store::extent::reclaim::cycle: orphan sweep: scanned 0 segment objects, reclaimed 0 orphan(s)",
+    "2026-12-26T17:01:22.946397Z DEBUG zerofs::fs::store::extent::reclaim::cycle: segment reclamation: durable barrier done (sealed + flushed), scanning counters",
+    "2026-12-26T17:01:22.948237Z  INFO zerofs::fs::store::extent::reclaim::cycle: segment reclamation: paused by persistent checkpoint",
+    "2026-12-26T17:02:22.949398Z DEBUG zerofs::fs::store::extent::reclaim::cycle: segment reclamation: durable barrier done (sealed + flushed), scanning counters",
+    "2026-12-26T17:02:22.952262Z DEBUG zerofs::fs::store::extent::reclaim::cycle: segment reclamation: counter scan done, 18 segments (12 dead, 0 repack candidates)",
+    "2026-12-26T17:02:22.952323Z  INFO zerofs::fs::store::extent::reclaim::cycle: segment reclamation: 18 segments, 1.1 GiB appended (384.7 MiB live, ~775.5 MiB reclaimable, 66% dead); deleted 0 dead (~0 B), repacked 0 of 0 candidates in 0 job(s) (0 frames), 12 pending deletion (~773.5 MiB)"
+  ],
+  "timeline": [
+    {
+      "t_s": 0.4,
+      "phase": "0_empty",
+      "note": "",
+      "total_mib": 0.0,
+      "total_objects": 11,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.0,
+          "count": 1
+        },
+        "compactions": {
+          "mib": 0.0,
+          "count": 3
+        },
+        "manifest": {
+          "mib": 0.0,
+          "count": 4
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.55
+    },
+    {
+      "t_s": 4.1,
+      "phase": "1_initial_384m",
+      "note": "",
+      "total_mib": 387.69,
+      "total_objects": 35,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.15,
+          "count": 13
+        },
+        "compactions": {
+          "mib": 0.0,
+          "count": 3
+        },
+        "manifest": {
+          "mib": 0.01,
+          "count": 10
+        },
+        "segments": {
+          "mib": 387.52,
+          "count": 6
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.09
+    },
+    {
+      "t_s": 7.9,
+      "phase": "2a_after_cp1_overwrite",
+      "note": "",
+      "total_mib": 774.06,
+      "total_objects": 68,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.44,
+          "count": 28
+        },
+        "compactions": {
+          "mib": 0.0,
+          "count": 8
+        },
+        "manifest": {
+          "mib": 0.04,
+          "count": 17
+        },
+        "segments": {
+          "mib": 773.57,
+          "count": 12
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 11.87
+    },
+    {
+      "t_s": 13.8,
+      "phase": "2b_after_cp2_overwrite",
+      "note": "",
+      "total_mib": 1161.18,
+      "total_objects": 104,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 14
+        },
+        "manifest": {
+          "mib": 0.1,
+          "count": 26
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 11.45
+    },
+    {
+      "t_s": 28.8,
+      "phase": "2c_checkpoints_held_15s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 107,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 28
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.08
+    },
+    {
+      "t_s": 28.9,
+      "phase": "3_after_cp_delete",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.07
+    },
+    {
+      "t_s": 33.9,
+      "phase": "3_gc_poll_5s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 38.9,
+      "phase": "3_gc_poll_10s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 43.9,
+      "phase": "3_gc_poll_15s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 48.9,
+      "phase": "3_gc_poll_20s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 53.9,
+      "phase": "3_gc_poll_25s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 58.9,
+      "phase": "3_gc_poll_30s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 63.9,
+      "phase": "3_gc_poll_35s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 68.9,
+      "phase": "3_gc_poll_40s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 73.9,
+      "phase": "3_gc_poll_45s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 78.9,
+      "phase": "3_gc_poll_50s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 83.9,
+      "phase": "3_gc_poll_55s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 88.9,
+      "phase": "3_gc_poll_60s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 93.9,
+      "phase": "3_gc_poll_65s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 98.9,
+      "phase": "3_gc_poll_70s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 103.9,
+      "phase": "3_gc_poll_75s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 108.9,
+      "phase": "3_gc_poll_80s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 113.9,
+      "phase": "3_gc_poll_85s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.1
+    },
+    {
+      "t_s": 118.9,
+      "phase": "3_gc_poll_90s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.43
+    },
+    {
+      "t_s": 123.9,
+      "phase": "3_gc_poll_95s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.43
+    },
+    {
+      "t_s": 128.9,
+      "phase": "3_gc_poll_100s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.44
+    },
+    {
+      "t_s": 133.9,
+      "phase": "3_gc_poll_105s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.44
+    },
+    {
+      "t_s": 138.9,
+      "phase": "3_gc_poll_110s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.38
+    },
+    {
+      "t_s": 143.9,
+      "phase": "3_gc_poll_115s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 148.9,
+      "phase": "3_gc_poll_120s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 153.9,
+      "phase": "3_gc_poll_125s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 158.9,
+      "phase": "3_gc_poll_130s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 163.9,
+      "phase": "3_gc_poll_135s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 168.9,
+      "phase": "3_gc_poll_140s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 173.9,
+      "phase": "3_gc_poll_145s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 178.9,
+      "phase": "3_gc_poll_150s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 183.9,
+      "phase": "3_gc_poll_155s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 188.9,
+      "phase": "3_gc_poll_160s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 193.9,
+      "phase": "3_gc_poll_165s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.12
+    },
+    {
+      "t_s": 198.9,
+      "phase": "3_gc_poll_170s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 203.9,
+      "phase": "3_gc_poll_175s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 208.9,
+      "phase": "3_gc_poll_180s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 213.9,
+      "phase": "3_gc_poll_185s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 218.9,
+      "phase": "3_gc_poll_190s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 223.9,
+      "phase": "3_gc_poll_195s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 228.9,
+      "phase": "3_gc_poll_200s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 233.9,
+      "phase": "3_gc_poll_205s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.45
+    },
+    {
+      "t_s": 238.9,
+      "phase": "3_gc_poll_210s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.44
+    },
+    {
+      "t_s": 243.9,
+      "phase": "3_gc_poll_215s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.45
+    },
+    {
+      "t_s": 248.9,
+      "phase": "3_gc_poll_220s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.45
+    },
+    {
+      "t_s": 253.9,
+      "phase": "3_gc_poll_225s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.45
+    },
+    {
+      "t_s": 258.9,
+      "phase": "3_gc_poll_230s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 263.9,
+      "phase": "3_gc_poll_235s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.48
+    },
+    {
+      "t_s": 268.9,
+      "phase": "3_gc_poll_240s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.32
+    },
+    {
+      "t_s": 273.9,
+      "phase": "3_gc_poll_245s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.11
+    },
+    {
+      "t_s": 278.9,
+      "phase": "3_gc_poll_250s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 284.0,
+      "phase": "3_gc_poll_255s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.14
+    },
+    {
+      "t_s": 289.0,
+      "phase": "3_gc_poll_260s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.14
+    },
+    {
+      "t_s": 294.0,
+      "phase": "3_gc_poll_265s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 299.0,
+      "phase": "3_gc_poll_270s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.14
+    },
+    {
+      "t_s": 304.0,
+      "phase": "3_gc_poll_275s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 309.0,
+      "phase": "3_gc_poll_280s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.14
+    },
+    {
+      "t_s": 314.0,
+      "phase": "3_gc_poll_285s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.14
+    },
+    {
+      "t_s": 319.0,
+      "phase": "3_gc_poll_290s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 324.0,
+      "phase": "3_gc_poll_295s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.14
+    },
+    {
+      "t_s": 329.0,
+      "phase": "3_gc_poll_300s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 334.0,
+      "phase": "3_gc_poll_305s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 339.0,
+      "phase": "3_gc_poll_310s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.14
+    },
+    {
+      "t_s": 344.0,
+      "phase": "3_gc_poll_315s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 349.0,
+      "phase": "3_gc_poll_320s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 354.0,
+      "phase": "3_gc_poll_325s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 359.0,
+      "phase": "3_gc_poll_330s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 364.0,
+      "phase": "3_gc_poll_335s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.13
+    },
+    {
+      "t_s": 369.0,
+      "phase": "3_gc_poll_340s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.48
+    },
+    {
+      "t_s": 374.0,
+      "phase": "3_gc_poll_345s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 379.0,
+      "phase": "3_gc_poll_350s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.47
+    },
+    {
+      "t_s": 384.0,
+      "phase": "3_gc_poll_355s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.48
+    },
+    {
+      "t_s": 389.0,
+      "phase": "3_gc_poll_360s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.48
+    },
+    {
+      "t_s": 394.0,
+      "phase": "3_gc_poll_365s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.43
+    },
+    {
+      "t_s": 399.0,
+      "phase": "3_gc_poll_370s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.24
+    },
+    {
+      "t_s": 404.0,
+      "phase": "3_gc_poll_375s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.16
+    },
+    {
+      "t_s": 409.0,
+      "phase": "3_gc_poll_380s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.17
+    },
+    {
+      "t_s": 414.0,
+      "phase": "3_gc_poll_385s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.18
+    },
+    {
+      "t_s": 419.0,
+      "phase": "3_gc_poll_390s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.18
+    },
+    {
+      "t_s": 424.0,
+      "phase": "3_gc_poll_395s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.18
+    },
+    {
+      "t_s": 429.0,
+      "phase": "3_gc_poll_400s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.18
+    },
+    {
+      "t_s": 434.0,
+      "phase": "3_gc_poll_405s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.18
+    },
+    {
+      "t_s": 439.0,
+      "phase": "3_gc_poll_410s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.19
+    },
+    {
+      "t_s": 444.0,
+      "phase": "3_gc_poll_415s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.19
+    },
+    {
+      "t_s": 449.0,
+      "phase": "3_gc_poll_420s",
+      "note": "",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.19
+    },
+    {
+      "t_s": 450.3,
+      "phase": "4_post_gc_final",
+      "note": "integrity_ok=True",
+      "total_mib": 1161.19,
+      "total_objects": 109,
+      "by_prefix": {
+        "_root": {
+          "mib": 0.0,
+          "count": 2
+        },
+        "compacted": {
+          "mib": 0.72,
+          "count": 43
+        },
+        "compactions": {
+          "mib": 0.01,
+          "count": 15
+        },
+        "manifest": {
+          "mib": 0.11,
+          "count": 30
+        },
+        "segments": {
+          "mib": 1160.34,
+          "count": 18
+        },
+        "wal": {
+          "mib": 0.0,
+          "count": 1
+        }
+      },
+      "mem_avail_gib": 12.19
+    }
+  ]
+}

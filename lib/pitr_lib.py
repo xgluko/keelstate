@@ -1,0 +1,2071 @@
+#!/usr/bin/env python3
+"""Keelstate Point-in-Time Recovery (PITR) library.
+
+Implements a ZFS-inspired single-key CAS-fenced Uberblock Ring backed by
+immutable, zlib-compressed, AES-256-GCM encrypted CoW delta packfiles (.kpack).
+
+Zero dependency on ZeroFS checkpoints (keeps active_checkpoints == 0 so ZeroFS
+v2.3.7 segment deletion and repacking remain 100% unblocked).
+"""
+
+from __future__ import annotations
+
+import datetime
+import fcntl
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import stat
+import struct
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+import zlib
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+# ---------------- Constants & Exceptions ----------------
+
+SCHEMA_VERSION = 1
+KPACK_MAGIC = b"KPCK\x01"
+KPACK_END = b"KEND"
+COMP_ZLIB = 1
+FLAG_ENCRYPTED_AES256GCM = 1
+TRAILER_FMT = ">QQQI12s4s"
+TRAILER_SIZE = struct.calcsize(TRAILER_FMT)  # 40 bytes
+CHUNK_HDR_FMT = ">II32s"
+CHUNK_HDR_SIZE = struct.calcsize(CHUNK_HDR_FMT)  # 40 bytes
+NONCE_SIZE = 12
+DEFAULT_CHUNK_SIZE = 65536  # 64 KiB for non-SQLite files
+SQLITE_MAGIC = b"SQLite format 3\x00"
+DEFAULT_MAX_RING_ENTRIES = 512
+
+DEFAULT_EXCLUDE_DIRS = frozenset({
+    "__pycache__",
+    ".venv",
+    "node_modules",
+    ".grail-rollback",
+})
+DEFAULT_EXCLUDE_EXTS = frozenset({".tmp", ".pyc"})
+DEFAULT_EXCLUDE_NAMES = frozenset({".DS_Store"})
+
+
+class PitrError(RuntimeError):
+    exit_code: int = 1
+
+
+class SelectorError(PitrError):
+    exit_code: int = 2
+
+
+class VerificationError(PitrError):
+    exit_code: int = 3
+
+
+class EpochFencedError(PitrError):
+    exit_code: int = 4
+
+
+class RingConflictError(PitrError):
+    exit_code: int = 4
+
+
+class PromoteTerminatedError(BaseException):
+    """SIGTERM during restore --promote; handled like an interrupt."""
+
+
+class PromoteOutcomeUnknownError(PitrError):
+    """restore --promote: the forward ring CAS outcome could not be determined (e.g. lost response and
+    the ring could not be re-read). Neither the restored target nor the pre-restore backup is deleted."""
+
+    exit_code = 5
+
+
+class RingCorruptError(PitrError):
+    """ring.json failed integrity verification; writers (snapshot / restore --promote) refuse to
+    rewrite it, because rewriting would recompute the envelope checksum and hide the damage."""
+
+    exit_code = 6
+
+
+class UnsafeGraceError(PitrError):
+    exit_code = 2
+
+
+class InvalidDatasetError(PitrError):
+    exit_code = 2
+
+
+MIN_PRUNE_GRACE_SECS = 600.0
+# A pending-publication marker older than this is treated as abandoned (writer crashed) and removed.
+PENDING_MARKER_TTL_SECS = 86400.0
+_DATASET_RE = re.compile(r"^[^/\\\\\x00-]{1,255}$")
+_MARKER_NAME_RE = re.compile(r"^[0-9a-f]{16}\.json$")
+_PACK_NAME_RE = re.compile(r"^[^/]+/[^/]+\.kpack$")
+
+
+def validate_dataset_id(dataset: str) -> str:
+    """R-07: a dataset id is a single path component, so dataset namespaces never nest."""
+    if (
+        not isinstance(dataset, str)
+        or not _DATASET_RE.fullmatch(dataset)
+        or dataset in (".", "..")
+    ):
+        raise InvalidDatasetError(
+            f"Invalid dataset id {dataset!r}: use one path component matching [A-Za-z0-9][A-Za-z0-9._-]{{0,127}} "
+            "(no '/', no '..')"
+        )
+    return dataset
+
+
+class GCAbortError(PitrError):
+    exit_code: int = 5
+
+
+# ---------------- Utilities ----------------
+
+def now_utc() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def format_rfc3339(dt: Optional[datetime.datetime] = None) -> str:
+    d = dt or now_utc()
+    return d.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_rfc3339(s: str) -> datetime.datetime:
+    s = s.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def parse_duration_secs(spec: str) -> float:
+    m = re.fullmatch(r"([+-]?)(\d+(?:\.\d+)?)([smhdw])", spec.strip().lower())
+    if not m:
+        raise SelectorError(f"Invalid duration: {spec!r}")
+    sign = -1.0 if m.group(1) == "-" else 1.0
+    val = float(m.group(2))
+    unit = m.group(3)
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+    return sign * val * mult
+
+
+def canonical_json_bytes(obj: Dict[str, Any], omit_sha256: bool = True) -> bytes:
+    if omit_sha256 and "sha256" in obj:
+        obj = {k: v for k, v in obj.items() if k != "sha256"}
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def compute_canonical_sha256(obj: Dict[str, Any]) -> str:
+    return hashlib.sha256(canonical_json_bytes(obj, omit_sha256=True)).hexdigest()
+
+
+def verify_canonical_sha256(obj: Dict[str, Any]) -> bool:
+    expected = obj.get("sha256")
+    if not isinstance(expected, str) or len(expected) != 64:
+        return False
+    return hmac.compare_digest(expected, compute_canonical_sha256(obj))
+
+
+def derive_pitr_key(master_key: str, dataset: str) -> bytes:
+    """Derive 32-byte AES-256-GCM key per dataset from GRAIL_MASTER_KEY."""
+    return hmac.new(
+        master_key.encode("utf-8"),
+        f"keelstate-pitr-v1:{dataset}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+
+
+def compute_merkle_root(file_entries: List[Dict[str, Any]]) -> str:
+    """Canonical SHA-256 Merkle root over sorted (path, mode, file_sha256)."""
+    leaves: List[bytes] = []
+    for fe in sorted(file_entries, key=lambda x: x["path"]):
+        leaf_in = (
+            b"F\x00"
+            + fe["path"].encode("utf-8")
+            + b"\x00"
+            + str(int(fe["mode"]) & 0o777).encode("ascii")
+            + b"\x00"
+            + fe["sha256"].encode("ascii")
+        )
+        leaves.append(hashlib.sha256(leaf_in).hexdigest().encode("ascii"))
+    return hashlib.sha256(b"T\x00" + b"\n".join(leaves)).hexdigest()
+
+
+def _encrypt_blob(key: bytes, plaintext: bytes, aad: bytes) -> bytes:
+    nonce = os.urandom(NONCE_SIZE)
+    ct = AESGCM(key).encrypt(nonce, plaintext, aad)
+    return nonce + ct
+
+
+def _decrypt_blob(key: bytes, blob: bytes, aad: bytes) -> bytes:
+    if len(blob) < NONCE_SIZE + 16:
+        raise VerificationError("Encrypted blob truncated")
+    nonce, ct = blob[:NONCE_SIZE], blob[NONCE_SIZE:]
+    try:
+        return AESGCM(key).decrypt(nonce, ct, aad)
+    except Exception as e:
+        raise VerificationError(f"AES-256-GCM authentication failed: {e}") from e
+
+
+# ---------------- Metered S3 Adapter ----------------
+
+class MeteredS3:
+    """Thin wrapper over s3_epoch.S3Client adding Range-GET, paginated list-with-meta, and op metering."""
+
+    def __init__(self, client: Any) -> None:
+        self.client = client
+        self.class_a = 0
+        self.class_b = 0
+        self.deletes = 0
+        self.bytes_up = 0
+        self.bytes_down = 0
+
+    def reset_metrics(self) -> None:
+        self.class_a = self.class_b = self.deletes = self.bytes_up = self.bytes_down = 0
+
+    def metrics(self) -> Dict[str, int]:
+        return {
+            "class_a": self.class_a,
+            "class_b": self.class_b,
+            "deletes": self.deletes,
+            "bytes_up": self.bytes_up,
+            "bytes_down": self.bytes_down,
+        }
+
+    def get(self, key: str, byte_range: Optional[Tuple[int, int]] = None) -> Tuple[int, Optional[str], bytes]:
+        headers = {}
+        if byte_range is not None:
+            headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+        self.class_b += 1
+        st, etag, data = self.client.request("GET", key, extra_headers=headers or None)
+        self.bytes_down += len(data)
+        return st, etag, data
+
+    def put(
+        self,
+        key: str,
+        body: bytes,
+        if_match: Optional[str] = None,
+        if_none_match: Optional[str] = None,
+        content_type: str = "application/octet-stream",
+    ) -> Tuple[int, Optional[str], bytes]:
+        headers = {"Content-Type": content_type}
+        if if_match is not None:
+            headers["If-Match"] = if_match
+        if if_none_match is not None:
+            headers["If-None-Match"] = if_none_match
+        self.class_a += 1
+        self.bytes_up += len(body)
+        return self.client.request("PUT", key, body=body, extra_headers=headers)
+
+    def delete(self, key: str) -> int:
+        self.deletes += 1
+        st, _, _ = self.client.request("DELETE", key)
+        return st
+
+    def list_objects_meta(self, prefix: str) -> List[Dict[str, Any]]:
+        """Paginated ListObjectsV2 returning [{key, size, last_modified, etag}]."""
+        results: List[Dict[str, Any]] = []
+        token: Optional[str] = None
+        while True:
+            q: Dict[str, str] = {"list-type": "2", "prefix": prefix.lstrip("/"), "max-keys": "1000"}
+            if token:
+                q["continuation-token"] = token
+            self.class_a += 1
+            st, _, body = self.client.request("GET", "", query=q)
+            self.bytes_down += len(body)
+            if not (200 <= st < 300):
+                raise PitrError(f"ListObjectsV2 failed (HTTP {st}): {body.decode(errors='replace')[:200]}")
+            root = ET.fromstring(body)
+            ns = ""
+            if root.tag.startswith("{"):
+                ns = root.tag.split("}")[0] + "}"
+            for item in root.findall(f"{ns}Contents"):
+                k_el = item.find(f"{ns}Key")
+                s_el = item.find(f"{ns}Size")
+                lm_el = item.find(f"{ns}LastModified")
+                et_el = item.find(f"{ns}ETag")
+                if k_el is not None and k_el.text:
+                    lm = parse_rfc3339(lm_el.text) if (lm_el is not None and lm_el.text) else now_utc()
+                    results.append({
+                        "key": k_el.text,
+                        "size": int(s_el.text) if (s_el is not None and s_el.text) else 0,
+                        "last_modified": lm,
+                        "etag": et_el.text if et_el is not None else None,
+                    })
+            trunc = root.find(f"{ns}IsTruncated")
+            if trunc is not None and (trunc.text or "").lower() == "true":
+                nxt = root.find(f"{ns}NextContinuationToken")
+                token = nxt.text if nxt is not None else None
+                if not token:
+                    break
+            else:
+                break
+        return results
+
+
+# ---------------- SQLite Detection & Safe Backup ----------------
+
+def is_sqlite_file(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(16) == SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+def backup_and_check_sqlite(src_path: str, tmp_dir: str, rel_path: str) -> Tuple[str, Dict[str, Any]]:
+    """Create a WAL-free atomic backup of a SQLite database and verify integrity."""
+    safe_name = hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:16] + ".sqlite"
+    dst_path = os.path.join(tmp_dir, safe_name)
+    src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30.0)
+    dst_conn = sqlite3.connect(dst_path)
+    try:
+        src_conn.backup(dst_conn)
+        dst_conn.commit()
+        cur = dst_conn.cursor()
+        page_size = int(cur.execute("PRAGMA page_size").fetchone()[0])
+        page_count = int(cur.execute("PRAGMA page_count").fetchone()[0])
+        chk = cur.execute("PRAGMA quick_check").fetchone()[0]
+        if str(chk).lower() != "ok":
+            raise VerificationError(f"SQLite quick_check failed for {rel_path}: {chk}")
+    finally:
+        dst_conn.close()
+        src_conn.close()
+    return dst_path, {
+        "path_sha256": hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:16],
+        "method": "sqlite3_backup",
+        "check_mode": "quick_check",
+        "status": "ok",
+        "page_size": page_size,
+        "pages_total": page_count,
+        "pages_changed": 0,  # filled during chunking
+    }
+
+
+def verify_restored_sqlite(path: str) -> Tuple[bool, str]:
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        res = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        ok = str(res).lower() == "ok"
+        return ok, str(res)
+    finally:
+        conn.close()
+
+
+# ---------------- .kpack Reader / Writer ----------------
+
+def encode_manifest(key: bytes, manifest: Dict[str, Any]) -> bytes:
+    raw = canonical_json_bytes(manifest, omit_sha256=False)
+    comp = zlib.compress(raw, level=6)
+    return _encrypt_blob(key, comp, b"KPCK-MANIFEST-V1")
+
+
+def decode_manifest(key: bytes, blob: bytes) -> Dict[str, Any]:
+    comp = _decrypt_blob(key, blob, b"KPCK-MANIFEST-V1")
+    raw = zlib.decompress(comp)
+    return json.loads(raw.decode("utf-8"))
+
+
+def build_kpack(
+    key: bytes,
+    new_chunks: List[Tuple[str, bytes]],  # [(chunk_sha256_hex, raw_bytes)]
+    manifest: Dict[str, Any],
+    uberblock_builder: Callable[[int, int, int], Dict[str, Any]],
+) -> Tuple[bytes, Dict[str, Any], Dict[str, Tuple[int, int, int]]]:
+    """Assemble an encrypted .kpack binary blob.
+
+    Returns (pack_bytes, finalized_uberblock, chunk_loc_map) where
+    chunk_loc_map[sha256_hex] = (offset_in_pack, raw_len, payload_len).
+    """
+    buf = bytearray()
+    buf.extend(KPACK_MAGIC)
+    buf.extend(struct.pack(">BH", COMP_ZLIB, FLAG_ENCRYPTED_AES256GCM))
+
+    chunk_locs: Dict[str, Tuple[int, int, int]] = {}
+    for ch_sha, raw in new_chunks:
+        off = len(buf)
+        comp = zlib.compress(raw, level=6)
+        enc = _encrypt_blob(key, comp, bytes.fromhex(ch_sha))
+        buf.extend(struct.pack(CHUNK_HDR_FMT, len(raw), len(enc), bytes.fromhex(ch_sha)))
+        buf.extend(enc)
+        chunk_locs[ch_sha] = (off, len(raw), len(enc))
+
+    # Populate chunk offsets in manifest for chunks stored in this pack (pack_idx == current_pack_idx)
+    cur_idx = len(manifest["referenced_packs"]) - 1
+    for fe in manifest["files"]:
+        for c in fe["chunks"]:
+            if c[1] == cur_idx and c[2] < 0:
+                off, rlen, plen = chunk_locs[c[0]]
+                c[2] = off
+                c[3] = rlen
+                c[4] = plen
+
+    manifest_off = len(buf)
+    enc_manifest = encode_manifest(key, manifest)
+    manifest_len = len(enc_manifest)
+    buf.extend(enc_manifest)
+
+    uber_off = len(buf)
+    # delta_bytes = total pack size (computed after uberblock + trailer)
+    ub = uberblock_builder(manifest_off, manifest_len, 0)
+    ub_bytes = canonical_json_bytes(ub, omit_sha256=False)
+    # Re-finalize delta_bytes accurately (fixed width not needed; recompute once)
+    total_est = uber_off + len(ub_bytes) + TRAILER_SIZE
+    ub = uberblock_builder(manifest_off, manifest_len, total_est)
+    ub_bytes = canonical_json_bytes(ub, omit_sha256=False)
+    if uber_off + len(ub_bytes) + TRAILER_SIZE != total_est:
+        ub = uberblock_builder(manifest_off, manifest_len, uber_off + len(ub_bytes) + TRAILER_SIZE)
+        ub_bytes = canonical_json_bytes(ub, omit_sha256=False)
+    uber_len = len(ub_bytes)
+    buf.extend(ub_bytes)
+
+    digest12 = hashlib.sha256(bytes(buf)).digest()[:12]
+    buf.extend(struct.pack(TRAILER_FMT, manifest_off, manifest_len, uber_off, uber_len, digest12, KPACK_END))
+    return bytes(buf), ub, chunk_locs
+
+
+def parse_kpack_trailer(tail_bytes: bytes) -> Tuple[int, int, int, int, bytes]:
+    if len(tail_bytes) < TRAILER_SIZE:
+        raise VerificationError("Pack trailer truncated")
+    t = tail_bytes[-TRAILER_SIZE:]
+    m_off, m_len, u_off, u_len, dig12, magic = struct.unpack(TRAILER_FMT, t)
+    if magic != KPACK_END:
+        raise VerificationError(f"Bad pack trailer magic: {magic!r}")
+    return m_off, m_len, u_off, u_len, dig12
+
+
+def read_chunk_from_pack_bytes(key: bytes, pack_bytes: bytes, offset: int, expected_sha256: str) -> bytes:
+    if offset + CHUNK_HDR_SIZE > len(pack_bytes):
+        raise VerificationError(f"Chunk offset {offset} out of bounds")
+    raw_len, payload_len, sha_bytes = struct.unpack_from(CHUNK_HDR_FMT, pack_bytes, offset)
+    if sha_bytes.hex() != expected_sha256:
+        raise VerificationError(f"Chunk header hash mismatch at offset {offset}")
+    enc_start = offset + CHUNK_HDR_SIZE
+    enc_end = enc_start + payload_len
+    if enc_end > len(pack_bytes):
+        raise VerificationError(f"Chunk payload truncated at offset {offset}")
+    comp = _decrypt_blob(key, pack_bytes[enc_start:enc_end], sha_bytes)
+    raw = zlib.decompress(comp)
+    if len(raw) != raw_len or hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise VerificationError(f"Chunk SHA-256 verification failed for {expected_sha256[:12]}")
+    return raw
+
+
+# ---------------- Main PITR Engine ----------------
+
+class PitrStore:
+    """Keelstate Uberblock Ring + Encrypted CAS Packfile PITR engine."""
+
+    def __init__(
+        self,
+        s3: MeteredS3,
+        base_prefix: str,
+        dataset: str,
+        master_key: str,
+        host_id: str,
+        epoch_store: Optional[Any] = None,
+    ) -> None:
+        self.s3 = s3
+        self.base_prefix = base_prefix.strip("/")
+        self.dataset = validate_dataset_id(dataset)
+        self.key = derive_pitr_key(master_key, dataset)
+        self.host_id = host_id
+        self.epoch_store = epoch_store
+
+    def ring_key(self) -> str:
+        p = f"{self.base_prefix}/" if self.base_prefix else ""
+        return f"{p}pitr/{self.dataset}/ring.json"
+
+    def handover_baseline_key(self) -> str:
+        p = f"{self.base_prefix}/" if self.base_prefix else ""
+        return f"{p}pitr/{self.dataset}/handover-baseline.json"
+
+    def packs_prefix(self) -> str:
+        p = f"{self.base_prefix}/" if self.base_prefix else ""
+        return f"{p}pitr/{self.dataset}/packs/"
+
+    def pending_prefix(self) -> str:
+        p = f"{self.base_prefix}/" if self.base_prefix else ""
+        return f"{p}pitr/{self.dataset}/pending/"
+
+    def _mark_pending(self, pack_key: str) -> str:
+        """R-05: record an in-flight publication before the pack PUT; prune never sweeps a marked pack."""
+        marker = f"{self.pending_prefix()}{os.urandom(8).hex()}.json"
+        body = json.dumps({"pack_key": pack_key, "host_id": self.host_id, "created_at": format_rfc3339()}).encode()
+        st, _, err = self.s3.put(marker, body, content_type="application/json")
+        if not (200 <= st < 300):
+            raise PitrError(f"Failed to write pending-publication marker {marker} (HTTP {st}); refusing to upload pack")
+        return marker
+
+    def _clear_pending(self, marker: Optional[str]) -> None:
+        if not marker:
+            return
+        try:
+            self.s3.delete(marker)
+        except Exception:
+            pass  # stale markers expire after PENDING_MARKER_TTL_SECS
+
+    def _pending_packs(self, now_dt: datetime.datetime) -> Tuple[Set[str], List[str]]:
+        """Return (pack keys protected by live markers, stale marker keys). Fail closed on unreadable markers."""
+        protected: Set[str] = set()
+        stale: List[str] = []
+        prefix = self.pending_prefix()
+        for obj in self.s3.list_objects_meta(prefix):
+            # Only our own marker names (<16 hex>.json) are markers. Anything else (e.g. a legacy
+            # dataset nested under pending/) is left untouched and never deleted.
+            if not _MARKER_NAME_RE.match(obj["key"][len(prefix):]):
+                continue
+            # Markers are not expired automatically: a writer paused longer than any TTL could
+            # otherwise publish a pack whose marker and pack were already swept.
+            st, _, data = self.s3.get(obj["key"])
+            if st == 404:
+                continue
+            if not (200 <= st < 300):
+                raise GCAbortError(f"Fail-closed GC abort: cannot read pending marker {obj['key']} (HTTP {st})")
+            try:
+                pk = json.loads(data.decode("utf-8"))["pack_key"]
+            except Exception as exc:
+                raise GCAbortError(f"Fail-closed GC abort: corrupt pending marker {obj['key']}: {exc}") from exc
+            if not isinstance(pk, str) or not pk.endswith(".kpack"):
+                raise GCAbortError(f"Fail-closed GC abort: pending marker {obj['key']} has invalid pack_key {pk!r}")
+            protected.add(pk)
+        return protected, stale
+
+    def _assert_ring_intact(self, ring: Optional[Dict[str, Any]], warnings: List[str], op: str) -> None:
+        """R-06: writers fail closed on a corrupt ring instead of rewriting it with a fresh checksum."""
+        if ring is None:
+            return
+        problems = list(warnings)
+        _, e_warns = self._valid_entries(ring)
+        problems.extend(e_warns)
+        txgs = [int(e.get("txg", -1)) for e in ring.get("entries", []) if isinstance(e, dict)]
+        if len(txgs) != len(set(txgs)):
+            problems.append("duplicate TXG numbers in ring")
+        if not txgs and int(ring.get("head_txg", 0) or 0) > 0:
+            problems.append(f"head_txg {ring.get('head_txg')} but ring has no entries")
+        if txgs and int(ring.get("head_txg", -1)) != max(txgs):
+            problems.append(f"head_txg {ring.get('head_txg')} != max entry txg {max(txgs)}")
+        if problems:
+            raise RingCorruptError(
+                f"{op} refused: ring.json for {self.dataset} failed integrity verification ("
+                + "; ".join(problems)
+                + "); ring left unchanged, repair explicitly"
+            )
+
+    def pack_key(self, gen_id: str, txg: int, merkle_root: str) -> str:
+        # history-fix: random per-attempt suffix. The key used to be fully determined by
+        # (gen, txg, merkle[:8]); merkle ignores mtime_ns, so a retry after a crash between the
+        # pack PUT and the ring CAS could collide with an orphan pack whose manifest differs,
+        # get HTTP 412, and publish offsets of a different pack (unreadable head).
+        return f"{self.packs_prefix()}{gen_id}/{txg:08x}-{merkle_root[:8]}-{os.urandom(4).hex()}.kpack"
+
+    # ---- Epoch Fencing ----
+
+    def _verify_epoch_lease(self, expected_epoch: Optional[int]) -> int:
+        """Verify caller holds the active epoch lease if epoch_store is configured."""
+        if self.epoch_store is None:
+            return int(expected_epoch or 1)
+        owner, _ = self.epoch_store.get_owner(self.dataset)
+        if owner is None:
+            if expected_epoch is not None and expected_epoch > 0:
+                raise EpochFencedError(f"No owner lease in R2 for {self.dataset}; expected epoch {expected_epoch}")
+            return 1
+        cur_epoch = int(owner.get("epoch", 0))
+        cur_owner = str(owner.get("owner", ""))
+        if expected_epoch is not None and cur_epoch != expected_epoch:
+            raise EpochFencedError(
+                f"Epoch fenced for {self.dataset}: local epoch={expected_epoch}, remote epoch={cur_epoch} (owner={cur_owner})"
+            )
+        if cur_owner and cur_owner != self.host_id:
+            raise EpochFencedError(
+                f"Host fenced for {self.dataset}: local host={self.host_id}, remote owner={cur_owner} (epoch={cur_epoch})"
+            )
+        return cur_epoch
+
+    # ---- Ring Read / CAS Write ----
+
+    def read_ring(self, verify: bool = True) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str]]:
+        """Read ring.json (1 Class B GET). Returns (ring_dict, etag, warnings)."""
+        st, etag, data = self.s3.get(self.ring_key())
+        if st == 404:
+            return None, None, []
+        if not (200 <= st < 300):
+            raise PitrError(f"Failed to read ring.json (HTTP {st}): {data.decode(errors='replace')[:200]}")
+        ring = json.loads(data.decode("utf-8"))
+        warnings: List[str] = []
+        if verify and not verify_canonical_sha256(ring):
+            warnings.append("ring.json envelope sha256 mismatch")
+        if verify and not warnings:
+            ring = self._view_repaired_ring(ring)
+        return ring, etag, warnings
+
+    def _valid_entries(self, ring: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Return valid Uberblocks (ascending by txg), skipping any corrupt entries with warnings."""
+        valid: List[Dict[str, Any]] = []
+        warnings: List[str] = []
+        for entry in ring.get("entries", []):
+            if verify_canonical_sha256(entry):
+                valid.append(entry)
+            else:
+                warnings.append(f"Corrupt Uberblock skipped: txg={entry.get('txg')}")
+        valid.sort(key=lambda e: int(e["txg"]))
+        return valid, warnings
+
+    def _assert_ring_epoch_monotonic(self, prev_ring: Optional[Dict[str, Any]], epoch: int) -> None:
+        if prev_ring is not None:
+            ring_ep = int(prev_ring.get("head_epoch", 0) or 0)
+            if ring_ep > epoch:
+                raise EpochFencedError(
+                    f"Ring epoch regression blocked for {self.dataset}: local epoch={epoch} < ring head_epoch={ring_ep}"
+                )
+
+
+    def _check_existing_pack_identical(self, pack_key: str, pack_bytes: bytes) -> None:
+        """On HTTP 412 for a pack PUT, accept only if the stored object is byte-identical."""
+        gst, _, existing = self.s3.get(pack_key)
+        if not (200 <= gst < 300) or existing != pack_bytes:
+            raise PitrError(
+                f"Pack key collision with different content at {pack_key} (existing HTTP {gst}); refusing to publish"
+            )
+
+
+    def _owner_epoch_now(self) -> Optional[int]:
+        if getattr(self, "_owner_epoch_override", None) is not None:
+            return int(self._owner_epoch_override)
+        if self.epoch_store is None:
+            return None
+        try:
+            owner, _ = self.epoch_store.get_owner(self.dataset)
+        except Exception:
+            return None
+        if owner is None:
+            return None
+        return int(owner.get("epoch", 0) or 0)
+
+    def _ring_needs_repair(self, ring: Optional[Dict[str, Any]]) -> bool:
+        if ring is None or self.epoch_store is None:
+            return False
+        cur = self._owner_epoch_now()
+        if cur is None:
+            return False
+        writer = ring.get("writer_epoch")
+        if writer is None:
+            writer = ring.get("head_epoch", 0)
+        return int(writer or 0) < int(cur)
+
+    def _read_pack_uberblock(self, pack_key: str) -> Optional[Dict[str, Any]]:
+        st, _, blob_all = self.s3.get(pack_key)
+        if st != 200 or len(blob_all) < TRAILER_SIZE:
+            return None
+        try:
+            _m_off, _m_len, u_off, u_len, _dig = parse_kpack_trailer(blob_all[-TRAILER_SIZE:])
+            magic = KPACK_END
+        except Exception:
+            return None
+        if magic != KPACK_END:
+            return None
+        blob = blob_all[u_off : u_off + u_len]
+        if len(blob) != u_len:
+            return None
+        try:
+            ub = json.loads(blob.decode("utf-8"))
+        except Exception:
+            return None
+        if not verify_canonical_sha256(ub):
+            return None
+        return ub
+
+    def _rebuild_entries_from_packs(self, ring: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Rebuild ring entries from uberblocks stored in packs that still exist.
+
+        Packs named by a pending marker were never published and are skipped.
+        A pack whose uberblock epoch is below the ring writer epoch and whose txg is
+        absent from the ring is treated as unpublished or already superseded only if
+        it is pending. Otherwise an existing pack is a committed snapshot whose entry
+        may have been removed by a deposed prune.
+        """
+        pending, _stale = self._pending_packs(now_utc())
+        by_txg: Dict[int, Dict[str, Any]] = {}
+        for e in ring.get("entries", []):
+            if isinstance(e, dict) and verify_canonical_sha256(e):
+                by_txg[int(e["txg"])] = e
+        for obj in self.s3.list_objects_meta(self.packs_prefix()):
+            k = obj["key"]
+            if not k.startswith(self.packs_prefix()) or not _PACK_NAME_RE.match(k[len(self.packs_prefix()):]):
+                continue
+            if k in pending:
+                continue
+            ub = self._read_pack_uberblock(k)
+            if not ub or ub.get("dataset") not in (None, self.dataset):
+                continue
+            txg = int(ub.get("txg", -1))
+            if txg < 0:
+                continue
+            prev = by_txg.get(txg)
+            if prev is None:
+                by_txg[txg] = ub
+        return [by_txg[t] for t in sorted(by_txg)]
+
+    def _repair_ring_if_stale_writer(self, ring: Optional[Dict[str, Any]], etag: Optional[str], op: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        if ring is None or not self._ring_needs_repair(ring):
+            return ring, etag
+        if ring.get("handover_baseline") is not None:
+            base = ring.get("handover_baseline") or []
+            by_txg = {int(e["txg"]): e for e in base if isinstance(e, dict)}
+            cur_owner = self._owner_epoch_now() or 0
+            for e in ring.get("entries", []):
+                if isinstance(e, dict) and int(e.get("epoch", 0) or 0) >= cur_owner:
+                    by_txg[int(e["txg"])] = e
+            rebuilt = [by_txg[t] for t in sorted(by_txg)]
+        else:
+            rebuilt = self._rebuild_entries_from_packs(ring)
+        repaired = dict(ring)
+        repaired["entries"] = rebuilt
+        if rebuilt:
+            repaired["head_txg"] = max(int(e["txg"]) for e in rebuilt)
+        else:
+            repaired["head_txg"] = 0
+        return repaired, etag
+
+
+
+    def _view_repaired_ring(self, ring: Dict[str, Any]) -> Dict[str, Any]:
+        """If this ring was written by an older owner epoch, show the handover baseline instead of a shortened list."""
+        if self.epoch_store is None or getattr(self, "ignore_handover_pending", False):
+            return ring
+        try:
+            stale = self._ring_needs_repair(ring) or bool(ring.get("handover_pending"))
+        except Exception:
+            return ring
+        if not stale:
+            return ring
+        try:
+            base = self._load_handover_baseline()
+        except Exception:
+            base = None
+        if base is None or not base.get("open", False):
+            return ring
+        if ring.get("handover_id") and base.get("handover_id") and ring.get("handover_id") != base.get("handover_id"):
+            return ring
+        if (not ring.get("handover_pending")) and ("writer_epoch" not in ring):
+            return ring
+        if True:
+            by_txg = {int(e["txg"]): e for e in base.get("entries", []) if isinstance(e, dict)}
+            owner_now = self._owner_epoch_now() or 0
+            for e in ring.get("entries", []):
+                if isinstance(e, dict) and int(e.get("epoch", 0) or 0) >= owner_now:
+                    by_txg[int(e["txg"])] = e
+            rebuilt = [by_txg[t] for t in sorted(by_txg)]
+        view = dict(ring)
+        view["entries"] = rebuilt
+        view["head_txg"] = max((int(e["txg"]) for e in rebuilt), default=0)
+        return view
+
+
+    def recover_abandoned_handover(self, abandon_secs: Optional[float] = None) -> Dict[str, Any]:
+        """Finish an abandoned PITR handover without rebuilding history from packs.
+
+        Clears handover_pending only when the freeze is older than abandon_secs,
+        so an active handover is not stolen. Idempotent if nothing is pending.
+        Keeps the entries already stored in ring.json.
+        """
+        if abandon_secs is None:
+            abandon_secs = float(os.environ.get("KEELSTATE_HANDOVER_ABANDON_SECS", "30"))
+        for _ in range(8):
+            ring, etag, warns = self.read_ring(verify=False)
+            if ring is None or not ring.get("handover_pending"):
+                return {"recovered": False, "reason": "not_pending"}
+            started = ring.get("handover_started_at")
+            if started is not None and (time.time() - float(started)) < float(abandon_secs):
+                return {"recovered": False, "reason": "handover_active"}
+            ring = dict(ring)
+            ring.pop("handover_pending", None)
+            ring.pop("handover_started_at", None)
+            owner_now = self._owner_epoch_now()
+            if owner_now is not None:
+                ring["writer_epoch"] = int(owner_now)
+            ring["fence_nonce"] = os.urandom(8).hex()
+            ring["sha256"] = compute_canonical_sha256(ring)
+            body = canonical_json_bytes(ring, omit_sha256=False)
+            if etag:
+                st, _, err = self.s3.put(self.ring_key(), body, if_match=etag, content_type="application/json")
+            else:
+                st, _, err = self.s3.put(self.ring_key(), body, content_type="application/json")
+            if st in (200, 201, 204):
+                try:
+                    self._close_handover_baseline(ring.get("handover_id"))
+                except Exception:
+                    pass
+                return {"recovered": True}
+            if st == 412:
+                continue
+            raise PitrError(f"Failed to recover abandoned PITR handover (HTTP {st})")
+        raise PitrError("Could not recover abandoned PITR handover after repeated conflicts")
+
+    def prepare_ring_handover(self) -> Dict[str, Any]:
+        """Freeze PITR ring writers before the owner epoch advances.
+
+        Sets handover_pending on ring.json first, which changes its ETag, then saves
+        the frozen entries to handover-baseline.json with a conditional PUT.
+        """
+        for _ in range(40):
+            ring, etag, warns = self.read_ring(verify=True)
+            if ring is not None:
+                self._assert_ring_intact(ring, warns, "handover prepare")
+                if ring.get("handover_pending"):
+                    rec = self.recover_abandoned_handover()
+                    if rec.get("recovered"):
+                        continue
+                    time.sleep(0.25)
+                    continue
+            entries = list(ring.get("entries", [])) if ring else []
+            handover_id = os.urandom(8).hex()
+            from_epoch = self._owner_epoch_now()
+            if ring is None:
+                frozen = {
+                    "schema_version": SCHEMA_VERSION,
+                    "dataset": self.dataset,
+                    "head_txg": 0,
+                    "head_epoch": 0,
+                    "writer_epoch": 0,
+                    "active_generation": None,
+                    "updated_at": format_rfc3339(),
+                    "max_entries": DEFAULT_MAX_RING_ENTRIES,
+                    "entries": [],
+                    "handover_pending": True,
+                    "handover_id": handover_id,
+                    "handover_started_at": time.time(),
+                    "fence_nonce": os.urandom(8).hex(),
+                }
+                frozen["sha256"] = compute_canonical_sha256(frozen)
+                st, _, err = self.s3.put(self.ring_key(), canonical_json_bytes(frozen, omit_sha256=False), if_none_match="*", content_type="application/json")
+            else:
+                frozen = dict(ring)
+                frozen["handover_pending"] = True
+                frozen["handover_id"] = handover_id
+                frozen["handover_started_at"] = time.time()
+                frozen["fence_nonce"] = os.urandom(8).hex()
+                frozen["sha256"] = compute_canonical_sha256(frozen)
+                st, _, err = self.s3.put(self.ring_key(), canonical_json_bytes(frozen, omit_sha256=False), if_match=etag, content_type="application/json")
+            if st == 412:
+                continue
+            if st not in (200, 201, 204):
+                raise PitrError(f"Failed to prepare PITR ring handover (HTTP {st})")
+            baseline = {
+                "schema_version": SCHEMA_VERSION,
+                "dataset": self.dataset,
+                "entries": entries,
+                "head_txg": int(ring.get("head_txg", 0) or 0) if ring else 0,
+                "open": True,
+                "handover_id": handover_id,
+                "from_epoch": from_epoch,
+            }
+            baseline["sha256"] = compute_canonical_sha256(baseline)
+            bbody = canonical_json_bytes(baseline, omit_sha256=False)
+            bst0, betag, _ = self.s3.get(self.handover_baseline_key())
+            if bst0 == 404:
+                bst, _, _ = self.s3.put(self.handover_baseline_key(), bbody, if_none_match="*", content_type="application/json")
+            elif 200 <= bst0 < 300 and betag:
+                bst, _, _ = self.s3.put(self.handover_baseline_key(), bbody, if_match=betag, content_type="application/json")
+            else:
+                raise PitrError(f"Failed to read handover baseline after prepare (HTTP {bst0})")
+            if bst == 412:
+                bst0, betag, _ = self.s3.get(self.handover_baseline_key())
+                if 200 <= bst0 < 300 and betag:
+                    bst, _, _ = self.s3.put(self.handover_baseline_key(), bbody, if_match=betag, content_type="application/json")
+            if not (200 <= bst < 300):
+                raise PitrError(f"Failed to save handover baseline (HTTP {bst})")
+            return {"prepared": True, "handover_id": handover_id}
+        raise PitrError("Could not prepare PITR ring handover after repeated conflicts")
+
+    def _load_handover_baseline(self) -> Optional[Dict[str, Any]]:
+        st, _, data = self.s3.get(self.handover_baseline_key())
+        if st == 404:
+            return None
+        if not (200 <= st < 300):
+            raise PitrError(f"Failed to read handover baseline (HTTP {st})")
+        base = json.loads(data.decode("utf-8"))
+        if not verify_canonical_sha256(base):
+            raise RingCorruptError("handover baseline checksum mismatch")
+        return base
+
+
+    def _close_handover_baseline(self, handover_id: Optional[str] = None) -> None:
+        st, etag, data = self.s3.get(self.handover_baseline_key())
+        if st == 404:
+            return
+        if not (200 <= st < 300):
+            raise PitrError(f"Failed to read handover baseline (HTTP {st})")
+        base = json.loads(data.decode("utf-8"))
+        if not verify_canonical_sha256(base):
+            raise RingCorruptError("handover baseline checksum mismatch")
+        if not base.get("open", False):
+            return
+        if handover_id is not None and base.get("handover_id") not in (None, handover_id):
+            return
+        base = dict(base)
+        base["open"] = False
+        base["sha256"] = compute_canonical_sha256(base)
+        body = canonical_json_bytes(base, omit_sha256=False)
+        if etag:
+            pst, _, _ = self.s3.put(self.handover_baseline_key(), body, if_match=etag, content_type="application/json")
+        else:
+            pst, _, _ = self.s3.put(self.handover_baseline_key(), body, content_type="application/json")
+        if pst == 412:
+            return
+        if not (200 <= pst < 300):
+            raise PitrError(f"Failed to close handover baseline (HTTP {pst})")
+
+    def fence_ring_after_handover(self, owner_epoch: Optional[int] = None, handover_id: Optional[str] = None) -> Dict[str, Any]:
+        """R-04: after ownership moves, rewrite ring.json so in-flight If-Match writes from the old owner fail.
+
+        Creates an empty ring when none exists, so a first-snapshot If-None-Match:* from the old owner fails.
+        Retries on 412 because a concurrent legitimate writer may have updated the ring.
+        """
+        prev_override = getattr(self, "_owner_epoch_override", None)
+        if owner_epoch is not None:
+            self._owner_epoch_override = int(owner_epoch)
+        try:
+            return self._fence_ring_after_handover_inner(handover_id)
+        finally:
+            self._owner_epoch_override = prev_override
+
+    def _fence_ring_after_handover_inner(self, handover_id: Optional[str] = None) -> Dict[str, Any]:
+        for _ in range(8):
+            ring, etag, warns = self.read_ring(verify=False)
+            if ring is not None and not verify_canonical_sha256(ring):
+                warns = ["ring.json envelope sha256 mismatch"]
+            if ring is not None:
+                self._assert_ring_intact(ring, warns, "handover fence")
+            if ring is None:
+                empty = {
+                    "schema_version": SCHEMA_VERSION,
+                    "dataset": self.dataset,
+                    "head_txg": 0,
+                    "head_epoch": 0,
+                    "active_generation": None,
+                    "updated_at": format_rfc3339(),
+                    "max_entries": DEFAULT_MAX_RING_ENTRIES,
+                    "entries": [],
+                    "fence_nonce": os.urandom(8).hex(),
+                }
+                empty["sha256"] = compute_canonical_sha256(empty)
+                body = canonical_json_bytes(empty, omit_sha256=False)
+                st, _, err = self.s3.put(self.ring_key(), body, if_none_match="*", content_type="application/json")
+                if st in (200, 201, 204):
+                    self._close_handover_baseline(handover_id)
+                    return {"fenced": True, "created": True}
+                if st == 412:
+                    continue
+                raise PitrError(f"Failed to create PITR fence ring (HTTP {st})")
+            ring = dict(ring)
+            base = self._load_handover_baseline()
+            ring_hid = ring.get("handover_id")
+            if ring_hid is None and base is not None and base.get("open", False):
+                ring_hid = base.get("handover_id")
+            if handover_id is not None and ring_hid is not None and ring_hid != handover_id:
+                raise PitrError("PITR ring fence skipped: ring belongs to a different handover")
+            legacy_commit = (not ring.get("handover_pending")) and ("writer_epoch" not in ring)
+            if base is not None and base.get("open", False) and not legacy_commit and (ring.get("handover_pending") or self._ring_needs_repair(ring)):
+                by_txg = {int(e["txg"]): e for e in base.get("entries", []) if isinstance(e, dict)}
+                owner_now = self._owner_epoch_now() or 0
+                for e in ring.get("entries", []):
+                    if isinstance(e, dict) and int(e.get("epoch", 0) or 0) >= owner_now:
+                        by_txg[int(e["txg"])] = e
+                ring["entries"] = [by_txg[t] for t in sorted(by_txg)]
+                ring["head_txg"] = max(by_txg) if by_txg else 0
+            elif self._ring_needs_repair(ring):
+                pass  # Do not infer publication from packs that still exist.
+            owner_now = self._owner_epoch_now()
+            if owner_now is not None:
+                ring["writer_epoch"] = int(owner_now)
+            ring.pop("handover_pending", None)
+            ring["fence_nonce"] = os.urandom(8).hex()
+            ring["sha256"] = compute_canonical_sha256(ring)
+            body = canonical_json_bytes(ring, omit_sha256=False)
+            st, _, err = self.s3.put(self.ring_key(), body, if_match=etag, content_type="application/json")
+            if st in (200, 201, 204):
+                self._close_handover_baseline(handover_id)
+                return {"fenced": True, "created": False}
+            if st == 412:
+                continue
+            raise PitrError(f"Failed to fence PITR ring (HTTP {st})")
+        raise PitrError("Could not fence PITR ring after repeated conflicts")
+
+    def _put_ring_cas(self, ring: Dict[str, Any], prev_etag: Optional[str]) -> str:
+        # Re-verify authoritative owner.json lease immediately before CAS commit to close upload-time TOCTOU
+        if self.epoch_store is not None:
+            self._verify_epoch_lease(int(ring.get("head_epoch", 0) or 0))
+        current, _, _ = self.read_ring(verify=False)
+        if current is not None and current.get("handover_pending") and not getattr(self, "ignore_handover_pending", False):
+            raise RingConflictError(
+                f"PITR ring handover is in progress for {self.dataset}; refusing ring write"
+            )
+        if self.epoch_store is not None:
+            ring["writer_epoch"] = int(self._verify_epoch_lease(int(ring.get("head_epoch", 0) or 0)))
+        else:
+            ring["writer_epoch"] = int(ring.get("head_epoch", 0) or 0)
+        ring.pop("handover_pending", None)
+        # Set only once the conditional PUT is about to be sent; an interrupt before this point
+        # (e.g. during the lease read) is a confirmed non-commit.
+        self._ring_put_dispatched = True
+        ring["sha256"] = compute_canonical_sha256(ring)
+        body = canonical_json_bytes(ring, omit_sha256=False)
+        if prev_etag is None:
+            st, new_etag, err = self.s3.put(
+                self.ring_key(), body, if_none_match="*", content_type="application/json"
+            )
+        else:
+            st, new_etag, err = self.s3.put(
+                self.ring_key(), body, if_match=prev_etag, content_type="application/json"
+            )
+        if st == 412:
+            raise RingConflictError(f"CAS conflict (HTTP 412) updating {self.ring_key()}")
+        if not (200 <= st < 300):
+            raise PitrError(f"Failed to PUT ring.json (HTTP {st}): {err.decode(errors='replace')[:200]}")
+        if getattr(self, "ignore_handover_pending", False):
+            self._close_handover_baseline()
+        return new_etag or ""
+
+    # ---- Selector Resolution (--at) ----
+
+    def resolve_selector(self, ring: Dict[str, Any], selector: str) -> Tuple[Dict[str, Any], List[str]]:
+        entries, warnings = self._valid_entries(ring)
+        if not entries:
+            raise SelectorError("No valid Uberblocks found in ring")
+        sel = selector.strip()
+        if sel in ("latest", "head"):
+            return entries[-1], warnings
+
+        # TXG selector: "txg:42" or bare integer "42"
+        m_txg = re.fullmatch(r"(?:txg:)?(\d+)", sel, re.IGNORECASE)
+        if m_txg:
+            want = int(m_txg.group(1))
+            for e in entries:
+                if int(e["txg"]) == want:
+                    return e, warnings
+            raise SelectorError(f"TXG {want} not found in ring")
+
+        # Hash selector: "root:<hex>" or "sha256:<hex>"
+        m_hash = re.fullmatch(r"(?:root|sha256):([0-9a-fA-F]{8,64})", sel, re.IGNORECASE)
+        if m_hash:
+            pfx = m_hash.group(1).lower()
+            matches = [
+                e for e in entries
+                if e.get("merkle_root", "").lower().startswith(pfx)
+                or e.get("sha256", "").lower().startswith(pfx)
+            ]
+            if len(matches) == 1:
+                return matches[0], warnings
+            if len(matches) > 1:
+                raise SelectorError(f"Ambiguous hash prefix {pfx!r} matched {len(matches)} Uberblocks")
+            raise SelectorError(f"No Uberblock matching hash prefix {pfx!r}")
+
+        # Time selector: relative ("-30m", "-6h", "-3d") or RFC3339
+        if re.fullmatch(r"-\d+(?:\.\d+)?[smhdw]", sel.lower()):
+            delta = parse_duration_secs(sel)
+            target_dt = now_utc() + datetime.timedelta(seconds=delta)
+        else:
+            try:
+                target_dt = parse_rfc3339(sel)
+            except Exception as e:
+                raise SelectorError(f"Unrecognized --at selector {selector!r}: {e}") from e
+
+        # PITR floor: latest valid Uberblock with timestamp <= target_dt
+        cand: Optional[Dict[str, Any]] = None
+        for e in entries:
+            edt = parse_rfc3339(e["timestamp"])
+            if edt <= target_dt:
+                cand = e
+        if cand is None:
+            raise SelectorError(f"No Uberblock at or before {format_rfc3339(target_dt)}")
+        return cand, warnings
+
+    # ---- Manifest Fetch (Range-GET) ----
+
+    def fetch_manifest(self, ub: Dict[str, Any]) -> Dict[str, Any]:
+        cr = ub.get("cas_root")
+        if ub.get("backend") != "cas_pack" or not cr:
+            raise PitrError(f"Unsupported backend in TXG {ub.get('txg')}: {ub.get('backend')}")
+        off = int(cr["manifest_offset"])
+        length = int(cr["manifest_length"])
+        st, _, data = self.s3.get(cr["pack_key"], byte_range=(off, off + length - 1))
+        if st not in (200, 206):
+            raise VerificationError(f"Failed to Range-GET manifest from {cr['pack_key']} (HTTP {st})")
+        if st == 200 and len(data) > length:
+            data = data[off : off + length]
+        if len(data) != length:
+            raise VerificationError(f"Manifest length mismatch: got {len(data)}, expected {length}")
+        return decode_manifest(self.key, data)
+
+    # ---- Workspace Scanner & Snapshot ----
+
+    def _scan_workspace(self, source_dir: str, excludes: Optional[Set[str]] = None) -> List[Tuple[str, str, int, int, int]]:
+        """Walk source_dir returning sorted [(rel_posix, abs_path, mode, mtime_ns, size)]."""
+        ex_dirs = set(DEFAULT_EXCLUDE_DIRS)
+        if excludes:
+            ex_dirs.update(excludes)
+        found: List[Tuple[str, str, int, int, int]] = []
+        src_root = os.path.abspath(source_dir)
+        if not os.path.isdir(src_root):
+            raise PitrError(f"Snapshot source directory does not exist or is not a directory: {source_dir}")
+
+        def _walk_error(err: OSError) -> None:
+            raise PitrError(f"Snapshot source scan failed at {getattr(err, 'filename', '?')}: {err}") from err
+
+        for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False, onerror=_walk_error):
+            # Never exclude .git; filter only excluded dirs
+            dirnames[:] = sorted(d for d in dirnames if d not in ex_dirs)
+            for fn in sorted(filenames):
+                if fn in DEFAULT_EXCLUDE_NAMES:
+                    continue
+                _, ext = os.path.splitext(fn)
+                if ext in DEFAULT_EXCLUDE_EXTS:
+                    continue
+                ap = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(ap)
+                except FileNotFoundError:
+                    continue  # vanished between listing and stat (transient file)
+                except OSError as e:
+                    raise PitrError(f"Snapshot source scan failed to stat {ap}: {e}") from e
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                rel = os.path.relpath(ap, src_root).replace(os.sep, "/")
+                found.append((rel, ap, st.st_mode & 0o777, st.st_mtime_ns, st.st_size))
+        found.sort(key=lambda x: x[0])
+        return found
+
+    def snapshot(
+        self,
+        source_dir: str,
+        tier: str = "hot",
+        full: bool = False,
+        force: bool = False,
+        expected_epoch: Optional[int] = None,
+        timestamp_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a new CoW snapshot of source_dir and commit to ring.json via CAS."""
+        epoch = self._verify_epoch_lease(expected_epoch)
+        ring, prev_etag, r_warns = self.read_ring(verify=True)
+        self._assert_ring_intact(ring, r_warns, "snapshot")
+        self._assert_ring_epoch_monotonic(ring, epoch)
+
+        prev_ub: Optional[Dict[str, Any]] = None
+        prev_manifest: Optional[Dict[str, Any]] = None
+        prev_chunk_index: Dict[str, Tuple[str, int, int, int]] = {}  # sha -> (pack_key, off, raw_len, payload_len)
+
+        if ring is not None:
+            valid, _ = self._valid_entries(ring)
+            if valid:
+                prev_ub = valid[-1]
+
+        next_txg = (int(prev_ub["txg"]) + 1) if prev_ub else 1
+        parent_txg = int(prev_ub["txg"]) if prev_ub else 0
+
+        if full or prev_ub is None:
+            gen_id = f"gen-{now_utc().strftime('%Y%m%d')}-{next_txg:04d}"
+            base_txg = next_txg
+        else:
+            gen_id = prev_ub["cas_root"]["generation_id"]
+            base_txg = int(prev_ub["cas_root"]["base_txg"])
+            # Fetch previous manifest (1 Range-GET) to build active generation chunk index
+            prev_manifest = self.fetch_manifest(prev_ub)
+            prev_packs = prev_manifest.get("referenced_packs", [])
+            for fe in prev_manifest.get("files", []):
+                for ch_sha, p_idx, off, rlen, plen in fe.get("chunks", []):
+                    if ch_sha not in prev_chunk_index and 0 <= p_idx < len(prev_packs):
+                        prev_chunk_index[ch_sha] = (prev_packs[p_idx], off, rlen, plen)
+
+        raw_files = self._scan_workspace(source_dir)
+        tmp_dir = tempfile.mkdtemp(prefix="keelstate-snap-")
+        try:
+            # First pass: detect SQLite DBs so we skip their raw -wal/-shm sidecars
+            sqlite_rels: Set[str] = set()
+            for rel, ap, _, _, _ in raw_files:
+                if is_sqlite_file(ap):
+                    sqlite_rels.add(rel)
+
+            sidecar_skip: Set[str] = set()
+            for sr in sqlite_rels:
+                sidecar_skip.add(sr + "-wal")
+                sidecar_skip.add(sr + "-shm")
+
+            # Build file chunks & manifest
+            referenced_packs: List[str] = []
+            pack_to_idx: Dict[str, int] = {}
+
+            def get_pack_idx(pk: str) -> int:
+                if pk not in pack_to_idx:
+                    pack_to_idx[pk] = len(referenced_packs)
+                    referenced_packs.append(pk)
+                return pack_to_idx[pk]
+
+            new_chunks_map: Dict[str, bytes] = {}
+            new_chunks_order: List[Tuple[str, bytes]] = []
+            manifest_files: List[Dict[str, Any]] = []
+            sqlite_checks: List[Dict[str, Any]] = []
+            total_bytes = 0
+            reused_chunks = 0
+            new_chunk_refs = 0
+
+            # Placeholder for current pack key (finalized once merkle_root is known)
+            CURRENT_PACK_SENTINEL = "__CURRENT_PACK__"
+
+            for rel, ap, mode, mtime_ns, _ in raw_files:
+                if rel in sidecar_skip:
+                    continue
+                is_db = rel in sqlite_rels
+                if is_db:
+                    read_path, chk = backup_and_check_sqlite(ap, tmp_dir, rel)
+                    chunk_sz = int(chk["page_size"]) or 4096
+                else:
+                    read_path = ap
+                    chk = None
+                    chunk_sz = DEFAULT_CHUNK_SIZE
+
+                f_hasher = hashlib.sha256()
+                f_chunks: List[List[Any]] = []
+                f_size = 0
+                pages_changed = 0
+
+                with open(read_path, "rb") as f:
+                    while True:
+                        blk = f.read(chunk_sz)
+                        if not blk:
+                            break
+                        f_size += len(blk)
+                        f_hasher.update(blk)
+                        ch_sha = hashlib.sha256(blk).hexdigest()
+                        if ch_sha in prev_chunk_index:
+                            pk, off, rlen, plen = prev_chunk_index[ch_sha]
+                            f_chunks.append([ch_sha, get_pack_idx(pk), off, rlen, plen])
+                            reused_chunks += 1
+                        else:
+                            if ch_sha not in new_chunks_map:
+                                new_chunks_map[ch_sha] = blk
+                                new_chunks_order.append((ch_sha, blk))
+                            # Pack idx will be rewritten to cur_idx below
+                            f_chunks.append([ch_sha, -1, -1, len(blk), 0])
+                            new_chunk_refs += 1
+                            if is_db:
+                                pages_changed += 1
+
+                if chk is not None:
+                    chk["pages_changed"] = pages_changed
+                    sqlite_checks.append(chk)
+
+                total_bytes += f_size
+                manifest_files.append({
+                    "path": rel,
+                    "mode": mode,
+                    "mtime_ns": mtime_ns,
+                    "size": f_size,
+                    "sha256": f_hasher.hexdigest(),
+                    "sqlite": is_db,
+                    "chunks": f_chunks,
+                })
+
+            merkle_root = compute_merkle_root(manifest_files)
+
+            # Zero-delta suppression
+            if prev_ub is not None and not full and not force and prev_ub.get("merkle_root") == merkle_root:
+                return {
+                    "skipped": True,
+                    "reason": "unchanged",
+                    "txg": int(prev_ub["txg"]),
+                    "merkle_root": merkle_root,
+                    "metrics": self.s3.metrics(),
+                }
+
+            cur_pack_key = self.pack_key(gen_id, next_txg, merkle_root)
+            cur_idx = get_pack_idx(cur_pack_key)
+            for fe in manifest_files:
+                for c in fe["chunks"]:
+                    if c[1] == -1:
+                        c[1] = cur_idx
+
+            manifest = {
+                "schema_version": SCHEMA_VERSION,
+                "dataset": self.dataset,
+                "txg": next_txg,
+                "generation_id": gen_id,
+                "merkle_root": merkle_root,
+                "referenced_packs": referenced_packs,
+                "files": manifest_files,
+            }
+
+            ts = timestamp_override or format_rfc3339()
+
+            def build_ub(m_off: int, m_len: int, d_bytes: int) -> Dict[str, Any]:
+                ub: Dict[str, Any] = {
+                    "schema_version": SCHEMA_VERSION,
+                    "dataset": self.dataset,
+                    "txg": next_txg,
+                    "epoch": epoch,
+                    "timestamp": ts,
+                    "parent_txg": parent_txg,
+                    "merkle_root": merkle_root,
+                    "backend": "cas_pack",
+                    "cas_root": {
+                        "generation_id": gen_id,
+                        "base_txg": base_txg,
+                        "pack_key": cur_pack_key,
+                        "manifest_offset": m_off,
+                        "manifest_length": m_len,
+                        "compression": "zlib",
+                        "encryption": "aes-256-gcm",
+                        "delta_bytes": d_bytes,
+                        "new_chunks": len(new_chunks_order),
+                        "reused_chunks": reused_chunks,
+                        "pack_count": len(referenced_packs),
+                        "restored_from_txg": None,
+                    },
+                    "checkpoint_ref": None,
+                    "sqlite_checks": sqlite_checks,
+                    "file_count": len(manifest_files),
+                    "total_bytes": total_bytes,
+                    "tier": tier,
+                    "host_id": self.host_id,
+                }
+                ub["sha256"] = compute_canonical_sha256(ub)
+                return ub
+
+            pack_bytes, ub, _ = build_kpack(self.key, new_chunks_order, manifest, build_ub)
+
+            pending_marker = self._mark_pending(cur_pack_key)
+            # 1. PUT immutable .kpack (Class A #1)
+            st, _, err = self.s3.put(cur_pack_key, pack_bytes, if_none_match="*")
+            if st == 412:
+                self._check_existing_pack_identical(cur_pack_key, pack_bytes)
+            elif not (200 <= st < 300):
+                raise PitrError(f"Failed to PUT pack {cur_pack_key} (HTTP {st}): {err.decode(errors='replace')[:200]}")
+
+            # 2. CAS PUT ring.json (Class A #2)
+            entries = list(ring["entries"]) if ring else []
+            entries.append(ub)
+            max_entries = int(ring.get("max_entries", DEFAULT_MAX_RING_ENTRIES)) if ring else DEFAULT_MAX_RING_ENTRIES
+            # history-fix: never FIFO-truncate the ring here. Blind slicing dropped
+            # daily/weekly GFS generations (and hot snapshots inside keep_hot) once the ring
+            # exceeded max_entries; only prune() applies retention and unlinks entries.
+
+            new_ring = {
+                "schema_version": SCHEMA_VERSION,
+                "dataset": self.dataset,
+                "head_txg": next_txg,
+                "head_epoch": epoch,
+                "active_generation": gen_id,
+                "updated_at": ts,
+                "max_entries": max_entries,
+                "entries": entries,
+            }
+            self._put_ring_cas(new_ring, prev_etag)
+            self._clear_pending(pending_marker)
+            return {
+                "skipped": False,
+                "uberblock": ub,
+                "metrics": self.s3.metrics(),
+            }
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # ---- History List & Show ----
+
+    def list_history(
+        self,
+        tier: Optional[str] = None,
+        since: Optional[str] = None,
+        limit: Optional[int] = None,
+        verify: bool = True,
+    ) -> Dict[str, Any]:
+        ring, _, warnings = self.read_ring(verify=verify)
+        if ring is None:
+            return {"dataset": self.dataset, "entries": [], "warnings": warnings, "metrics": self.s3.metrics()}
+        entries, e_warns = self._valid_entries(ring) if verify else (list(ring.get("entries", [])), [])
+        warnings.extend(e_warns)
+        if tier:
+            entries = [e for e in entries if e.get("tier") == tier]
+        if since:
+            if re.fullmatch(r"-?\d+(?:\.\d+)?[smhdw]", since.strip().lower()):
+                secs = abs(parse_duration_secs(since))
+                cutoff = now_utc() - datetime.timedelta(seconds=secs)
+            else:
+                cutoff = parse_rfc3339(since)
+            entries = [e for e in entries if parse_rfc3339(e["timestamp"]) >= cutoff]
+        if limit is not None and limit > 0:
+            entries = entries[-limit:]
+        return {
+            "dataset": self.dataset,
+            "head_txg": ring.get("head_txg"),
+            "head_epoch": ring.get("head_epoch"),
+            "active_generation": ring.get("active_generation"),
+            "entries": entries,
+            "warnings": warnings,
+            "metrics": self.s3.metrics(),
+        }
+
+    def show_snapshot(
+        self,
+        selector: str,
+        include_files: bool = False,
+        diff_prev: bool = False,
+        verify_chunks: bool = False,
+    ) -> Dict[str, Any]:
+        ring, _, warnings = self.read_ring(verify=True)
+        if ring is None:
+            raise SelectorError(f"No PITR ring found for {self.dataset}")
+        ub, s_warns = self.resolve_selector(ring, selector)
+        warnings.extend(s_warns)
+        out: Dict[str, Any] = {"uberblock": ub, "warnings": warnings}
+        manifest: Optional[Dict[str, Any]] = None
+        if include_files or diff_prev or verify_chunks:
+            manifest = self.fetch_manifest(ub)
+            if include_files:
+                out["files"] = [
+                    {"path": f["path"], "size": f["size"], "sha256": f["sha256"], "sqlite": f.get("sqlite", False)}
+                    for f in manifest["files"]
+                ]
+        if diff_prev and manifest is not None:
+            entries, _ = self._valid_entries(ring)
+            prev_ub = next((e for e in entries if int(e["txg"]) == int(ub["parent_txg"])), None)
+            if prev_ub is not None:
+                prev_m = self.fetch_manifest(prev_ub)
+                old_map = {f["path"]: f["sha256"] for f in prev_m["files"]}
+                new_map = {f["path"]: f["sha256"] for f in manifest["files"]}
+                out["diff_prev"] = {
+                    "parent_txg": prev_ub["txg"],
+                    "added": sorted(set(new_map) - set(old_map)),
+                    "removed": sorted(set(old_map) - set(new_map)),
+                    "modified": sorted(p for p in (set(new_map) & set(old_map)) if new_map[p] != old_map[p]),
+                }
+            else:
+                out["diff_prev"] = None
+        if verify_chunks and manifest is not None:
+            pack_cache: Dict[str, bytes] = {}
+            packs = manifest["referenced_packs"]
+            verified_chunks = 0
+            for fe in manifest["files"]:
+                h = hashlib.sha256()
+                for ch_sha, p_idx, off, rlen, plen in fe["chunks"]:
+                    pk = packs[p_idx]
+                    if pk not in pack_cache:
+                        st, _, pb = self.s3.get(pk)
+                        if not (200 <= st < 300):
+                            raise VerificationError(f"Missing pack {pk} (HTTP {st})")
+                        pack_cache[pk] = pb
+                    raw = read_chunk_from_pack_bytes(self.key, pack_cache[pk], off, ch_sha)
+                    h.update(raw)
+                    verified_chunks += 1
+                if h.hexdigest() != fe["sha256"]:
+                    raise VerificationError(f"File hash mismatch on {fe['path']}")
+            if compute_merkle_root(manifest["files"]) != ub["merkle_root"]:
+                raise VerificationError("Merkle root mismatch during deep verify")
+            out["chunk_verify"] = {"ok": True, "chunks_verified": verified_chunks, "packs_fetched": len(pack_cache)}
+        out["metrics"] = self.s3.metrics()
+        return out
+
+    def _forward_commit_outcome(self, fwd_ub: Dict[str, Any], err: BaseException) -> str:
+        """Classify a failed forward ring CAS: 'committed', 'not_committed', or 'unknown'."""
+        if isinstance(err, EpochFencedError):
+            return "not_committed"  # lease check failed before the PUT was sent
+        try:
+            ring, _, warns = self.read_ring(verify=True)
+        except Exception:
+            if isinstance(err, RingConflictError):
+                # Single-attempt client: a 412 proves this PUT was not applied even if the re-read fails.
+                return "not_committed"
+            return "unknown"
+        if isinstance(err, RingConflictError) and (ring is None or warns):
+            # Single-attempt client: the 412 itself proves this PUT was not applied.
+            return "not_committed"
+        if isinstance(err, RingConflictError):
+            # R-02: a 412 can be the retry of a conditional PUT that already landed. Only an intact
+            # ring that does not contain our entry proves a conflict.
+            if ring is None or warns:
+                return "unknown"
+            _, ew = self._valid_entries(ring)
+            if ew:
+                return "unknown"
+        elif ring is None or warns:
+            return "unknown"
+        want_txg = int(fwd_ub["txg"])
+        want_sha = fwd_ub.get("sha256")
+        for e in ring.get("entries", []):
+            if int(e.get("txg", -1)) == want_txg and e.get("sha256") == want_sha:
+                return "committed"
+        if isinstance(err, RingConflictError):
+            # The client sends each PUT once, so a 412 means this conditional PUT was not applied.
+            # Our entry is absent (checked above): confirmed non-commit, even if another writer
+            # advanced the ring (competing snapshot or promotion).
+            # If a concurrent snapshot of the same live directory captured the restored content
+            # we installed, the committed head already equals the promoted state: keep it.
+            head_txg = int(ring.get("head_txg", -1))
+            for e in ring.get("entries", []):
+                if int(e.get("txg", -1)) == head_txg and e.get("merkle_root") == fwd_ub.get("merkle_root"):
+                    return "committed"
+            return "not_committed"
+        # Absent on one re-read is not proof for an ambiguous transport error: the PUT may still land.
+        m = re.search(r"\(HTTP (\d{3})\)", str(err))
+        if isinstance(err, PitrError) and m and 400 <= int(m.group(1)) < 500 and int(m.group(1)) not in (408, 429):
+            return "not_committed"  # definitive 4xx rejection (412 handled above; 408/429 may follow an earlier attempt)
+        return "unknown"
+
+    @staticmethod
+    def _rollback_failed_promote(dest: str, backup_old: str, had_old: bool) -> None:
+        """Put the pre-restore content back at dest; never delete the backup if the rollback fails."""
+        failed_new = f"{dest}.failed-promote.{os.getpid()}.{int(time.time() * 1000)}"
+        try:
+            if os.path.exists(dest):
+                os.rename(dest, failed_new)
+            if had_old:
+                os.rename(backup_old, dest)
+        except OSError as rb_err:
+            raise PitrError(
+                f"restore --promote failed and local rollback failed ({rb_err}); "
+                f"pre-restore content is at {backup_old}, restored content at {failed_new}"
+            ) from rb_err
+        shutil.rmtree(failed_new, ignore_errors=True)
+
+    # ---- Restore (--to or --promote) ----
+
+    def restore(
+        self,
+        selector: str,
+        to_dir: Optional[str] = None,
+        promote: bool = False,
+        target_dir: Optional[str] = None,
+        verify_only: bool = False,
+        dry_run: bool = False,
+        expected_epoch: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        ring, prev_etag, warnings = self.read_ring(verify=True)
+        if ring is None:
+            raise SelectorError(f"No PITR ring found for {self.dataset}")
+        if promote:
+            self._assert_ring_intact(ring, warnings, "restore --promote")
+        ub, s_warns = self.resolve_selector(ring, selector)
+        warnings.extend(s_warns)
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "target_uberblock": ub,
+                "mode": "promote" if promote else ("verify_only" if verify_only else "extract"),
+                "warnings": warnings,
+                "metrics": self.s3.metrics(),
+            }
+
+        if promote:
+            epoch = self._verify_epoch_lease(expected_epoch)
+            self._assert_ring_epoch_monotonic(ring, epoch)
+            if not target_dir:
+                raise PitrError("--promote requires --target <dir>")
+        elif not verify_only and not to_dir:
+            raise PitrError("restore requires --to <dir>, --verify-only, or --promote --target <dir>")
+
+        manifest = self.fetch_manifest(ub)
+        packs = manifest["referenced_packs"]
+        pack_cache: Dict[str, bytes] = {}
+
+        # Stage into temp dir for atomic rename & verification
+        if verify_only:
+            stage_dir = tempfile.mkdtemp(prefix="keelstate-verify-")
+        else:
+            dest = os.path.abspath(target_dir if promote else to_dir)  # type: ignore[arg-type]
+            os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+            stage_dir = f"{dest}.partial.{os.getpid()}.{int(time.time()*1000)}"
+            os.makedirs(stage_dir, exist_ok=True)
+
+        sqlite_verified: List[Dict[str, Any]] = []
+        reconstructed_entries: List[Dict[str, Any]] = []
+        try:
+            for fe in manifest["files"]:
+                rel = fe["path"]
+                # Prevent path traversal
+                norm = os.path.normpath(rel)
+                if norm.startswith("..") or os.path.isabs(norm):
+                    raise VerificationError(f"Unsafe path in manifest: {rel!r}")
+                out_path = os.path.join(stage_dir, norm)
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+                h = hashlib.sha256()
+                written = 0
+                with open(out_path, "wb") as out_f:
+                    for ch_sha, p_idx, off, rlen, plen in fe["chunks"]:
+                        pk = packs[p_idx]
+                        if pk not in pack_cache:
+                            st, _, pb = self.s3.get(pk)
+                            if not (200 <= st < 300):
+                                raise VerificationError(f"Failed to GET pack {pk} (HTTP {st})")
+                            pack_cache[pk] = pb
+                        raw = read_chunk_from_pack_bytes(self.key, pack_cache[pk], off, ch_sha)
+                        out_f.write(raw)
+                        h.update(raw)
+                        written += len(raw)
+
+                actual_sha = h.hexdigest()
+                if actual_sha != fe["sha256"] or written != int(fe["size"]):
+                    raise VerificationError(f"Restored file verification failed for {rel}")
+                os.chmod(out_path, int(fe["mode"]) & 0o777)
+                if fe.get("mtime_ns"):
+                    try:
+                        os.utime(out_path, ns=(fe["mtime_ns"], fe["mtime_ns"]))
+                    except OSError:
+                        pass
+
+                if fe.get("sqlite"):
+                    ok, msg = verify_restored_sqlite(out_path)
+                    if not ok:
+                        raise VerificationError(f"SQLite integrity_check failed on restored {rel}: {msg}")
+                    sqlite_verified.append({"path": rel, "integrity_check": msg})
+
+                reconstructed_entries.append({
+                    "path": rel,
+                    "mode": fe["mode"],
+                    "sha256": actual_sha,
+                })
+
+            actual_merkle = compute_merkle_root(reconstructed_entries)
+            if actual_merkle != ub["merkle_root"]:
+                raise VerificationError(
+                    f"Merkle root mismatch after restore: got {actual_merkle}, expected {ub['merkle_root']}"
+                )
+
+            if verify_only:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                return {
+                    "verified": True,
+                    "txg": ub["txg"],
+                    "merkle_root": actual_merkle,
+                    "files_verified": len(reconstructed_entries),
+                    "sqlite_verified": sqlite_verified,
+                    "packs_fetched": len(pack_cache),
+                    "warnings": warnings,
+                    "metrics": self.s3.metrics(),
+                }
+
+            dest = os.path.abspath(target_dir if promote else to_dir)  # type: ignore[arg-type]
+            if not promote:
+                if os.path.exists(dest):
+                    raise PitrError(f"Destination {dest} already exists; refusing to overwrite without --promote")
+                os.rename(stage_dir, dest)
+                return {
+                    "restored": True,
+                    "mode": "extract",
+                    "to_dir": dest,
+                    "txg": ub["txg"],
+                    "merkle_root": actual_merkle,
+                    "files_restored": len(reconstructed_entries),
+                    "sqlite_verified": sqlite_verified,
+                    "packs_fetched": len(pack_cache),
+                    "warnings": warnings,
+                    "metrics": self.s3.metrics(),
+                }
+
+            # Round 3 (R-03): serialize promotions into the same target across processes.
+# Fixed host-wide location so processes with different TMPDIR share the same lock.
+            lock_dir = os.path.join("/var/tmp", "keelstate-promote-locks")
+            os.makedirs(lock_dir, exist_ok=True)
+            lock_fd = os.open(
+                os.path.join(lock_dir, hashlib.sha256(os.path.realpath(dest).encode()).hexdigest() + ".lock"),
+                os.O_RDWR | os.O_CREAT, 0o644,
+            )
+            prev_term = None
+            def _on_term(signum, frame):
+                raise PromoteTerminatedError(f"restore --promote terminated by signal {signum}")
+            try:
+                prev_term = signal.signal(signal.SIGTERM, _on_term)
+            except ValueError:
+                prev_term = None  # not the main thread: cannot install a handler
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                return self._promote_locked(
+                    dest, stage_dir, ring, prev_etag, ub, manifest, epoch, warnings,
+                    reconstructed_entries, actual_merkle, sqlite_verified, pack_cache,
+                )
+            finally:
+                if prev_term is not None:
+                    try:
+                        signal.signal(signal.SIGTERM, prev_term)
+                    except ValueError:
+                        pass
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+
+    def _promote_locked(
+        self, dest, stage_dir, ring, prev_etag, ub, manifest, epoch, warnings,
+        reconstructed_entries, actual_merkle, sqlite_verified, pack_cache,
+    ) -> Dict[str, Any]:
+        try:
+            # Re-read the ring under the lock: a previous promotion may have advanced it.
+            ring2, etag2, warns2 = self.read_ring(verify=True)
+            if ring2 is None:
+                raise SelectorError(f"No PITR ring found for {self.dataset}")
+            self._assert_ring_intact(ring2, warns2, "restore --promote")
+            ring, prev_etag = ring2, etag2
+            # Forward-promoting restore: swap live dir + commit new forward TXG (0 duplicate chunk uploads!)
+            backup_old = f"{dest}.pre-restore.{os.getpid()}.{int(time.time()*1000)}"
+            had_old = os.path.exists(dest)
+            try:
+                if had_old:
+                    os.rename(dest, backup_old)
+                os.rename(stage_dir, dest)
+            except BaseException:
+                if had_old and os.path.exists(backup_old) and not os.path.exists(dest):
+                    os.rename(backup_old, dest)
+                raise
+            # history-fix: keep backup_old until the forward ring CAS commit succeeds (see below).
+
+            # history-fix review: any failure after the local swap and before the forward ring CAS is
+            # resolved must roll the target back (previously only a CAS exception did).
+            unknown = False
+            cas_state = "not_started"
+            pending_marker = None
+            try:
+                # Commit forward Uberblock reusing all existing chunks (manifest-only delta pack)
+                valid, _ = self._valid_entries(ring)
+                head_ub = valid[-1]
+                next_txg = int(head_ub["txg"]) + 1
+                gen_id = ub["cas_root"]["generation_id"]
+                base_txg = int(ub["cas_root"]["base_txg"])
+                fwd_pack_key = self.pack_key(gen_id, next_txg, actual_merkle)
+                ts = format_rfc3339()
+
+                fwd_manifest = {
+                    "schema_version": SCHEMA_VERSION,
+                    "dataset": self.dataset,
+                    "txg": next_txg,
+                    "generation_id": gen_id,
+                    "merkle_root": actual_merkle,
+                    "referenced_packs": list(manifest["referenced_packs"]) + [fwd_pack_key],
+                    "files": manifest["files"],
+                }
+
+                def build_fwd_ub(m_off: int, m_len: int, d_bytes: int) -> Dict[str, Any]:
+                    new_ub: Dict[str, Any] = {
+                        "schema_version": SCHEMA_VERSION,
+                        "dataset": self.dataset,
+                        "txg": next_txg,
+                        "epoch": epoch,
+                        "timestamp": ts,
+                        "parent_txg": int(head_ub["txg"]),
+                        "merkle_root": actual_merkle,
+                        "backend": "cas_pack",
+                        "cas_root": {
+                            "generation_id": gen_id,
+                            "base_txg": base_txg,
+                            "pack_key": fwd_pack_key,
+                            "manifest_offset": m_off,
+                            "manifest_length": m_len,
+                            "compression": "zlib",
+                            "encryption": "aes-256-gcm",
+                            "delta_bytes": d_bytes,
+                            "new_chunks": 0,
+                            "reused_chunks": sum(len(f["chunks"]) for f in manifest["files"]),
+                            "pack_count": len(fwd_manifest["referenced_packs"]),
+                            "restored_from_txg": int(ub["txg"]),
+                        },
+                        "checkpoint_ref": None,
+                        "sqlite_checks": ub.get("sqlite_checks", []),
+                        "file_count": len(reconstructed_entries),
+                        "total_bytes": ub["total_bytes"],
+                        "tier": "hot",
+                        "host_id": self.host_id,
+                    }
+                    new_ub["sha256"] = compute_canonical_sha256(new_ub)
+                    return new_ub
+
+                fwd_pack_bytes, fwd_ub, _ = build_kpack(self.key, [], fwd_manifest, build_fwd_ub)
+                pending_marker = self._mark_pending(fwd_pack_key)
+                st, _, err = self.s3.put(fwd_pack_key, fwd_pack_bytes, if_none_match="*")
+                if st == 412:
+                    self._check_existing_pack_identical(fwd_pack_key, fwd_pack_bytes)
+                elif st not in (200, 201, 204):
+                    raise PitrError(f"Failed to PUT forward-restore pack {fwd_pack_key} (HTTP {st})")
+
+                entries = list(ring["entries"]) + [fwd_ub]
+                max_entries = int(ring.get("max_entries", DEFAULT_MAX_RING_ENTRIES))
+                # history-fix: never FIFO-truncate the ring here. Blind slicing dropped
+                # daily/weekly GFS generations (and hot snapshots inside keep_hot) once the ring
+                # exceeded max_entries; only prune() applies retention and unlinks entries.
+                new_ring = {
+                    "schema_version": SCHEMA_VERSION,
+                    "dataset": self.dataset,
+                    "head_txg": next_txg,
+                    "head_epoch": epoch,
+                    "active_generation": gen_id,
+                    "updated_at": ts,
+                    "max_entries": max_entries,
+                    "entries": entries,
+                }
+                # Round 2 (R-01/R-02): once the ring CAS may have been dispatched, roll back only on a
+                # confirmed non-commit. BaseException (KeyboardInterrupt) goes through reconciliation too.
+                # Before dispatch the outcome of the CAS is unknown until proven otherwise, so an
+                # interrupt anywhere between dispatch and recording the result keeps both copies.
+                cas_state = "unknown"
+                self._ring_put_dispatched = False
+                try:
+                    self._put_ring_cas(new_ring, prev_etag)
+                    cas_state = "committed"
+                except BaseException as cas_err:
+                    try:
+                        if not getattr(self, "_ring_put_dispatched", True):
+                            outcome = "not_committed"
+                        else:
+                            outcome = self._forward_commit_outcome(fwd_ub, cas_err)
+                    except BaseException:
+                        outcome = "unknown"
+                    if outcome == "committed":
+                        cas_state = "committed"
+                        warnings.append(
+                            f"ring CAS response was lost or failed ({type(cas_err).__name__}); forward TXG {next_txg} confirmed committed by re-read"
+                        )
+                        if not isinstance(cas_err, Exception):
+                            raise
+                    elif outcome == "not_committed":
+                        cas_state = "not_committed"
+                        raise
+                    else:
+                        cas_state = "unknown"
+                        unknown = True
+                        if not isinstance(cas_err, Exception):
+                            raise
+                        raise PromoteOutcomeUnknownError(
+                            f"restore --promote outcome unknown for {self.dataset}: ring CAS failed with "
+                            f"{type(cas_err).__name__}: {cas_err}; could not confirm whether forward TXG {next_txg} committed. "
+                            f"Restored content kept at {dest}"
+                            + (f"; pre-restore content kept at {backup_old}" if had_old else "")
+                            + ". Inspect 'history list' before retrying."
+                        ) from cas_err
+            except BaseException as post_err:
+                if cas_state == "committed":
+                    # The forward TXG is committed: keep the promoted content whatever happened afterwards.
+                    if had_old:
+                        shutil.rmtree(backup_old, ignore_errors=True)
+                    self._clear_pending(pending_marker)
+                    raise
+                if cas_state == "unknown" or unknown:
+                    raise
+                self._rollback_failed_promote(dest, backup_old, had_old)
+                raise
+            self._clear_pending(pending_marker)
+            if had_old:
+                shutil.rmtree(backup_old, ignore_errors=True)
+
+            return {
+                "restored": True,
+                "mode": "promote",
+                "target_dir": dest,
+                "restored_from_txg": ub["txg"],
+                "new_head_txg": next_txg,
+                "merkle_root": actual_merkle,
+                "files_restored": len(reconstructed_entries),
+                "sqlite_verified": sqlite_verified,
+                "packs_fetched": len(pack_cache),
+                "warnings": warnings,
+                "metrics": self.s3.metrics(),
+            }
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+
+    # ---- GFS Prune & Fail-Closed 3-Phase Pack GC ----
+
+    def prune(
+        self,
+        keep_hot: str = "24h",
+        keep_daily: int = 14,
+        keep_weekly: int = 4,
+        grace_secs: float = 3600.0,
+        pin_selector: Optional[str] = None,
+        dry_run: bool = False,
+        expected_epoch: Optional[int] = None,
+        now_override: Optional[datetime.datetime] = None,
+        unsafe_grace: bool = True,
+    ) -> Dict[str, Any]:
+        """GFS retention prune + fail-closed 3-phase pack mark-and-sweep GC."""
+        if not math.isfinite(grace_secs) or grace_secs < 0:
+            raise UnsafeGraceError(f"prune grace must be a finite number >= 0, got {grace_secs!r}")
+        if grace_secs < MIN_PRUNE_GRACE_SECS and not unsafe_grace:
+            raise UnsafeGraceError(
+                f"prune grace {grace_secs:g}s is below the minimum {MIN_PRUNE_GRACE_SECS:g}s; a shorter grace can "
+                "delete a pack that a concurrent writer uploaded but has not yet published. "
+                "Pass unsafe_grace=True (CLI: --unsafe-grace) only when no writer can be running."
+            )
+        epoch = self._verify_epoch_lease(expected_epoch)
+        ring, prev_etag, warnings = self.read_ring(verify=True)
+        self._assert_ring_epoch_monotonic(ring, epoch)
+        if ring is None:
+            return {"pruned_txgs": [], "deleted_packs": [], "metrics": self.s3.metrics()}
+
+        valid, e_warns = self._valid_entries(ring)
+        warnings.extend(e_warns)
+        try:
+            self._assert_ring_intact(ring, [], "prune")
+        except RingCorruptError as exc:
+            raise GCAbortError(str(exc)) from exc
+        if any("mismatch" in w for w in warnings) or e_warns:
+            raise GCAbortError(
+                "Fail-closed GC abort: ring.json integrity check failed ("
+                + "; ".join(w for w in warnings if "mismatch" in w or w.startswith("Corrupt"))
+                + ")"
+            )
+        if not valid:
+            return {"pruned_txgs": [], "deleted_packs": [], "warnings": warnings, "metrics": self.s3.metrics()}
+
+        now_dt = now_override or now_utc()
+        hot_secs = abs(parse_duration_secs(keep_hot))
+        hot_cutoff = now_dt - datetime.timedelta(seconds=hot_secs)
+
+        keep_txgs: Set[int] = {int(valid[-1]["txg"])}  # Always keep head_txg
+        if pin_selector:
+            pinned, _ = self.resolve_selector(ring, pin_selector)
+            keep_txgs.add(int(pinned["txg"]))
+
+        # Hot tier: all snapshots within keep_hot
+        for e in valid:
+            if parse_rfc3339(e["timestamp"]) >= hot_cutoff:
+                keep_txgs.add(int(e["txg"]))
+
+        # Daily buckets: newest snapshot per calendar day (UTC), up to keep_daily
+        by_day: Dict[str, Dict[str, Any]] = {}
+        for e in valid:
+            day_key = parse_rfc3339(e["timestamp"]).strftime("%Y-%m-%d")
+            by_day[day_key] = e
+        for day_key in sorted(by_day.keys(), reverse=True)[:max(0, keep_daily)]:
+            keep_txgs.add(int(by_day[day_key]["txg"]))
+
+        # Weekly buckets: newest snapshot per ISO week, up to keep_weekly
+        by_week: Dict[str, Dict[str, Any]] = {}
+        for e in valid:
+            iso = parse_rfc3339(e["timestamp"]).isocalendar()
+            wk_key = f"{iso.year}-W{iso.week:02d}"
+            by_week[wk_key] = e
+        for wk_key in sorted(by_week.keys(), reverse=True)[:max(0, keep_weekly)]:
+            keep_txgs.add(int(by_week[wk_key]["txg"]))
+
+        retained = [e for e in valid if int(e["txg"]) in keep_txgs]
+        pruned_txgs = [int(e["txg"]) for e in valid if int(e["txg"]) not in keep_txgs]
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "retained_txgs": [int(e["txg"]) for e in retained],
+                "pruned_txgs": pruned_txgs,
+                "warnings": warnings,
+                "metrics": self.s3.metrics(),
+            }
+
+        # Verify every retained manifest before unlinking anything. Otherwise a prune that
+        # later aborts on an unreadable retained manifest has already dropped a restorable TXG.
+        if pruned_txgs:
+            for e in retained:
+                try:
+                    self.fetch_manifest(e)
+                except Exception as exc:
+                    raise GCAbortError(
+                        f"Fail-closed GC abort: cannot fetch/verify manifest for retained TXG {e['txg']}: {exc}"
+                    ) from exc
+
+        # Phase 1: Ring Unlink (CAS If-Match)
+        if pruned_txgs:
+            new_ring = dict(ring)
+            new_ring["entries"] = retained
+            new_ring["head_epoch"] = epoch
+            new_ring["updated_at"] = format_rfc3339(now_dt)
+            self._put_ring_cas(new_ring, prev_etag)
+
+        # Phase 3: Grace-Window Sweep (re-verify epoch lease before any DELETE)
+        if self.epoch_store is not None:
+            self._verify_epoch_lease(epoch)
+        # Round 2 (R-05): order matters. List packs, then pending markers, then re-read the ring for the
+        # mark set. A writer marks pending before its pack PUT and clears the marker only after its ring
+        # CAS, so a pack seen here is either still marked, or already committed and visible to the re-read.
+        all_packs = self.s3.list_objects_meta(self.packs_prefix())
+        pending_packs, stale_markers = self._pending_packs(now_dt)
+
+        # Phase 2: Fail-Closed Mark — re-read committed ring and union all referenced_packs
+        committed_ring, _, c_warns = self.read_ring(verify=True)
+        if committed_ring is None:
+            raise GCAbortError("Committed ring vanished before Phase 2 mark; aborting sweep")
+        committed_entries, c_ewarns = self._valid_entries(committed_ring)
+        try:
+            self._assert_ring_intact(committed_ring, [], "prune")
+        except RingCorruptError as exc:
+            raise GCAbortError(str(exc)) from exc
+        if c_warns or c_ewarns:
+            raise GCAbortError(
+                "Fail-closed GC abort: committed ring integrity check failed (" + "; ".join(c_warns + c_ewarns) + ")"
+            )
+        live_packs: Set[str] = set()
+        for e in committed_entries:
+            try:
+                m = self.fetch_manifest(e)
+            except Exception as exc:
+                raise GCAbortError(
+                    f"Fail-closed GC abort: cannot fetch/verify manifest for retained TXG {e['txg']}: {exc}"
+                ) from exc
+            live_packs.add(e["cas_root"]["pack_key"])
+            for pk in m.get("referenced_packs", []):
+                live_packs.add(pk)
+
+        deleted_packs: List[str] = []
+        skipped_grace: List[str] = []
+        skipped_pending: List[str] = []
+        skipped_foreign: List[str] = []
+        packs_prefix = self.packs_prefix()
+        for obj in all_packs:
+            k = obj["key"]
+            # R-07: only delete objects that are this dataset's own packs (<gen>/<name>.kpack).
+            if not k.startswith(packs_prefix) or not _PACK_NAME_RE.match(k[len(packs_prefix):]):
+                skipped_foreign.append(k)
+                continue
+            if k in live_packs:
+                continue
+            if k in pending_packs:
+                skipped_pending.append(k)
+                continue
+            age = (now_dt - obj["last_modified"]).total_seconds()
+            if age < grace_secs:
+                skipped_grace.append(k)
+                continue
+            # R-04: a deposed owner must not delete packs.
+            if self.epoch_store is not None:
+                self._verify_epoch_lease(epoch)
+            st = self.s3.delete(k)
+            if 200 <= st < 300 or st == 404:
+                deleted_packs.append(k)
+
+        for mk in stale_markers:
+            self.s3.delete(mk)
+
+        return {
+            "dry_run": False,
+            "retained_txgs": [int(e["txg"]) for e in committed_entries],
+            "pruned_txgs": pruned_txgs,
+            "live_pack_count": len(live_packs),
+            "deleted_packs": deleted_packs,
+            "skipped_grace_packs": skipped_grace,
+            "skipped_pending_packs": skipped_pending,
+            "skipped_foreign_keys": skipped_foreign,
+            "warnings": warnings,
+            "metrics": self.s3.metrics(),
+        }

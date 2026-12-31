@@ -1,0 +1,41 @@
+{
+  "live_segments": [
+    "segments/02/0000000000000001/0000000000000002"
+  ],
+  "sealed_orphan_segments": [
+    "segments/02/0000000000000002/0000000000000002"
+  ],
+  "patched_sha256": "712b3070b12bad01869740a68ce66d3017d3352ac4d5147707cfadefcb1960fa",
+  "results": {
+    "stock": {
+      "seg_list_calls": 256,
+      "orphans_deleted": [
+        "segments/02/0000000000000002/0000000000000002"
+      ],
+      "live_segments_survived": [
+        "segments/02/0000000000000001/0000000000000002"
+      ],
+      "live_data_sha256_match": true,
+      "dummy_malformed_segment_kept": true,
+      "s3_delete_paths": [
+        "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>grail/orphantest/ds-orphan-stock/segments/02/0000000000000002/0000000000000002</Key></Object></Delete>"
+      ],
+      "sweep_log_line": "2026-12-31T12:46:10.755095Z  INFO zerofs::fs::store::extent::reclaim::cycle: orphan sweep: scanned 3 segment objects, reclaimed 1 orphan(s)"
+    },
+    "patched": {
+      "seg_list_calls": 1,
+      "orphans_deleted": [
+        "segments/02/0000000000000002/0000000000000002"
+      ],
+      "live_segments_survived": [
+        "segments/02/0000000000000001/0000000000000002"
+      ],
+      "live_data_sha256_match": true,
+      "dummy_malformed_segment_kept": true,
+      "s3_delete_paths": [
+        "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>grail/orphantest/ds-orphan-patched/segments/02/0000000000000002/0000000000000002</Key></Object></Delete>"
+      ],
+      "sweep_log_line": "2026-12-31T12:46:25.473121Z  INFO zerofs::fs::store::extent::reclaim::cycle: orphan sweep: scanned 3 segment objects, reclaimed 1 orphan(s)"
+    }
+  }
+}

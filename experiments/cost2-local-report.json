@@ -1,0 +1,66 @@
+{
+  "tests": {
+    "C2-01_mirror_flush_isolation": "PASS",
+    "C2-02_orphan_sweep_single_list": "PASS",
+    "C2-03_idle_class_b_polling_reduced": "PASS",
+    "C2-04_compat_skip_gated_and_fail_closed": "PASS",
+    "C2-05_two_way_compat_f46765f_stock_and_patched": "PASS",
+    "C2-06_crash_sigkill_and_active_fencing": "PASS"
+  },
+  "wire_metrics": {
+    "stock_first_init_plus_idle": {
+      "class_a": 288,
+      "put": 24,
+      "list": 263,
+      "class_b": 171,
+      "get": 162,
+      "head": 9,
+      "delete": 0
+    },
+    "patched_first_init_plus_idle": {
+      "class_a": 29,
+      "put": 22,
+      "list": 7,
+      "class_b": 74,
+      "get": 65,
+      "head": 9,
+      "delete": 2
+    },
+    "stock_idle_65s": {
+      "class_a": 0,
+      "put": 0,
+      "list": 0,
+      "class_b": 104,
+      "get": 104,
+      "head": 0,
+      "delete": 0
+    },
+    "patched_idle_65s": {
+      "class_a": 0,
+      "put": 0,
+      "list": 0,
+      "class_b": 16,
+      "get": 16,
+      "head": 0,
+      "delete": 0
+    },
+    "stock_cold_remount_sync": {
+      "class_a": 35,
+      "put": 19,
+      "list": 7,
+      "class_b": 64,
+      "get": 55,
+      "head": 9,
+      "delete": 0
+    },
+    "patched_cold_remount_sync": {
+      "class_a": 29,
+      "put": 15,
+      "list": 6,
+      "class_b": 63,
+      "get": 54,
+      "head": 9,
+      "delete": 0
+    }
+  }
+}

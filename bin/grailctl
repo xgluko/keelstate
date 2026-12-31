@@ -1,0 +1,3378 @@
+#!/usr/bin/env python3
+"""
+grailctl — Frozen coordinator contract CLI adapter for Keelstate (ZeroFS-on-R2).
+Stdlib-only Python 3.11+. Always emits exactly ONE JSON object on stdout; diagnostics on stderr.
+
+Exit codes:
+  0  success
+  2  invalid arguments or config
+  3  missing/rejected credentials, wrong ZeroFS password, or missing prerequisites
+  4  epoch conflict, fenced writer, or owned by another host
+  5  timeout or unknown remote outcome (reconcile with status before retrying)
+  6  local mount or daemon failure
+  7  admission control refused (max mounts, MemAvailable floor, or R2 Class A hard limit)
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+LIB_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "lib"))
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+
+import bot_ws_lib as lib
+import r2_usage
+import rpo_policy
+import s3_epoch
+try:
+    import pitr_lib
+    _PITR_IMPORT_ERR = None
+except Exception as _e:
+    pitr_lib = None  # type: ignore[assignment]
+    _PITR_IMPORT_ERR = str(_e)
+
+import sqlite_lane
+
+DEFAULT_R2_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".config", "grail", "r2-config.json")
+
+
+class GrailError(Exception):
+    def __init__(self, message: str, exit_code: int = 6, reason: Optional[str] = None, extra: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.reason = reason
+        self.extra = extra or {}
+
+
+def _emit(payload: Dict[str, Any], cfg_for_redact: Optional[Dict[str, Any]] = None) -> None:
+    txt = json.dumps(payload, indent=2)
+    if cfg_for_redact:
+        txt = lib.redact_secrets(txt, cfg_for_redact)
+    print(txt)
+
+
+def _sudo_nopass_available() -> bool:
+    try:
+        r = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=3)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_guard_mode(requested: str) -> str:
+    m = (requested or "auto").strip().lower()
+    if m == "auto":
+        return "sudo" if _sudo_nopass_available() else "rootless"
+    if m in ("sudo", "rootless", "none"):
+        return m
+    raise GrailError(f"Invalid guard_mode: {requested!r}", exit_code=2, reason="invalid_config")
+
+
+def _load_raw_config(config_path: Optional[str]) -> Dict[str, Any]:
+    cpath = config_path or os.environ.get("GRAIL_CONFIG")
+    if not cpath:
+        return {}
+    if not os.path.exists(cpath):
+        raise GrailError(f"Config file not found: {cpath}", exit_code=2, reason="config_not_found")
+    try:
+        with open(cpath, "rb") as f:
+            raw = f.read()
+        if cpath.endswith(".toml"):
+            return tomllib.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        raise GrailError(f"Failed to parse config '{cpath}': {e}", exit_code=2, reason="invalid_config") from e
+
+
+def _load_r2_config(r2_config_path: Optional[str]) -> Dict[str, Any]:
+    """Load optional r2-config.json (endpoint, region, prefix, proton_pass vault/item/fields).
+    Never hardcodes an account; path is overridable via --r2-config or GRAIL_R2_CONFIG.
+    """
+    explicit = r2_config_path or os.environ.get("GRAIL_R2_CONFIG")
+    if explicit and explicit.lower() in ("none", "off", "false"):
+        return {}
+    path = explicit or (DEFAULT_R2_CONFIG_PATH if os.path.exists(DEFAULT_R2_CONFIG_PATH) else "")
+    if not path:
+        return {}
+    if not os.path.exists(path):
+        if explicit:
+            raise GrailError(f"R2 config file not found: {path}", exit_code=2, reason="config_not_found")
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        if explicit:
+            raise GrailError(f"Failed to parse R2 config '{path}': {e}", exit_code=2, reason="invalid_config") from e
+        return {}
+
+
+def _find_dataset_cfg(raw_cfg: Dict[str, Any], dataset_id: str) -> Dict[str, Any]:
+    datasets = raw_cfg.get("datasets") or []
+    if isinstance(datasets, list):
+        for item in datasets:
+            if isinstance(item, dict) and item.get("id") == dataset_id:
+                return dict(item)
+    elif isinstance(datasets, dict) and dataset_id in datasets:
+        d = dict(datasets[dataset_id])
+        d.setdefault("id", dataset_id)
+        return d
+    return {"id": dataset_id}
+
+
+def _sqlite_lane_setting(raw, ds, key, default):
+    val = default
+    for src in (raw, ds):
+        lane = src.get("sqlite_lane")
+        if isinstance(lane, dict) and lane.get(key) is not None:
+            val = lane[key]
+    return val
+
+
+def _resolve_sqlite_keep_previous(args, raw, ds) -> int:
+    val = getattr(args, "keep_previous", None)
+    if val is None:
+        ev = os.environ.get("GRAIL_SQLITE_LANE_KEEP_PREVIOUS")
+        val = ev if ev not in (None, "") else _sqlite_lane_setting(raw, ds, "keep_previous", 2)
+    try:
+        if isinstance(val, bool) or (isinstance(val, float) and not val.is_integer()):
+            raise ValueError()
+        n = int(val)
+        if n < 0:
+            raise ValueError()
+    except (TypeError, ValueError):
+        raise GrailError(f"sqlite_lane keep_previous must be an integer >= 0, got {val!r}", exit_code=2, reason="invalid_config")
+    return n
+
+
+def _resolve_sqlite_auto_gc(args, raw, ds) -> bool:
+    if getattr(args, "no_auto_gc", False):
+        return False
+    val = _sqlite_lane_setting(raw, ds, "auto_gc", True)
+    if isinstance(val, str):
+        return val.strip().lower() not in ("0", "false", "no", "off")
+    return bool(val)
+
+
+def _env_int(name: str, default: Optional[int]) -> Optional[int]:
+    v = os.environ.get(name)
+    if v is None or v == "":
+        return default
+    try:
+        return int(v)
+    except ValueError as e:
+        raise GrailError(f"Invalid integer in {name}={v!r}", exit_code=2, reason="invalid_config") from e
+
+
+def _env_float(name: str, default: Optional[float]) -> Optional[float]:
+    v = os.environ.get(name)
+    if v is None or v == "":
+        return default
+    try:
+        return float(v)
+    except ValueError as e:
+        raise GrailError(f"Invalid float in {name}={v!r}", exit_code=2, reason="invalid_config") from e
+
+def _sqlite_bool(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off"):
+            return False
+    raise GrailError(f"{name} must be a boolean, got {value!r}", exit_code=2, reason="invalid_config")
+
+
+def _resolve_sqlite_enabled(args, raw, ds) -> bool:
+    """Precedence: --enable-sqlite-lane > env > per-dataset > global > False.
+
+    An explicit false at a higher-precedence level disables a lower-level true (R-07).
+    """
+    if bool(getattr(args, "enable_sqlite_lane", False)):
+        return True
+    env = os.environ.get("GRAIL_SQLITE_LANE_ENABLED")
+    if env is not None and env.strip() != "":
+        return _sqlite_bool(env, "GRAIL_SQLITE_LANE_ENABLED")
+    for src in (ds, raw):
+        lane = src.get("sqlite_lane") if isinstance(src, dict) else None
+        if isinstance(lane, dict) and lane.get("enabled") is not None:
+            return _sqlite_bool(lane.get("enabled"), "sqlite_lane.enabled")
+    return False
+
+
+def _resolve_sqlite_interval(raw, ds) -> float:
+    """Tolerant parsing of interval_secs: accepts ints, floats and numeric strings (R-07)."""
+    val: Any = 5
+    for src in (raw, ds):
+        lane = src.get("sqlite_lane") if isinstance(src, dict) else None
+        if isinstance(lane, dict) and lane.get("interval_secs") not in (None, ""):
+            val = lane.get("interval_secs")
+    env = os.environ.get("GRAIL_SQLITE_LANE_INTERVAL_SECS")
+    if env is not None and env.strip() != "":
+        val = env
+    try:
+        if isinstance(val, bool):
+            raise ValueError()
+        secs = float(val)
+    except (TypeError, ValueError):
+        raise GrailError(f"sqlite_lane interval_secs must be a positive number, got {val!r}", exit_code=2, reason="invalid_config")
+    if not (secs > 0) or secs != secs or secs == float("inf"):
+        raise GrailError(f"sqlite_lane interval_secs must be a positive number, got {val!r}", exit_code=2, reason="invalid_config")
+    return secs
+
+
+def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    raw = _load_raw_config(getattr(args, "config", None))
+    r2_file = _load_r2_config(getattr(args, "r2_config", None))
+    ds_id = dataset_override if dataset_override is not None else getattr(args, "dataset", None)
+    ds = _find_dataset_cfg(raw, ds_id) if ds_id else {}
+
+    r2 = raw.get("r2") if isinstance(raw.get("r2"), dict) else {}
+    adm = raw.get("admission") if isinstance(raw.get("admission"), dict) else {}
+    bud = raw.get("budget") if isinstance(raw.get("budget"), dict) else {}
+    pp_file = r2_file.get("proton_pass") if isinstance(r2_file.get("proton_pass"), dict) else {}
+    pp_fields_file = pp_file.get("fields") if isinstance(pp_file.get("fields"), dict) else {}
+    pp_fields_cfg = r2.get("pp_fields") if isinstance(r2.get("pp_fields"), dict) else {}
+
+    host_id = os.environ.get("GRAIL_HOST_ID") or raw.get("host_id") or socket.gethostname()
+    registry_dir = (
+        getattr(args, "registry_dir", None)
+        or os.environ.get("GRAIL_REGISTRY_DIR")
+        or raw.get("registry_dir")
+        or os.path.join(tempfile.gettempdir(), f"grail-state-{os.getuid()}", host_id)
+    )
+    runtime_dir = (
+        getattr(args, "runtime_dir", None)
+        or os.environ.get("GRAIL_RUNTIME_DIR")
+        or raw.get("runtime_dir")
+        or lib.default_runtime_dir()
+    )
+    mount_root = (
+        getattr(args, "mount_root", None)
+        or os.environ.get("GRAIL_MOUNT_ROOT")
+        or raw.get("mount_root")
+        or os.path.join(tempfile.gettempdir(), f"grail-mnt-{os.getuid()}")
+    )
+    zerofs_bin = os.environ.get("GRAIL_ZEROFS_BIN") or os.environ.get("BOT_WS_ZEROFS_BIN") or raw.get("zerofs_bin") or lib.DEFAULT_ZEROFS_BIN
+    bot_ws_bin = os.environ.get("GRAIL_BOT_WS_BIN") or raw.get("bot_ws_bin") or os.path.join(SCRIPT_DIR, "bot-ws")
+    pp_bin = getattr(args, "pp_bin", None) or os.environ.get("GRAIL_PP_BIN") or os.environ.get("PP_BIN") or raw.get("pp_bin") or shutil.which("pp") or ""
+
+    endpoint = (
+        os.environ.get("GRAIL_R2_ENDPOINT")
+        or os.environ.get("BOT_WS_S3_ENDPOINT")
+        or r2.get("endpoint")
+        or r2_file.get("endpoint")
+        or ""
+    )
+    bucket = (
+        os.environ.get("GRAIL_R2_BUCKET")
+        or r2.get("bucket")
+        or (r2_file.get("planned_buckets") or {}).get("prod_personal")
+        or ""
+    )
+    region = (
+        os.environ.get("GRAIL_R2_REGION")
+        or os.environ.get("BOT_WS_REGION")
+        or r2.get("region")
+        or r2_file.get("region")
+        or "auto"
+    )
+    prefix = (
+        os.environ.get("GRAIL_R2_PREFIX")
+        or ds.get("prefix")
+        or r2.get("prefix")
+        or r2_file.get("prefix")
+        or "keelstate/v1"
+    )
+    allow_http_raw = os.environ.get("GRAIL_ALLOW_HTTP") or os.environ.get("BOT_WS_ALLOW_HTTP")
+    if allow_http_raw is None:
+        allow_http_val = r2.get("allow_http")
+        if allow_http_val is None:
+            allow_http = endpoint.startswith("http://")
+        else:
+            allow_http = bool(allow_http_val) if isinstance(allow_http_val, bool) else str(allow_http_val).lower() == "true"
+    else:
+        allow_http = str(allow_http_raw).lower() in ("1", "true", "yes")
+
+    # Configurable Proton Pass vault/item/fields (no hardcoded account)
+    pp_vault = (
+        os.environ.get("GRAIL_PP_VAULT")
+        or r2.get("pp_vault")
+        or pp_file.get("vault")
+        or ""
+    )
+    pp_item = (
+        os.environ.get("GRAIL_PP_ITEM")
+        or r2.get("pp_item")
+        or pp_file.get("item")
+        or pp_file.get("planned_item")
+        or ""
+    )
+    pp_ak_field = pp_fields_cfg.get("access_key_id") or pp_fields_file.get("access_key_id") or "access_key_id"
+    pp_sk_field = pp_fields_cfg.get("secret_access_key") or pp_fields_file.get("secret_access_key") or "secret_access_key"
+
+    # Guard mode: CLI > env > dataset > top-level > auto
+    req_guard = (
+        getattr(args, "guard_mode", None)
+        or os.environ.get("GRAIL_GUARD_MODE")
+        or ds.get("guard_mode")
+        or raw.get("guard_mode")
+        or ("sudo" if ds.get("sudo_mount") is True else ("rootless" if ds.get("sudo_mount") is False else "auto"))
+    )
+
+    # Secrets from environment (populated directly, via GRAIL_BUNDLE, or via pp run --env-file)
+    bundle_raw = os.environ.get("GRAIL_BUNDLE") or ""
+    bundle_ak, bundle_sk, bundle_mk = "", "", ""
+    if bundle_raw:
+        try:
+            bundle_ak, bundle_sk, bundle_mk = lib.parse_grail_bundle(bundle_raw)
+        except ValueError as e:
+            raise GrailError(str(e), exit_code=3, reason="invalid_bundle") from e
+
+    ak = os.environ.get("AWS_ACCESS_KEY_ID") or os.environ.get("BOT_WS_ACCESS_KEY") or bundle_ak
+    sk = os.environ.get("AWS_SECRET_ACCESS_KEY") or os.environ.get("BOT_WS_SECRET_KEY") or bundle_sk
+    master_key = os.environ.get("GRAIL_MASTER_KEY") or bundle_mk
+
+    pw = ""
+    if ds_id:
+        suf = lib.normalize_ws_env_suffix(ds_id)
+        pw = os.environ.get(f"ZEROFS_PASSWORD_{suf}") or os.environ.get(f"BOT_WS_PASSWORD_{suf}") or ""
+    if not pw:
+        pw = os.environ.get("ZEROFS_PASSWORD") or os.environ.get("BOT_WS_PASSWORD") or ""
+    if not pw and master_key and ds_id:
+        pw = lib.derive_volume_password(master_key, ds_id)
+
+    s3_url = f"s3://{bucket}/{prefix.strip('/')}" if (bucket and prefix.strip("/")) else (f"s3://{bucket}" if bucket else "")
+    idle_unmount_secs = _env_int(
+        "GRAIL_IDLE_UNMOUNT_SECS",
+        int(ds.get("idle_unmount_secs", raw.get("idle_unmount_secs", 0)) or 0),
+    ) or 0
+
+    sync_profile = getattr(args, "profile", None)
+    if sync_profile is None:
+        sync_profile = ds.get("sync_profile", raw.get("sync_profile", "default"))
+    if sync_profile not in ("default", "mirror"):
+        raise GrailError(f"Invalid sync_profile: {sync_profile!r} (expected 'default' or 'mirror')", exit_code=2, reason="invalid_config")
+    default_flush_secs = 300 if sync_profile == "mirror" else 10
+    if sync_profile == "mirror":
+        # Top-level config flush_secs (e.g. 10s for default profile) must NOT silently drag
+        # mirror profile down to 10s; honor explicit per-dataset flush_secs, mirror_flush_secs,
+        # or GRAIL_MIRROR_FLUSH_SECS (clamped [10, 900], default 300s).
+        if ds.get("flush_secs") is not None:
+            resolved_flush_secs = int(ds["flush_secs"])
+        else:
+            env_mf = _env_int("GRAIL_MIRROR_FLUSH_SECS", None)
+            raw_mf = raw.get("mirror_flush_secs")
+            resolved_flush_secs = int(env_mf if env_mf is not None else (raw_mf if raw_mf is not None else 300))
+        resolved_flush_secs = max(10, min(900, resolved_flush_secs))
+    else:
+        resolved_flush_secs = int(ds.get("flush_secs", raw.get("flush_secs", default_flush_secs)))
+
+    # Mirror profile resource & reclaim defaults (untouched in default profile)
+    reclaim_dead_pct = ds.get("reclaim_dead_pct", raw.get("reclaim_dead_pct", 35 if sync_profile == "mirror" else None))
+    max_repacks = ds.get("max_concurrent_repacks", raw.get("max_concurrent_repacks", 1 if sync_profile == "mirror" else None))
+    max_compactions = ds.get("max_concurrent_compactions", raw.get("max_concurrent_compactions", 2 if sync_profile == "mirror" else None))
+
+    # Opt-in ZeroFS patched binary cost-tuning knobs (stock ZeroFS ignores unknown env vars safely)
+    raw_tuning = ds.get("zerofs_cost_tuning", raw.get("zerofs_cost_tuning", False))
+    cli_tuning = bool(getattr(args, "cost_tuning", False))
+    env_tuning = str(os.environ.get("GRAIL_ZEROFS_COST_TUNING", "")).strip().lower() in ("1", "true", "yes")
+    def _to_bool(v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+    if isinstance(raw_tuning, dict):
+        cost_tuning_cfg: Dict[str, Any] = dict(raw_tuning)
+        cost_tuning_enabled = _to_bool(cost_tuning_cfg.get("enabled", True)) or cli_tuning or env_tuning
+    else:
+        cost_tuning_cfg = {}
+        cost_tuning_enabled = _to_bool(raw_tuning) or cli_tuning or env_tuning
+
+    def _parse_finite_float(val: Any, name: str, default: float) -> float:
+        if val is None or val == "":
+            return default
+        try:
+            f = float(val)
+        except (TypeError, ValueError) as e:
+            raise GrailError(f"Invalid float for {name}={val!r}", exit_code=2, reason="invalid_config") from e
+        if not math.isfinite(f):
+            raise GrailError(f"Non-finite float for {name}={val!r}", exit_code=2, reason="invalid_config")
+        return f
+
+    # Lease polling is opt-in (experimental: shortens stale reads from ~25 s to ~7 s).
+    # Default 0 keeps the watchdog lifecycle identical to the pre-lease behavior.
+    cli_fp = getattr(args, "fencing_poll_secs", None)
+    raw_fp = ds.get("fencing_poll_secs", raw.get("fencing_poll_secs", 0.0))
+    env_fp = _env_float("GRAIL_FENCING_POLL_SECS", None)
+    fp_val = _parse_finite_float(cli_fp if cli_fp is not None else (env_fp if env_fp is not None else raw_fp), "fencing_poll_secs", 0.0)
+    fencing_poll_secs = 0.0 if fp_val <= 0.0 else max(0.5, min(60.0, fp_val))
+
+    cli_lt = getattr(args, "lease_ttl_secs", None)
+    raw_lt = ds.get("lease_ttl_secs", raw.get("lease_ttl_secs", 30.0))
+    env_lt = _env_float("GRAIL_LEASE_TTL_SECS", None)
+    lt_val = _parse_finite_float(cli_lt if cli_lt is not None else (env_lt if env_lt is not None else raw_lt), "lease_ttl_secs", 30.0)
+    if lt_val <= 0.0:
+        lease_ttl_secs = 0.0
+    else:
+        min_ttl = max(2.0, fencing_poll_secs * 2.0) if fencing_poll_secs > 0.0 else 2.0
+        lease_ttl_secs = max(min_ttl, min(300.0, lt_val))
+
+    # Optional takeover hook (off by default): command/script run on OLD host upon fencing
+    cli_hook = getattr(args, "takeover_hook", None)
+    env_hook = os.environ.get("GRAIL_TAKEOVER_HOOK")
+    raw_hook = ds.get("takeover_hook", raw.get("takeover_hook", None))
+    if cli_hook is not None:
+        takeover_hook = cli_hook
+    elif env_hook is not None:
+        takeover_hook = env_hook
+    else:
+        takeover_hook = raw_hook
+    if isinstance(takeover_hook, str):
+        takeover_hook = takeover_hook.strip() or None
+    elif isinstance(takeover_hook, list):
+        takeover_hook = [str(x) for x in takeover_hook] if takeover_hook else None
+    elif takeover_hook is not None:
+        raise GrailError(f"Invalid takeover_hook type: {type(takeover_hook).__name__}", exit_code=2, reason="invalid_config")
+
+    cli_ht = getattr(args, "takeover_hook_timeout_secs", None)
+    raw_ht = ds.get("takeover_hook_timeout_secs", raw.get("takeover_hook_timeout_secs", 15.0))
+    env_ht = _env_float("GRAIL_TAKEOVER_HOOK_TIMEOUT_SECS", None)
+    ht_val = _parse_finite_float(cli_ht if cli_ht is not None else (env_ht if env_ht is not None else raw_ht), "takeover_hook_timeout_secs", 15.0)
+    takeover_hook_timeout_secs = max(1.0, min(120.0, ht_val))
+
+    cfg = {
+        "schema_version": raw.get("schema_version", 1),
+        "sync_profile": sync_profile,
+        "host_id": host_id,
+        "registry_dir": os.path.abspath(registry_dir),
+        "runtime_dir": os.path.abspath(runtime_dir),
+        "mount_root": os.path.abspath(mount_root),
+        "zerofs_bin": zerofs_bin,
+        "bot_ws_bin": bot_ws_bin,
+        "pp_bin": pp_bin,
+        "pp_vault": pp_vault,
+        "pp_item": pp_item,
+        "pp_ak_field": pp_ak_field,
+        "pp_sk_field": pp_sk_field,
+        "s3_url": s3_url,
+        "s3_endpoint": endpoint,
+        "bucket": bucket,
+        "prefix": prefix.strip("/"),
+        "region": region,
+        "allow_http": "true" if allow_http else "false",
+        "access_key": ak,
+        "secret_key": sk,
+        "password": pw,
+        "master_key": master_key,
+        "bundle": bundle_raw,
+        "guard_mode": req_guard,
+        "flush_secs": resolved_flush_secs,
+        "reclaim_dead_pct": int(reclaim_dead_pct) if reclaim_dead_pct is not None else None,
+        "max_concurrent_repacks": int(max_repacks) if max_repacks is not None else None,
+        "max_concurrent_compactions": int(max_compactions) if max_compactions is not None else None,
+        "cost_tuning_enabled": cost_tuning_enabled,
+        "cost_tuning": cost_tuning_cfg,
+        "fencing_poll_secs": fencing_poll_secs,
+        "lease_ttl_secs": lease_ttl_secs,
+        "takeover_hook": takeover_hook,
+        "takeover_hook_timeout_secs": takeover_hook_timeout_secs,
+        "ignore_fsync": sync_profile == "mirror",
+        "warm_metadata": (os.environ.get("GRAIL_WARM_METADATA") or str(ds.get("warm_metadata", raw.get("warm_metadata", "off")))).strip().lower(),
+        "idle_unmount_secs": int(idle_unmount_secs),
+        "mem_gb": float(ds.get("mem_gb", raw.get("mem_gb", 0.25))),
+        "disk_gb": float(ds.get("disk_gb", raw.get("disk_gb", 1.0))),
+        "admission": {
+            "mem_floor_mib": _env_int("GRAIL_MEM_FLOOR_MIB", int(adm.get("mem_floor_mib", 4096))),
+            "safety_reserve_mib": _env_int("GRAIL_SAFETY_RESERVE_MIB", int(adm.get("safety_reserve_mib", 1024))),
+            "per_mount_peak_mib": _env_int("GRAIL_PER_MOUNT_PEAK_MIB", int(adm.get("per_mount_peak_mib", 600))),
+            "max_mounts": _env_int("GRAIL_MAX_MOUNTS", int(adm.get("max_mounts", 10))),
+        },
+        "budget": {
+            "class_a_warn": _env_int("GRAIL_R2_CLASS_A_WARN", int(bud.get("class_a_warn", r2_usage.DEFAULT_CLASS_A_WARN))),
+            "class_a_hard_limit": _env_int("GRAIL_R2_CLASS_A_HARD_LIMIT", int(bud.get("class_a_hard_limit", r2_usage.DEFAULT_CLASS_A_HARD_LIMIT))),
+            "per_volume_class_a_hard_limit": _env_int("GRAIL_R2_PER_VOLUME_HARD_LIMIT", bud.get("per_volume_class_a_hard_limit")),
+        },
+        "rpo": rpo_policy.resolve_rpo_config(raw, ds),
+        "sqlite_lane": {
+            "enabled": _resolve_sqlite_enabled(args, raw, ds),
+            "interval_secs": _resolve_sqlite_interval(raw, ds),
+            "keep_previous": _resolve_sqlite_keep_previous(args, raw, ds),
+            "auto_gc": _resolve_sqlite_auto_gc(args, raw, ds),
+            "checkpoint_frames": _env_int(
+                "GRAIL_SQLITE_LANE_CHECKPOINT_FRAMES",
+                int((raw.get("sqlite_lane") if isinstance(raw.get("sqlite_lane"), dict) else {}).get("checkpoint_frames", 1000) or 1000),
+            ) or 1000,
+        },
+        "raw_datasets": raw.get("datasets") or [],
+    }
+    return cfg, ds
+
+
+def _maybe_reexec_via_pp(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> None:
+    """If secrets are not in env and --env-file or credential_ref/password_ref/r2-config exist, resolve via pp run --env-file."""
+    if args.cmd in ("unmount", "provision-password", "cadence") or os.environ.get("GRAIL_PP_RESOLVED") == "1":
+        return
+    need_ak_sk = not (cfg["access_key"] and cfg["secret_key"])
+    need_pw = (args.cmd in ("preflight", "promote", "reconcile", "sqlite-lane")) and not cfg["password"]
+    need_mk = (args.cmd == "history") and not cfg["master_key"]
+    if not (need_ak_sk or need_pw or need_mk):
+        return
+
+    env_file_arg = getattr(args, "env_file", None)
+    cred_ref = ds.get("credential_ref")
+    if not cred_ref and need_ak_sk and cfg.get("pp_item"):
+        cred_ref = f"pass://{cfg['pp_vault']}/{cfg['pp_item']}"
+    pw_ref = ds.get("password_ref")
+    bundle_ref = ds.get("bundle_ref") or cfg.get("pp_bundle_ref")
+    mk_ref = ds.get("master_key_ref")
+
+    if not (env_file_arg or bundle_ref or (need_ak_sk and cred_ref) or (need_pw and (pw_ref or mk_ref))):
+        return
+    pp_bin = cfg.get("pp_bin")
+    if not pp_bin or not os.path.exists(pp_bin):
+        return
+
+    tmp_env = None
+    try:
+        if env_file_arg:
+            target_env = env_file_arg
+        else:
+            lib.ensure_runtime_dir(cfg["runtime_dir"])
+            fd, tmp_env = tempfile.mkstemp(prefix="grail-pp-", suffix=".env", dir=cfg["runtime_dir"])
+            lines: List[str] = []
+            if bundle_ref and (need_ak_sk or need_pw):
+                lines.append(f"GRAIL_BUNDLE={bundle_ref}")
+            else:
+                if need_ak_sk and cred_ref:
+                    base = cred_ref.rstrip("/")
+                    lines.append(f"AWS_ACCESS_KEY_ID={base}/{cfg['pp_ak_field']}")
+                    lines.append(f"AWS_SECRET_ACCESS_KEY={base}/{cfg['pp_sk_field']}")
+                if need_pw and pw_ref:
+                    lines.append(f"ZEROFS_PASSWORD={pw_ref}")
+                elif need_pw and mk_ref:
+                    lines.append(f"GRAIL_MASTER_KEY={mk_ref}")
+            if not lines:
+                os.close(fd)
+                return
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            os.chmod(tmp_env, 0o600)
+            target_env = tmp_env
+
+        child_env = os.environ.copy()
+        child_env["GRAIL_PP_RESOLVED"] = "1"
+        child_env.setdefault("GROK_BOT_NAME", "Keelstate")
+        cmd = [pp_bin, "run", "--env-file", target_env, "--", sys.executable, os.path.abspath(__file__)] + sys.argv[1:]
+        r = subprocess.run(cmd, env=child_env)
+        sys.exit(r.returncode)
+    finally:
+        if tmp_env and os.path.exists(tmp_env):
+            try:
+                os.unlink(tmp_env)
+            except OSError:
+                pass
+
+
+def _make_epoch_store(cfg: Dict[str, Any], dataset_id: str) -> s3_epoch.EpochStore:
+    if not cfg["s3_endpoint"] or not cfg["bucket"]:
+        raise GrailError("Missing R2 endpoint or bucket in config/env", exit_code=2, reason="invalid_config")
+    if not cfg["access_key"] or not cfg["secret_key"]:
+        raise GrailError("Missing S3/R2 access_key or secret_key", exit_code=3, reason="missing_credentials")
+    cli = s3_epoch.S3Client(
+        endpoint=cfg["s3_endpoint"],
+        bucket=cfg["bucket"],
+        access_key=cfg["access_key"],
+        secret_key=cfg["secret_key"],
+        region=cfg["region"],
+        timeout=20.0,
+        usage_registry_dir=cfg["registry_dir"],
+        usage_dataset=dataset_id,
+    )
+    return s3_epoch.EpochStore(cli, base_prefix=cfg["prefix"])
+
+
+def _state_path(cfg: Dict[str, Any], dataset_id: str) -> str:
+    return os.path.join(cfg["registry_dir"], "workspaces", dataset_id, "state.json")
+
+
+def _count_active_mounts(cfg: Dict[str, Any], exclude_dataset: Optional[str] = None) -> int:
+    wroot = os.path.join(cfg["registry_dir"], "workspaces")
+    if not os.path.isdir(wroot):
+        return 0
+    active = 0
+    for name in os.listdir(wroot):
+        if exclude_dataset and name == exclude_dataset:
+            continue
+        st = lib.read_json_safe(os.path.join(wroot, name, "state.json"))
+        if not st:
+            continue
+        if lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime")) and lib.is_fuse_mounted(
+            st.get("mnt", ""), expected_mount_id=st.get("mount_id")
+        ):
+            active += 1
+    return active
+
+
+def _check_admission_and_budget(cfg: Dict[str, Any], dataset_id: str) -> Dict[str, Any]:
+    """Enforce concurrent mount cap, MemAvailable floor, and R2 Class A monthly hard limit. Raises GrailError(7)."""
+    bud = cfg["budget"]
+    ust = r2_usage.get_month_usage(
+        cfg["registry_dir"],
+        dataset=dataset_id,
+        warn_threshold=int(bud["class_a_warn"]),
+        hard_limit=int(bud["class_a_hard_limit"]),
+        per_volume_hard_limit=bud.get("per_volume_class_a_hard_limit"),
+    )
+    if ust["budget_state"] == "hard_limit":
+        raise GrailError(
+            f"R2 Class A monthly hard limit reached (total={ust['total']['class_a']}, limit={ust['hard_limit']})",
+            exit_code=7,
+            reason="r2_class_a_hard_limit",
+            extra={"r2_usage": ust},
+        )
+
+    adm = cfg["admission"]
+    active = _count_active_mounts(cfg, exclude_dataset=dataset_id)
+    mem_avail = lib.read_mem_available_mib()
+    floor_mib = int(adm["mem_floor_mib"])
+    reserve_mib = int(adm["safety_reserve_mib"])
+    peak_mib = max(1, int(adm["per_mount_peak_mib"]))
+    max_mounts = int(adm["max_mounts"])
+
+    dynamic_cap = max(0, int((mem_avail - floor_mib - reserve_mib) // peak_mib))
+    effective_cap = min(max_mounts, dynamic_cap) if dynamic_cap > 0 else 0
+
+    if active >= max_mounts:
+        raise GrailError(
+            f"Admission refused: active mounts ({active}) reached max_mounts ({max_mounts})",
+            exit_code=7,
+            reason="max_mounts_reached",
+            extra={"active_mounts": active, "max_mounts": max_mounts, "mem_available_mib": mem_avail},
+        )
+    if mem_avail < (floor_mib + peak_mib) or (active + 1) > max(1, effective_cap) and mem_avail < (floor_mib + reserve_mib + peak_mib):
+        raise GrailError(
+            f"Admission refused: MemAvailable {mem_avail} MiB below floor+reserve+peak ({floor_mib}+{reserve_mib}+{peak_mib} MiB)",
+            exit_code=7,
+            reason="mem_floor_reached",
+            extra={"active_mounts": active, "mem_available_mib": mem_avail, "effective_cap": effective_cap},
+        )
+    cadence_prio = rpo_policy.compute_effective_cadence(
+        int(ust["total"]["class_a"]),
+        int(ust["total"]["class_b"]),
+        cfg["rpo"],
+        is_priority=True,
+    )
+    return {
+        "active_mounts": active,
+        "effective_cap": effective_cap,
+        "mem_available_mib": mem_avail,
+        "r2_usage": ust,
+        "cadence": cadence_prio,
+    }
+
+
+def _spawn_watchdog(bot_ws_bin: str, spath: str, wd_log: str) -> Tuple[int, Optional[int]]:
+    with open(wd_log, "a") as wlog:
+        wp = subprocess.Popen(
+            [sys.executable, bot_ws_bin, "_watchdog", spath],
+            stdout=wlog,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=lib.sanitized_child_env(),
+            start_new_session=True,
+        )
+    return wp.pid, lib.read_proc_starttime(wp.pid)
+
+
+def _compat_marker_path(registry_dir: str, endpoint: str, bucket: str) -> str:
+    h = hashlib.sha256(f"{endpoint.rstrip('/')}|{bucket}".encode("utf-8")).hexdigest()[:16]
+    return os.path.join(registry_dir, f"compat_verified_{h}.json")
+
+
+def _ensure_compat_verified(cfg: Dict[str, Any], store: Optional[s3_epoch.EpochStore]) -> bool:
+    """Orchestrator gate for ZEROFS_SKIP_COMPAT_CHECK=1: require a verified CAS probe for (endpoint, bucket) within 7d."""
+    if store is None or not cfg.get("s3_endpoint") or not cfg.get("bucket"):
+        return False
+    mpath = _compat_marker_path(cfg["registry_dir"], cfg["s3_endpoint"], cfg["bucket"])
+    rec = lib.read_json_safe(mpath)
+    now = time.time()
+    if (
+        isinstance(rec, dict)
+        and rec.get("ok") is True
+        and rec.get("endpoint") == cfg["s3_endpoint"].rstrip("/")
+        and rec.get("bucket") == cfg["bucket"]
+        and 0 <= (now - float(rec.get("ts", 0) or 0)) < 7 * 86400
+    ):
+        return True
+    try:
+        probe = store.verify_cas_support()
+    except s3_epoch.S3EpochError as e:
+        raise GrailError(f"Bucket CAS compatibility verification failed: {e}", exit_code=3, reason="cas_probe_failed") from e
+    probe["ts"] = now
+    lib.write_json_atomic(mpath, probe)
+    return True
+
+
+def _build_zerofs_cost_env(cfg: Dict[str, Any], store: Optional[s3_epoch.EpochStore]) -> Dict[str, str]:
+    if not cfg.get("cost_tuning_enabled"):
+        return {}
+    t = cfg.get("cost_tuning") or {}
+    env: Dict[str, str] = {}
+    if t.get("orphan_sweep_single_list", True):
+        env["ZEROFS_ORPHAN_SWEEP_SINGLE_LIST"] = "1"
+    env["ZEROFS_ORPHAN_SWEEP_INTERVAL_SECS"] = str(int(t.get("orphan_sweep_interval_secs", 604800)))
+    env["ZEROFS_SLATEDB_GC_INTERVAL_SECS"] = str(int(t.get("slatedb_gc_interval_secs", 21600)))
+    if t.get("defer_startup_reclaim", False):
+        env["ZEROFS_DEFER_STARTUP_RECLAIM"] = "1"
+    env["ZEROFS_MANIFEST_POLL_SECS"] = str(int(t.get("manifest_poll_secs", 30)))
+    env["ZEROFS_COMPACTOR_POLL_SECS"] = str(int(t.get("compactor_poll_secs", 30)))
+    if t.get("skip_compat_check", True):
+        if _ensure_compat_verified(cfg, store):
+            env["ZEROFS_SKIP_COMPAT_CHECK"] = "1"
+    return env
+
+
+def _mount_internal(
+    cfg: Dict[str, Any],
+    dataset_id: str,
+    guard_mode: str,
+    epoch: int,
+    generation: int,
+    store: Optional[s3_epoch.EpochStore] = None,
+    handover: bool = True,
+    spawn_tracker: Optional[Dict[str, bool]] = None,
+    used_ro_pw_check: bool = False,
+) -> Dict[str, Any]:
+    """Perform the ZeroFS mount via bot-ws library primitives under workspace_lock (caller holds lock).
+    Re-verifies S3 epoch ownership immediately before and after spawning ZeroFS to prevent a slow
+    promoter from fencing a newer authoritative owner.
+    """
+    t0 = time.monotonic()
+    sdir = cfg["registry_dir"]
+    rdir = os.path.join(cfg["runtime_dir"], "workspaces", dataset_id)
+    wdir = os.path.join(sdir, "workspaces", dataset_id)
+    os.makedirs(wdir, exist_ok=True)
+    lib.ensure_runtime_dir(cfg["runtime_dir"])
+    lib.ensure_runtime_dir(rdir)
+    spath = _state_path(cfg, dataset_id)
+
+    # Clean up any previous local instance for this dataset before fresh mount
+    prev = lib.read_json_safe(spath)
+    if prev:
+        prev_cpath = prev.get("cfg_path", "")
+        _prev_flush_failed = None
+        _prev_deposed = False
+        if store is not None:
+            _replaced0 = getattr(store, "last_replaced_rec", None)
+            if isinstance(_replaced0, dict):
+                try:
+                    _pe = prev.get("pre_promote_epoch", prev.get("epoch"))
+                    _prev_deposed = not (
+                        _replaced0.get("owner") == (prev.get("host_id") or cfg["host_id"])
+                        and int(_replaced0.get("epoch", -1)) == int(_pe if _pe is not None else -2)
+                    )
+                except (TypeError, ValueError):
+                    _prev_deposed = False
+        if (
+            not _prev_deposed
+            and prev_cpath
+            and os.path.exists(prev_cpath)
+            and lib.pid_matches(prev.get("srv_pid"), prev.get("srv_starttime"))
+            and not lib.check_fenced_in_log(prev.get("srv_log", ""))
+        ):
+            try:
+                lib.zerofs_flush(cfg["zerofs_bin"], prev_cpath, timeout=10.0)
+            except Exception as _fe:
+                _prev_flush_failed = _fe
+        _prev_still_owner = True
+        if store is not None:
+            _replaced = getattr(store, "last_replaced_rec", None)
+            if isinstance(_replaced, dict):
+                try:
+                    # promoting_state already stores the bumped epoch; compare the predecessor epoch.
+                    _prev_epoch = prev.get("pre_promote_epoch", prev.get("epoch"))
+                    _prev_still_owner = (
+                        _replaced.get("owner") == (prev.get("host_id") or cfg["host_id"])
+                        and int(_replaced.get("epoch", -1)) == int(_prev_epoch if _prev_epoch is not None else -2)
+                    )
+                except (TypeError, ValueError):
+                    _prev_still_owner = True
+        if (
+            _prev_flush_failed is not None
+            and _prev_still_owner
+            and lib.pid_matches(prev.get("srv_pid"), prev.get("srv_starttime"))
+            and not lib.check_fenced_in_log(prev.get("srv_log", ""))
+        ):
+            # Do not tear down a live predecessor whose flush failed (e.g. R2 outage): keep its dirty data.
+            # If this local instance was already deposed before our CAS, do not abort the promote to preserve it.
+            raise GrailError(
+                f"Previous local instance flush failed; keeping it alive to preserve data: {_prev_flush_failed}",
+                exit_code=5,
+                reason="handover_flush_failed",
+            )
+        if prev.get("watchdog_pid"):
+            lib.terminate_pid(prev["watchdog_pid"], timeout=2.0, expected_starttime=prev.get("watchdog_starttime"))
+        prev_mnt = prev.get("mnt")
+        prev_sudo = bool(prev.get("sudo_mount", False))
+        if prev_mnt and lib.is_fuse_mounted(prev_mnt, expected_mount_id=prev.get("mount_id")):
+            lib.unmount_fuse(prev_mnt, use_sudo=prev_sudo, expected_mount_id=prev.get("mount_id"))
+        lib.terminate_pid(prev.get("mnt_pid"), timeout=3.0, expected_starttime=prev.get("mnt_starttime"), use_sudo=prev_sudo)
+        if _prev_deposed and lib.pid_matches(prev.get("srv_pid"), prev.get("srv_starttime")):
+            # Deposed predecessor: SIGKILL, never SIGTERM, so it cannot attempt graceful writeback.
+            try:
+                os.kill(int(prev["srv_pid"]), signal.SIGKILL)
+            except (OSError, TypeError, ValueError):
+                pass
+        else:
+            lib.terminate_pid(prev.get("srv_pid"), timeout=3.0, expected_starttime=prev.get("srv_starttime"))
+
+    public_mnt = os.path.join(cfg["mount_root"], dataset_id)
+    sudo_mount = (guard_mode == "sudo")
+    if guard_mode == "sudo":
+        if not _sudo_nopass_available():
+            raise GrailError("guard_mode=sudo requires passwordless sudo", exit_code=3, reason="sudo_unavailable")
+        lib.ensure_guarded_mountpoint_sudo(public_mnt)
+        actual_mnt = public_mnt
+    elif guard_mode == "rootless":
+        actual_mnt = os.path.join(rdir, "mnt")
+        lib.ensure_guarded_mountpoint_rootless(public_mnt, actual_mnt)
+    else:
+        os.makedirs(public_mnt, exist_ok=True)
+        actual_mnt = public_mnt
+
+    cache_dir = os.path.join(rdir, f"cache-e{epoch}-{int(time.time()*1000)}-{os.getpid()}") if handover else os.path.join(rdir, "cache")
+    if os.path.exists(cache_dir) and handover:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    os.makedirs(cache_dir, exist_ok=True)
+
+    inst_tok = secrets.token_hex(4)
+    cfg_path = os.path.join(rdir, f"c-{inst_tok}.toml")
+    sock_9p = os.path.join(rdir, f"9-{inst_tok}.sock")
+    sock_rpc = os.path.join(rdir, f"r-{inst_tok}.sock")
+    srv_log = os.path.join(wdir, "srv.log")
+    mnt_log = os.path.join(wdir, "mnt.log")
+    wd_log = os.path.join(wdir, "watchdog.log")
+    s3_url = lib.workspace_s3_url(cfg, dataset_id)
+
+    for lp in (srv_log, mnt_log):
+        if os.path.exists(lp):
+            try:
+                os.unlink(lp)
+            except OSError:
+                pass
+
+    lib.write_zerofs_toml(
+        cfg_path=cfg_path,
+        cfg=cfg,
+        s3_url=s3_url,
+        cache_dir=cache_dir,
+        sock_9p=sock_9p,
+        sock_rpc=sock_rpc,
+        flush_secs=cfg["flush_secs"],
+        mem_gb=cfg["mem_gb"],
+        disk_gb=cfg["disk_gb"],
+        reclaim_dead_pct=cfg.get("reclaim_dead_pct"),
+        max_concurrent_repacks=cfg.get("max_concurrent_repacks"),
+        max_concurrent_compactions=cfg.get("max_concurrent_compactions"),
+        password_override=cfg["password"],
+        ignore_fsync=(cfg.get("sync_profile", "default") == "mirror"),
+        warm_metadata=str(cfg.get("warm_metadata", "off")),
+    )
+    _compat_link = os.path.join(rdir, "zerofs.toml")
+    if not (os.path.lexists(_compat_link) and not os.path.islink(_compat_link)):
+        _tmp_link = os.path.join(rdir, f".zerofs.toml.{inst_tok}")
+        try:
+            os.symlink(os.path.basename(cfg_path), _tmp_link)
+            os.replace(_tmp_link, _compat_link)
+        except OSError:
+            try:
+                os.unlink(_tmp_link)
+            except OSError:
+                pass
+
+    # Optional test hook to simulate a slow promoter stalling before spawning ZeroFS
+    delay_s = float(os.environ.get("GRAIL_TEST_DELAY_BEFORE_SPAWN_SECS", "0") or "0")
+    if delay_s > 0:
+        time.sleep(delay_s)
+
+    # Pre-spawn ownership re-check: if a newer owner promoted while we stalled, abort BEFORE spawning ZeroFS!
+    if store is not None:
+        cur_pre, _ = store.get_owner(dataset_id)
+        if not cur_pre or cur_pre.get("owner") != cfg["host_id"] or int(cur_pre.get("epoch", 0)) != epoch:
+            if os.path.exists(cfg_path):
+                try:
+                    os.unlink(cfg_path)
+                except OSError:
+                    pass
+            raise GrailError(
+                f"Slow promoter aborted before ZeroFS spawn: S3 owner={cur_pre.get('owner') if cur_pre else None} "
+                f"epoch={cur_pre.get('epoch') if cur_pre else None}, expected host={cfg['host_id']} epoch={epoch}",
+                exit_code=4,
+                reason="fenced_before_spawn",
+            )
+
+    def _on_srv_started(pid: int, st_time: Optional[int]) -> None:
+        if spawn_tracker is not None:
+            spawn_tracker["srv_started"] = True
+        cur_st = lib.read_json_safe(spath) or {}
+        cur_st.update({
+            "workspace": dataset_id,
+            "host_id": cfg["host_id"],
+            "epoch": epoch,
+            "generation": generation,
+            "mnt": actual_mnt,
+            "public_mnt": public_mnt,
+            "guard_mode": guard_mode,
+            "sudo_mount": sudo_mount,
+            "cfg_path": cfg_path,
+            "srv_pid": pid,
+            "srv_starttime": st_time,
+            "srv_log": srv_log,
+            "mnt_log": mnt_log,
+            "wd_log": wd_log,
+            "sock_9p": sock_9p,
+            "sock_rpc": sock_rpc,
+            "zerofs_bin": cfg["zerofs_bin"],
+            "runtime_dir": rdir,
+            "state_dir": sdir,
+            "s3_endpoint": cfg.get("s3_endpoint"),
+            "s3_bucket": cfg.get("bucket"),
+            "s3_prefix": cfg.get("prefix", ""),
+            "fencing_poll_secs": cfg["fencing_poll_secs"],
+            "status": "promoting",
+            "desired_mounted": True,
+            "promoting_pid": os.getpid(),
+            "promoting_starttime": lib.read_proc_starttime(os.getpid()),
+        })
+        lib.write_json_atomic(spath, cur_st)
+
+    zerofs_extra_env = _build_zerofs_cost_env(cfg, store)
+    try:
+        srv_pid, mnt_pid = lib.start_zerofs_pair(
+            zerofs_bin=cfg["zerofs_bin"],
+            cfg_path=cfg_path,
+            sock_9p=sock_9p,
+            sock_rpc=sock_rpc,
+            mnt=actual_mnt,
+            srv_log=srv_log,
+            mnt_log=mnt_log,
+            access="all" if sudo_mount else "owner",
+            writeback=True,
+            sudo_mount=sudo_mount,
+            on_srv_started=_on_srv_started,
+            extra_env=zerofs_extra_env,
+        )
+    except lib.InvalidPasswordError as e:
+        if os.path.exists(cfg_path):
+            try: os.unlink(cfg_path)
+            except OSError: pass
+        raise GrailError(str(e), exit_code=3, reason="invalid_password") from e
+    except Exception as e:
+        if os.path.exists(cfg_path):
+            try: os.unlink(cfg_path)
+            except OSError: pass
+        raise GrailError(str(e), exit_code=6, reason="mount_failed") from e
+
+    # Post-spawn ownership re-check: if a newer owner promoted during startup, tear down immediately WITHOUT flushing!
+    if store is not None:
+        post_err = None
+        try:
+            cur_post, _ = store.get_owner(dataset_id)
+        except s3_epoch.S3EpochError as e:
+            cur_post = None
+            post_err = e
+        _post_parsed = lib.parse_valid_owner_record(cur_post)
+        _post_mismatch = (
+            cur_post is not None
+            and (_post_parsed is None or _post_parsed[0] != cfg["host_id"] or _post_parsed[1] != int(epoch))
+        )
+        if post_err is None and cur_post is None:
+            _post_mismatch = True
+        if post_err is not None or _post_mismatch:
+            _minfo_err = lib.get_mount_info(actual_mnt)
+            _ours_mnt = bool(
+                _minfo_err
+                and sock_9p
+                and os.path.basename(sock_9p) in str(_minfo_err.get("source", ""))
+            )
+            if _ours_mnt:
+                lib.unmount_fuse(
+                    actual_mnt,
+                    lazy_only=True,
+                    use_sudo=sudo_mount,
+                    expected_mount_id=_minfo_err.get("mount_id"),
+                )
+            lib.terminate_pid(mnt_pid, timeout=3.0, use_sudo=sudo_mount)
+            if _post_mismatch and post_err is None and lib.pid_matches(srv_pid, None):
+                # Confirmed different owner/epoch after startup: SIGKILL, no graceful writeback.
+                try:
+                    os.kill(int(srv_pid), signal.SIGKILL)
+                except OSError:
+                    pass
+            else:
+                lib.terminate_pid(srv_pid, timeout=3.0)
+            if os.path.exists(cfg_path):
+                try: os.unlink(cfg_path)
+                except OSError: pass
+            if post_err is not None:
+                raise GrailError(
+                    f"Post-start ownership verification failed (fail-closed): {post_err}",
+                    exit_code=post_err.exit_code,
+                    reason="owner_check_failed",
+                ) from post_err
+            raise GrailError(
+                "Fenced during ZeroFS startup: S3 owner={} epoch={}".format(
+                    (cur_post or {}).get("owner", "<missing>"), (cur_post or {}).get("epoch", "<missing>")
+                ),
+                exit_code=4,
+                reason="fenced_during_promote",
+            )
+
+    # Ensure user-owned data/ subdir inside the volume (rootless symlink target + clean git ownership)
+    data_dir = os.path.join(actual_mnt, "data")
+    os.makedirs(data_dir, exist_ok=True)
+
+    minfo = lib.get_mount_info(actual_mnt)
+    if minfo and sock_9p and os.path.basename(sock_9p) not in str(minfo.get("source", "")):
+        # The mountpoint is served by another instance's 9p socket (same-host predecessor still mounted).
+        # Do not adopt it and do not unmount it; stop only our own processes.
+        lib.terminate_pid(mnt_pid, timeout=2.0, use_sudo=sudo_mount)
+        lib.terminate_pid(srv_pid, timeout=2.0)
+        raise GrailError(
+            f"Mountpoint {actual_mnt} is served by another instance ({minfo.get('source')}), not {os.path.basename(sock_9p)}",
+            exit_code=6,
+            reason="mount_source_mismatch",
+        )
+    if not minfo or not (minfo["fstype"].lower().startswith("fuse") or "zerofs" in minfo["fstype"].lower()):
+        lib.terminate_pid(mnt_pid, timeout=2.0, use_sudo=sudo_mount)
+        lib.terminate_pid(srv_pid, timeout=2.0)
+        raise GrailError(f"Mount verification failed on {actual_mnt}", exit_code=6, reason="mount_verify_failed")
+
+    mount_id = minfo["mount_id"]
+    srv_st = lib.read_proc_starttime(srv_pid)
+    mnt_st = lib.read_proc_starttime(mnt_pid)
+    bud = cfg["budget"]
+
+    state = {
+        "workspace": dataset_id,
+        "host_id": cfg["host_id"],
+        "epoch": epoch,
+        "generation": generation,
+        "mnt": actual_mnt,
+        "public_mnt": public_mnt,
+        "data_path": public_mnt if guard_mode == "rootless" else data_dir,
+        "guard_mode": guard_mode,
+        "sudo_mount": sudo_mount,
+        "mount_id": mount_id,
+        "s3_url": s3_url,
+        "s3_endpoint": cfg.get("s3_endpoint"),
+        "s3_bucket": cfg.get("bucket"),
+        "s3_prefix": cfg.get("prefix", ""),
+        "state_dir": sdir,
+        "runtime_dir": rdir,
+        "cache_dir": cache_dir,
+        "cfg_path": cfg_path,
+        "zerofs_bin": cfg["zerofs_bin"],
+        "sock_9p": sock_9p,
+        "sock_rpc": sock_rpc,
+        "runtime_file_inodes": {
+            p: lib.file_dev_ino(p)
+            for p in (sock_9p, sock_rpc, cfg_path)
+        },
+        "srv_log": srv_log,
+        "mnt_log": mnt_log,
+        "wd_log": wd_log,
+        "srv_pid": srv_pid,
+        "srv_starttime": srv_st,
+        "mnt_pid": mnt_pid,
+        "mnt_starttime": mnt_st,
+        "watchdog_pid": None,
+        "watchdog_starttime": None,
+        "status": "mounted",
+        "desired_mounted": True,
+        "sync_profile": cfg.get("sync_profile", "default"),
+        "ignore_fsync": cfg.get("sync_profile", "default") == "mirror",
+        "flush_secs": cfg["flush_secs"],
+        "idle_unmount_secs": cfg["idle_unmount_secs"],
+        "s3_bucket": cfg["bucket"],
+        "s3_prefix": cfg["prefix"],
+        "s3_endpoint": cfg["s3_endpoint"],
+        "s3_region": cfg["region"],
+        "fencing_poll_secs": cfg["fencing_poll_secs"],
+        "lease_ttl_secs": cfg["lease_ttl_secs"],
+        "takeover_hook": cfg["takeover_hook"],
+        "takeover_hook_timeout_secs": cfg["takeover_hook_timeout_secs"],
+        "mem_gb": cfg["mem_gb"],
+        "disk_gb": cfg["disk_gb"],
+        "budget_warn": int(bud["class_a_warn"]),
+        "budget_hard_limit": int(bud["class_a_hard_limit"]),
+        "budget_per_volume_limit": bud.get("per_volume_class_a_hard_limit"),
+        "started_at": lib.now_iso(),
+    }
+    lib.write_json_atomic(spath, state)
+
+    _srv_head = ""
+    if zerofs_extra_env.get("ZEROFS_SKIP_COMPAT_CHECK") == "1" and os.path.exists(srv_log):
+        try:
+            with open(srv_log, "r", errors="replace") as _sf:
+                _srv_head = _sf.read(16384)
+        except OSError:
+            _srv_head = ""
+    _compat_skipped = "Skipping storage compatibility probe (ZEROFS_SKIP_COMPAT_CHECK=1)" in _srv_head
+    _single_list_active = (
+        zerofs_extra_env.get("ZEROFS_ORPHAN_SWEEP_SINGLE_LIST") == "1"
+        and _compat_skipped  # confirmed patched binary via srv.log marker (never undercounts stock binary!)
+    )
+    r2_usage.record_startup_overhead(
+        sdir,
+        dataset_id,
+        is_first_init=(epoch == 1),
+        used_ro_pw_check=used_ro_pw_check,
+        single_list_sweep=_single_list_active,
+        skip_compat_check=_compat_skipped,
+    )
+    wp_pid, wp_st = _spawn_watchdog(cfg["bot_ws_bin"], spath, wd_log)
+    state["watchdog_pid"] = wp_pid
+    state["watchdog_starttime"] = wp_st
+    lib.write_json_atomic(spath, state)
+
+    return {
+        "ok": True,
+        "dataset": dataset_id,
+        "host_id": cfg["host_id"],
+        "epoch": epoch,
+        "generation": generation,
+        "mount_path": public_mnt,
+        "actual_mnt": actual_mnt,
+        "data_path": state["data_path"],
+        "guard_mode": guard_mode,
+        "mount_id": mount_id,
+        "pid": srv_pid,
+        "mnt_pid": mnt_pid,
+        "watchdog_pid": wp_pid,
+        "sync_profile": cfg.get("sync_profile", "default"),
+        "ignore_fsync": cfg.get("sync_profile", "default") == "mirror",
+        "flush_secs": cfg["flush_secs"],
+        "time_to_ready_s": round(time.monotonic() - t0, 3),
+    }
+
+
+# ---------------- Commands ----------------
+
+def cmd_preflight(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    dataset_id = args.dataset
+    fuse_ok = os.path.exists("/dev/fuse") and (shutil.which("fusermount3") is not None)
+    zerofs_ok = os.path.exists(cfg["zerofs_bin"]) and os.access(cfg["zerofs_bin"], os.X_OK)
+    guard_mode = _resolve_guard_mode(cfg["guard_mode"])
+    sudo_ok = _sudo_nopass_available()
+    guard_ok = (sudo_ok if guard_mode == "sudo" else True)
+
+    reg_ok = False
+    try:
+        os.makedirs(cfg["registry_dir"], exist_ok=True)
+        lib.ensure_runtime_dir(cfg["runtime_dir"])
+        reg_ok = os.access(cfg["registry_dir"], os.W_OK)
+    except OSError:
+        reg_ok = False
+
+    secrets_ok = bool(cfg["access_key"] and cfg["secret_key"] and cfg["password"] and len(cfg["password"]) >= 8)
+    r2_ok = False
+    r2_epoch = None
+    r2_owner = None
+    r2_err = None
+    if secrets_ok and cfg["s3_endpoint"] and cfg["bucket"]:
+        try:
+            store = _make_epoch_store(cfg, dataset_id)
+            r2_ok = store.client.check_bucket_access(prefix=cfg["prefix"] or None)
+            rec, _ = store.get_owner(dataset_id)
+            if rec:
+                r2_epoch = rec.get("epoch")
+                r2_owner = rec.get("owner")
+        except s3_epoch.S3EpochError as e:
+            r2_err = str(e)
+
+    bud = cfg["budget"]
+    usage = r2_usage.get_month_usage(
+        cfg["registry_dir"],
+        dataset=dataset_id,
+        warn_threshold=int(bud["class_a_warn"]),
+        hard_limit=int(bud["class_a_hard_limit"]),
+        per_volume_hard_limit=bud.get("per_volume_class_a_hard_limit"),
+    ) if reg_ok else None
+
+    ok = bool(fuse_ok and zerofs_ok and guard_ok and reg_ok and secrets_ok and r2_ok)
+    payload = {
+        "ok": ok,
+        "dataset": dataset_id,
+        "host_id": cfg["host_id"],
+        "fuse_ok": fuse_ok,
+        "zerofs_ok": zerofs_ok,
+        "guard_mode": guard_mode,
+        "guard_ok": guard_ok,
+        "sudo_nopass": sudo_ok,
+        "registry_dir": cfg["registry_dir"],
+        "registry_ok": reg_ok,
+        "secrets_ok": secrets_ok,
+        "r2_ok": r2_ok,
+        "r2_epoch": r2_epoch,
+        "r2_owner": r2_owner,
+        "mem_available_mib": lib.read_mem_available_mib(),
+        "r2_usage": usage,
+    }
+    if r2_err:
+        payload["r2_error"] = r2_err
+    _emit(payload, cfg)
+    if ok:
+        return 0
+    if not secrets_ok or not fuse_ok or not zerofs_ok or not guard_ok or not r2_ok:
+        return 3
+    return 6
+
+
+def _rollback_candidate(st: Optional[Dict[str, Any]]) -> bool:
+    """True if a live local server may still carry the epoch bumped before an unreconciled rollback."""
+    if not st or st.get("epoch") is None:
+        return False
+    if not lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime")):
+        return False
+    if st.get("promoting_pid") and lib.pid_matches(st.get("promoting_pid"), st.get("promoting_starttime")):
+        return False
+    try:
+        local = int(st["epoch"])
+        targets = [
+            int(st[k]) for k in ("rollback_pending_epoch", "pre_promote_epoch")
+            if st.get(k) is not None
+        ]
+    except (TypeError, ValueError):
+        return False
+    return any(t != local and t < local for t in targets)
+
+
+def _restore_own_rollback(spath: str, st: Dict[str, Any], s3_rec: Any, cfg: Dict[str, Any]) -> bool:
+    """Restore local epoch when S3 still names this host at the pre-promote epoch. Caller holds workspace_lock."""
+    if not _rollback_candidate(st):
+        return False
+    parsed = lib.parse_valid_owner_record(s3_rec)
+    if parsed is None:
+        return False
+    owner, epoch = parsed
+    targets = [
+        int(st[k]) for k in ("rollback_pending_epoch", "pre_promote_epoch")
+        if st.get(k) is not None
+    ]
+    if owner != (st.get("host_id") or cfg["host_id"]) or epoch not in targets:
+        return False
+    st["epoch"] = epoch
+    if st.get("pre_promote_generation") is not None:
+        st["generation"] = st["pre_promote_generation"]
+    if st.get("status") == "promoting":
+        restored = st.get("pre_promote_status") or "mounted"
+        st["status"] = "mounted" if restored == "promoting" else restored
+    for k in ("promoting_pid", "promoting_starttime", "rollback_pending_epoch", "rollback_pending_owner"):
+        st.pop(k, None)
+    lib.write_json_atomic(spath, st)
+    return True
+
+
+def _recover_rollback_before_command(spath: str, dataset_id: str, cfg: Dict[str, Any], st: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Recover an unreconciled rollback before promote/unmount can treat the live server as deposed."""
+    if not st or not _rollback_candidate(st):
+        return st
+
+    def refuse(detail: str) -> None:
+        raise GrailError(
+            f"Possible unreconciled epoch rollback for '{dataset_id}' ({detail}); run reconcile first. Live server kept.",
+            exit_code=5,
+            reason="reconcile_required",
+        )
+
+    if st.get("s3_endpoint") and cfg.get("s3_endpoint") and st["s3_endpoint"].rstrip("/") != cfg["s3_endpoint"].rstrip("/"):
+        refuse("S3 endpoint differs")
+    if st.get("s3_bucket") and cfg.get("bucket") and st["s3_bucket"] != cfg["bucket"]:
+        refuse("S3 bucket differs")
+    if "s3_prefix" in st and st.get("s3_prefix", "") != cfg.get("prefix", ""):
+        refuse("S3 prefix differs")
+
+    if not (cfg.get("s3_endpoint") and cfg.get("bucket") and cfg.get("access_key") and cfg.get("secret_key")):
+        refuse("S3 credentials unavailable")
+    try:
+        rec, _ = _make_epoch_store(cfg, dataset_id).get_owner(dataset_id)
+    except s3_epoch.S3EpochError as e:
+        refuse(f"cannot read S3 owner: {e}")
+    if lib.parse_valid_owner_record(rec) is None:
+        refuse("S3 owner record is missing or invalid")
+    _restore_own_rollback(spath, st, rec, cfg)
+    return st
+
+
+def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    dataset_id = args.dataset
+    # 1. Pre-validate locally BEFORE touching S3 so a bad host/password NEVER bumps the epoch!
+    if not cfg["password"]:
+        raise GrailError("Missing ZEROFS_PASSWORD / BOT_WS_PASSWORD", exit_code=3, reason="missing_credentials")
+    if len(cfg["password"]) < 8:
+        raise GrailError("ZeroFS encryption password must be at least 8 characters", exit_code=3, reason="invalid_password")
+    if "$" in cfg["password"]:
+        raise GrailError("ZeroFS encryption password must not contain '$'", exit_code=3, reason="invalid_password")
+    if not (os.path.exists("/dev/fuse") and shutil.which("fusermount3")):
+        raise GrailError("Missing /dev/fuse or fusermount3", exit_code=3, reason="fuse_unavailable")
+    if not (os.path.exists(cfg["zerofs_bin"]) and os.access(cfg["zerofs_bin"], os.X_OK)):
+        raise GrailError(f"ZeroFS binary missing or not executable: {cfg['zerofs_bin']}", exit_code=3, reason="zerofs_unavailable")
+
+    guard_mode = _resolve_guard_mode(cfg["guard_mode"])
+    if guard_mode == "sudo" and not _sudo_nopass_available():
+        raise GrailError("guard_mode=sudo requires passwordless sudo", exit_code=3, reason="sudo_unavailable")
+
+    store = _make_epoch_store(cfg, dataset_id)
+    os.makedirs(cfg["registry_dir"], exist_ok=True)
+    # Pre-epoch CAS compatibility gate when cost-tuning skips ZeroFS startup compat probe:
+    # fail closed BEFORE bumping epoch or writing zerofs.toml.
+    if cfg.get("cost_tuning_enabled") and (cfg.get("cost_tuning") or {}).get("skip_compat_check", True):
+        _ensure_compat_verified(cfg, store)
+    spath = _state_path(cfg, dataset_id)
+
+    with lib.workspace_lock(cfg["registry_dir"], dataset_id):
+        _recover_rollback_before_command(spath, dataset_id, cfg, lib.read_json_safe(spath))
+        _check_admission_and_budget(cfg, dataset_id)
+
+        # 2. Check existing S3 owner & pre-verify encryption password in read-only mode (0 S3 writes, never fences!)
+        try:
+            prev_rec, _ = store.get_owner(dataset_id)
+        except s3_epoch.S3EpochError as e:
+            raise GrailError(str(e), exit_code=e.exit_code, reason="s3_error") from e
+
+        if args.expect_epoch is not None:
+            actual_ep = int(prev_rec.get("epoch", 0)) if prev_rec else 0
+            if actual_ep != args.expect_epoch:
+                raise GrailError(
+                    f"Epoch mismatch for '{dataset_id}': expected {args.expect_epoch}, actual {actual_ep}",
+                    exit_code=4,
+                    reason="epoch_promote_failed",
+                )
+
+        target_s3_url = lib.workspace_s3_url(cfg, dataset_id)
+        target_s3_ep = cfg.get("s3_endpoint", "")
+
+        def _verify_pw_ro_fail_closed() -> str:
+            try:
+                return lib.verify_zerofs_password_ro(
+                    zerofs_bin=cfg["zerofs_bin"],
+                    cfg=cfg,
+                    s3_url=target_s3_url,
+                    runtime_dir=cfg["runtime_dir"],
+                    password=cfg["password"],
+                )
+            except lib.InvalidPasswordError as e:
+                raise GrailError(str(e), exit_code=3, reason="invalid_password") from e
+            except lib.ROPasswordCheckError as e:
+                raise GrailError(str(e), exit_code=5, reason="ro_password_check_failed") from e
+
+        # Optional warm reuse: if --reuse-if-owner and this host already holds a healthy mount at the authoritative S3 epoch
+        # for the SAME s3_url/s3_endpoint, verify password and skip epoch bump + cold ZeroFS restart (0 Class A, 1 Class B)!
+        if getattr(args, "reuse_if_owner", False) and prev_rec is not None:
+            prev_st = lib.read_json_safe(spath) or {}
+            p_mnt = prev_st.get("mnt", "")
+            p_srv_ok = lib.pid_matches(prev_st.get("srv_pid"), prev_st.get("srv_starttime"))
+            p_mnt_ok = lib.is_fuse_mounted(p_mnt, expected_mount_id=prev_st.get("mount_id")) if p_mnt else False
+            p_fenced = (prev_st.get("status") == "fenced") or lib.check_fenced_in_log(prev_st.get("srv_log", ""))
+            p_url_ok = prev_st.get("s3_url") == target_s3_url
+            p_ep_ok = (not prev_st.get("s3_endpoint")) or (prev_st.get("s3_endpoint") == target_s3_ep)
+            if (
+                prev_rec.get("owner") == cfg["host_id"]
+                and prev_st.get("epoch") is not None
+                and int(prev_rec.get("epoch", 0)) == int(prev_st["epoch"])
+                and p_url_ok
+                and p_ep_ok
+                and p_srv_ok
+                and p_mnt_ok
+                and not p_fenced
+                and lib.mount_responsive(p_mnt, timeout=2.0)
+            ):
+                # Always verify password on reuse (fast verifier if present, fallback to RO check if missing or mismatched!)
+                pw_fast_ok = False
+                if prev_rec.get("pw_salt") and prev_rec.get("pw_verifier"):
+                    pw_fast_ok = lib.verify_password_verifier(dataset_id, cfg["password"], prev_rec["pw_salt"], prev_rec["pw_verifier"])
+                elif prev_st.get("pw_salt") and prev_st.get("pw_verifier"):
+                    pw_fast_ok = lib.verify_password_verifier(dataset_id, cfg["password"], prev_st["pw_salt"], prev_st["pw_verifier"])
+                if not pw_fast_ok:
+                    _verify_pw_ro_fail_closed()
+                    # Password verified by ZeroFS RO -> heal/persist verifier in owner.json & state.json
+                    h_salt, h_ver = lib.make_password_verifier(dataset_id, cfg["password"])
+                    try:
+                        store.update_password_verifier(dataset_id, cfg["host_id"], int(prev_rec["epoch"]), h_salt, h_ver)
+                    except s3_epoch.S3EpochError:
+                        pass
+                    prev_st["pw_salt"] = h_salt
+                    prev_st["pw_verifier"] = h_ver
+                    lib.write_json_atomic(spath, prev_st)
+                active_profile = prev_st.get("sync_profile", "default")
+                if active_profile != cfg.get("sync_profile", "default"):
+                    raise GrailError(
+                        f"Cannot reuse mount of '{dataset_id}': active profile is '{active_profile}', requested '{cfg.get('sync_profile', 'default')}'. Flush and unmount first to change profile.",
+                        exit_code=2, reason="profile_mismatch",
+                    )
+                _emit({
+                    "ok": True,
+                    "dataset": dataset_id,
+                    "host_id": cfg["host_id"],
+                    "epoch": int(prev_rec["epoch"]),
+                    "generation": int(prev_rec.get("generation", prev_st.get("generation", 1))),
+                    "mount_path": prev_st.get("public_mnt") or os.path.join(cfg["mount_root"], dataset_id),
+                    "actual_mnt": p_mnt,
+                    "guard_mode": prev_st.get("guard_mode") or guard_mode,
+                    "mount_id": prev_st.get("mount_id"),
+                    "pid": prev_st.get("srv_pid"),
+                    "sync_profile": active_profile,
+                    "ignore_fsync": active_profile == "mirror",
+                    "flush_secs": prev_st.get("flush_secs", 10),
+                    "reused": True,
+                }, cfg)
+                return 0
+
+        # Pre-promote password verification (0 S3 writes):
+        # - Fast path: matching pw_verifier in owner.json -> 0 extra S3 ops.
+        # - Mismatch / missing verifier / missing owner.json: fall back to fail-closed ZeroFS --read-only check
+        #   so a poisoned verifier can never lock out the right password and a wrong password can never poison owner.json!
+        used_ro_pw_check = False
+        need_persist_verifier = True
+        if prev_rec is not None and prev_rec.get("pw_salt") and prev_rec.get("pw_verifier"):
+            if lib.verify_password_verifier(dataset_id, cfg["password"], prev_rec["pw_salt"], prev_rec["pw_verifier"]):
+                need_persist_verifier = False
+            else:
+                used_ro_pw_check = True
+                _verify_pw_ro_fail_closed()
+        else:
+            used_ro_pw_check = True
+            _verify_pw_ro_fail_closed()
+
+        _cur_local_st = lib.read_json_safe(spath)
+        _stopped_local_wd = False
+        _lease_on = float(cfg.get("fencing_poll_secs") or 0.0) > 0.0
+        if _lease_on:
+            # Experimental lease mode: keep the watchdog running across the CAS so lease
+            # enforcement continues if the CAS stalls. The sidecar tells it to ignore our own
+            # same-host epoch bump, and is honored only while this promote process is alive.
+            _handover_path = os.path.join(os.path.dirname(spath), "promote_handover.json")
+            try:
+                lib.write_json_atomic(
+                    _handover_path,
+                    {
+                        "pid": os.getpid(),
+                        "starttime": lib.read_proc_starttime(os.getpid()),
+                        "host_id": cfg["host_id"],
+                    },
+                )
+            except Exception:
+                pass
+        else:
+            # Default (poll=0): keep the local watchdog running across promote.
+            # While status is promoting and the promoter pid is alive, the watchdog skips fencing,
+            # so it cannot SIGKILL the old server mid-flush. If the promoter dies, the abandoned
+            # promoting state is stale and log fencing resumes without a manual reconcile.
+            pass
+
+        # R-04: freeze ring writers and save the entry baseline before the owner epoch advances.
+        # Datasets with PITR off must not touch the ring, so a leftover handover_pending cannot block failover.
+        handover_id = None
+        pitr_handover = pitr_lib is not None and bool(ds.get("pitr_enabled", False))
+        if pitr_handover:
+            try:
+                if cfg.get("master_key"):
+                    handover_id = _make_pitr_store(cfg, dataset_id, check_epoch=True).prepare_ring_handover().get("handover_id")
+                else:
+                    handover_id = _fence_pitr_ring_without_master_key(cfg, dataset_id, prepare=True)
+            except Exception as exc:
+                raise GrailError(
+                    f"PITR ring handover prepare failed for {dataset_id}: {exc}; ownership was not changed",
+                    exit_code=6,
+                    reason="pitr_ring_prepare_failed",
+                ) from exc
+
+        # 3. Atomically advance S3 epoch via CAS (NEVER write unverified pw_verifier before ZeroFS opens the volume!)
+        # 4. Persist 'promoting' state BEFORE tearing down old writer.
+        # F-04: Wrap BOTH CAS and promoting_state persistence in try/finally so ANY failure after stopping local
+        # watchdog respawns it (preserving prior lease_valid_until_bt) or detaches FUSE if respawn fails.
+        _handoff_persisted = False
+        try:
+            try:
+                new_rec, new_etag = store.promote_epoch(
+                    dataset_id,
+                    cfg["host_id"],
+                    expect_epoch=args.expect_epoch,
+                )
+            except s3_epoch.S3EpochError as e:
+                # Ownership did not move (or moved to someone else). Unfreeze the ring if we froze it.
+                if pitr_handover:
+                    try:
+                        if cfg.get("master_key"):
+                            _make_pitr_store(cfg, dataset_id, check_epoch=True).fence_ring_after_handover(handover_id=handover_id)
+                        else:
+                            _fence_pitr_ring_without_master_key(cfg, dataset_id, handover_id=handover_id)
+                    except Exception:
+                        pass
+                raise GrailError(str(e), exit_code=e.exit_code, reason="epoch_promote_failed") from e
+
+            # R-04: rewrite the PITR ring so a conditional ring write already in flight from the previous owner fails.
+            if pitr_handover:
+                try:
+                    if cfg.get("master_key"):
+                        _make_pitr_store(cfg, dataset_id, check_epoch=True).fence_ring_after_handover(owner_epoch=int(new_rec["epoch"]), handover_id=handover_id)
+                    else:
+                        # The ring is plaintext JSON; fencing does not need the PITR master key.
+                        _fence_pitr_ring_without_master_key(cfg, dataset_id, owner_epoch=int(new_rec["epoch"]), handover_id=handover_id)
+                except Exception as exc:
+                    raise GrailError(
+                        f"PITR ring fence failed after ownership handover for {dataset_id}: {exc}; not mounting, retry promote or fence before use",
+                        exit_code=6,
+                        reason="pitr_ring_fence_failed",
+                    ) from exc
+
+            os.makedirs(os.path.dirname(spath), exist_ok=True)
+            prev_local = lib.read_json_safe(spath) or {}
+            promoting_state = dict(prev_local)
+            promoting_state["pre_promote_epoch"] = prev_local.get("epoch")
+            promoting_state["pre_promote_generation"] = prev_local.get("generation")
+            promoting_state["pre_promote_status"] = prev_local.get("status")
+            promoting_state.update({
+                "workspace": dataset_id,
+                "host_id": cfg["host_id"],
+                "epoch": int(new_rec["epoch"]),
+                "generation": int(new_rec["generation"]),
+                "guard_mode": guard_mode,
+                "sync_profile": cfg.get("sync_profile", "default"),
+                "ignore_fsync": cfg.get("sync_profile", "default") == "mirror",
+                "status": "promoting",
+                "desired_mounted": True,
+                "promoting_at": lib.now_iso(),
+                "promoting_pid": os.getpid(),
+                "promoting_starttime": lib.read_proc_starttime(os.getpid()),
+            })
+            lib.write_json_atomic(spath, promoting_state)
+            _handoff_persisted = True
+        finally:
+            if (
+                not _handoff_persisted
+                and _cur_local_st
+                and lib.pid_matches(_cur_local_st.get("srv_pid"), _cur_local_st.get("srv_starttime"))
+                and not lib.pid_matches(_cur_local_st.get("watchdog_pid"), _cur_local_st.get("watchdog_starttime"))
+            ):
+                try:
+                    _wd_log = _cur_local_st.get("wd_log") or os.path.join(os.path.dirname(spath), "watchdog.log")
+                    _new_wp, _new_wst = _spawn_watchdog(cfg["bot_ws_bin"], spath, _wd_log)
+                    _cur_local_st["watchdog_pid"] = _new_wp
+                    _cur_local_st["watchdog_starttime"] = _new_wst
+                    lib.write_json_atomic(spath, _cur_local_st)
+                except Exception:
+                    # Fallback if watchdog respawn fails: detach FUSE so stale reads cannot continue unsupervised.
+                    # Only in experimental lease mode; default poll=0 keeps the pre-lease lifecycle.
+                    if _lease_on:
+                        try:
+                            if _cur_local_st.get("mnt"):
+                                lib.unmount_fuse(
+                                    _cur_local_st["mnt"],
+                                    lazy_only=True,
+                                    use_sudo=bool(_cur_local_st.get("sudo_mount", False)),
+                                    expected_mount_id=_cur_local_st.get("mount_id"),
+                                )
+                            lib.terminate_pid(
+                                _cur_local_st.get("mnt_pid"),
+                                timeout=2.0,
+                                expected_starttime=_cur_local_st.get("mnt_starttime"),
+                                use_sudo=bool(_cur_local_st.get("sudo_mount", False)),
+                            )
+                        except Exception:
+                            pass
+
+        spawn_tracker = {"srv_started": False}
+        try:
+            res = _mount_internal(
+                cfg,
+                dataset_id,
+                guard_mode=guard_mode,
+                epoch=int(new_rec["epoch"]),
+                generation=int(new_rec["generation"]),
+                store=store,
+                handover=True,
+                spawn_tracker=spawn_tracker,
+                used_ro_pw_check=used_ro_pw_check,
+            )
+        except Exception:
+            # If ZeroFS RW never even spawned, safely rollback owner.json via If-Match ONLY to the
+            # exact record replaced by our CAS (prevents ABA rewind and stale generation/flushed_at).
+            exact_prev = getattr(store, "last_replaced_rec", None)
+            _rolled_back = False
+            if (
+                not spawn_tracker["srv_started"]
+                and exact_prev is not None
+                and new_etag
+                and int(new_rec.get("epoch", 0)) == int(exact_prev.get("epoch", 0)) + 1
+                and new_rec.get("prev_owner") == exact_prev.get("owner")
+            ):
+                # Record the rollback target before touching S3 so a crash after a successful
+                # rollback can be recognized by reconcile instead of treated as a takeover.
+                try:
+                    _intent = lib.read_json_safe(spath) or {}
+                    if isinstance(_intent, dict):
+                        _intent["rollback_pending_epoch"] = int(exact_prev.get("epoch", 0))
+                        _intent["rollback_pending_owner"] = exact_prev.get("owner")
+                        lib.write_json_atomic(spath, _intent)
+                except Exception:
+                    pass
+                _rolled_back = bool(store.rollback_epoch(dataset_id, new_etag, exact_prev))
+            st_fail = lib.read_json_safe(spath) or promoting_state
+            _handover_kept = (
+                isinstance(st_fail, dict)
+                and getattr(sys.exc_info()[1], "reason", None) == "handover_flush_failed"
+                and lib.pid_matches(st_fail.get("srv_pid"), st_fail.get("srv_starttime"))
+            )
+            if _handover_kept:
+                # Predecessor is still alive with dirty data. Restore its pre-promote epoch/status
+                # so its watchdog and reconcile do not treat the rolled-back S3 epoch as a takeover.
+                _s3_epoch_now = None
+                try:
+                    _rb_rec, _ = store.get_owner(dataset_id)
+                    _parsed_rb = lib.parse_valid_owner_record(_rb_rec)
+                    if _parsed_rb is not None:
+                        _s3_epoch_now = _parsed_rb[1]
+                except Exception:
+                    _s3_epoch_now = None
+                # Restore the predecessor epoch only if S3 was rolled back to it.
+                # If rollback did not happen, S3 still holds the bumped epoch owned by us.
+                if _rolled_back and exact_prev is not None and exact_prev.get("epoch") is not None:
+                    # Trust the rollback result itself. A later owner read can fail even though
+                    # S3 was already restored to the predecessor epoch.
+                    st_fail["epoch"] = int(exact_prev["epoch"])
+                    if exact_prev.get("generation") is not None:
+                        st_fail["generation"] = exact_prev["generation"]
+                    elif st_fail.get("pre_promote_generation") is not None:
+                        st_fail["generation"] = st_fail["pre_promote_generation"]
+                elif (
+                    st_fail.get("pre_promote_epoch") is not None
+                    and _s3_epoch_now is not None
+                    and int(st_fail["pre_promote_epoch"]) == int(_s3_epoch_now)
+                ):
+                    st_fail["epoch"] = st_fail["pre_promote_epoch"]
+                    if st_fail.get("pre_promote_generation") is not None:
+                        st_fail["generation"] = st_fail["pre_promote_generation"]
+                _rollback_known = _rolled_back or _s3_epoch_now is not None
+                if _rollback_known:
+                    st_fail.pop("rollback_pending_epoch", None)
+                    st_fail.pop("rollback_pending_owner", None)
+                _restored_status = st_fail.get("pre_promote_status") or "mounted"
+                if _restored_status == "promoting":
+                    _restored_status = "mounted"
+                st_fail["status"] = _restored_status
+                st_fail.pop("promoting_pid", None)
+                st_fail.pop("promoting_starttime", None)
+                # Persist the restored epoch/status BEFORE respawning the watchdog.
+                # The watchdog caches local_epoch from state.json at startup; spawning first
+                # can cache the bumped promoting epoch and later skip log-based fencing.
+                lib.write_json_atomic(spath, st_fail)
+                if not lib.pid_matches(st_fail.get("watchdog_pid"), st_fail.get("watchdog_starttime")):
+                    try:
+                        _wd_log = st_fail.get("wd_log") or os.path.join(os.path.dirname(spath), "watchdog.log")
+                        _wp, _wst = _spawn_watchdog(cfg["bot_ws_bin"], spath, _wd_log)
+                        st_fail["watchdog_pid"] = _wp
+                        st_fail["watchdog_starttime"] = _wst
+                    except Exception:
+                        pass
+            else:
+                st_fail["status"] = "promote_failed"
+            lib.write_json_atomic(spath, st_fail)
+            raise
+
+        if need_persist_verifier:
+            pw_salt, pw_ver = lib.make_password_verifier(dataset_id, cfg["password"])
+            try:
+                store.update_password_verifier(dataset_id, cfg["host_id"], int(new_rec["epoch"]), pw_salt, pw_ver)
+            except s3_epoch.S3EpochError:
+                pass
+            st_ok = lib.read_json_safe(spath)
+            if st_ok:
+                st_ok["pw_salt"] = pw_salt
+                st_ok["pw_verifier"] = pw_ver
+                lib.write_json_atomic(spath, st_ok)
+
+    _emit(res, cfg)
+    return 0
+
+
+def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    dataset_id = args.dataset
+    spath = _state_path(cfg, dataset_id)
+    st = lib.read_json_safe(spath) or {}
+
+    r2_epoch = None
+    r2_owner = None
+    r2_generation = None
+    r2_ok = False
+    r2_err = None
+    if cfg["s3_endpoint"] and cfg["bucket"] and cfg["access_key"] and cfg["secret_key"]:
+        try:
+            store = _make_epoch_store(cfg, dataset_id)
+            rec, _ = store.get_owner(dataset_id)
+            r2_ok = True
+            if rec:
+                r2_epoch = rec.get("epoch")
+                r2_owner = rec.get("owner")
+                r2_generation = rec.get("generation")
+        except s3_epoch.S3EpochError as e:
+            r2_err = str(e)
+
+    actual_mnt = st.get("mnt", "")
+    srv_alive = lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime"))
+    mnt_alive = lib.pid_matches(st.get("mnt_pid"), st.get("mnt_starttime"))
+    wd_alive = lib.pid_matches(st.get("watchdog_pid"), st.get("watchdog_starttime"))
+    mounted = lib.is_fuse_mounted(actual_mnt, expected_mount_id=st.get("mount_id")) if actual_mnt else False
+    fenced = (st.get("status") == "fenced") or lib.check_fenced_in_log(st.get("srv_log", ""))
+    if r2_ok and r2_epoch is not None and st.get("epoch") is not None:
+        if int(r2_epoch) > int(st["epoch"]) or (r2_owner and r2_owner != cfg["host_id"]):
+            fenced = True
+
+    mount_state = st.get("status", "unmounted")
+    if mounted and srv_alive and not fenced:
+        mount_state = "mounted"
+    elif fenced and mount_state in ("mounted", "fenced", "lease_expired", "remount_required"):
+        mount_state = "fenced"
+    elif mount_state in ("lease_expired", "remount_required") and srv_alive:
+        pass
+    elif not mounted and mount_state == "mounted":
+        mount_state = "crashed"
+
+    degraded = bool(mounted and srv_alive and not wd_alive)
+
+    bud = cfg["budget"]
+    usage = r2_usage.get_month_usage(
+        cfg["registry_dir"],
+        dataset=dataset_id,
+        warn_threshold=int(bud["class_a_warn"]),
+        hard_limit=int(bud["class_a_hard_limit"]),
+        per_volume_hard_limit=bud.get("per_volume_class_a_hard_limit"),
+    )
+
+    payload: Dict[str, Any] = {
+        "ok": True,
+        "dataset": dataset_id,
+        "host_id": cfg["host_id"],
+        "r2_ok": r2_ok,
+        "r2_epoch": r2_epoch,
+        "r2_owner": r2_owner,
+        "r2_generation": r2_generation,
+        "local_epoch": st.get("epoch"),
+        "local_generation": st.get("generation"),
+        "mount_state": mount_state,
+        "degraded": degraded,
+        "fenced_reason": st.get("fenced_reason"),
+        "remount_required": bool(st.get("remount_required", False)),
+        "takeover_hook_result": st.get("takeover_hook_result"),
+        "mount_path": st.get("public_mnt") or os.path.join(cfg["mount_root"], dataset_id),
+        "actual_mnt": actual_mnt or None,
+        "guard_mode": st.get("guard_mode"),
+        "mounted": mounted,
+        # Report the profile of the actual mount, not just the current config.
+        "sync_profile": (st.get("sync_profile", "default") if (mounted or srv_alive) else cfg.get("sync_profile", "default")),
+        "configured_sync_profile": cfg.get("sync_profile", "default"),
+        "ignore_fsync": ((st.get("sync_profile", "default") if (mounted or srv_alive) else cfg.get("sync_profile", "default")) == "mirror"),
+        "flush_secs": (st.get("flush_secs", 10) if (mounted or srv_alive) else cfg.get("flush_secs", 10)),
+        "mount_id": st.get("mount_id") if mounted else None,
+        "pid": st.get("srv_pid") if srv_alive else None,
+        "srv_alive": srv_alive,
+        "mnt_alive": mnt_alive,
+        "watchdog_alive": wd_alive,
+        "fenced": fenced,
+        "rss_mib": round(
+            lib.read_proc_rss_mib(st.get("srv_pid"), st.get("srv_starttime"))
+            + lib.read_proc_rss_mib(st.get("mnt_pid"), st.get("mnt_starttime")),
+            2,
+        ),
+        "r2_usage": usage,
+    }
+    if r2_err:
+        payload["r2_error"] = r2_err
+    _emit(payload, cfg)
+    return 0
+
+
+def cmd_flush(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    dataset_id = args.dataset
+    store = _make_epoch_store(cfg, dataset_id)
+    spath = _state_path(cfg, dataset_id)
+
+    with lib.workspace_lock(cfg["registry_dir"], dataset_id):
+        st = lib.read_json_safe(spath)
+        if not st or st.get("status") in ("unmounted", "idle_unmounted", "budget_stopped"):
+            raise GrailError(f"Dataset '{dataset_id}' is not mounted locally", exit_code=6, reason="not_mounted")
+        srv_alive = lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime"))
+        if st.get("status") == "fenced" or lib.check_fenced_in_log(st.get("srv_log", "")):
+            raise GrailError(
+                f"Dataset '{dataset_id}' local writer is fenced ({st.get('fenced_reason') or 'fenced'})",
+                exit_code=4,
+                reason="fenced",
+            )
+        if not srv_alive:
+            if st.get("status") in ("mounted", "crashed") and st.get("epoch") is not None:
+                try:
+                    cur_dead, _ = store.get_owner(dataset_id)
+                except s3_epoch.S3EpochError as e:
+                    raise GrailError(f"Dataset '{dataset_id}' local server stopped and S3 unreachable: {e}", exit_code=e.exit_code, reason="s3_error") from e
+                if (not cur_dead) or int(cur_dead.get("epoch", 0)) != int(st["epoch"]) or cur_dead.get("owner") != cfg["host_id"]:
+                    raise GrailError(
+                        f"Stale writer (already stopped): S3 owner={cur_dead.get('owner') if cur_dead else None} "
+                        f"epoch={cur_dead.get('epoch') if cur_dead else None}, local host={cfg['host_id']} epoch={st['epoch']}",
+                        exit_code=4,
+                        reason="fenced",
+                    )
+            raise GrailError(f"Dataset '{dataset_id}' is not mounted locally", exit_code=6, reason="not_mounted")
+
+        local_epoch = int(st.get("epoch") or 0)
+        target_epoch = args.epoch if args.epoch is not None else local_epoch
+        if args.epoch is not None and local_epoch != args.epoch:
+            raise GrailError(
+                f"Local epoch mismatch for '{dataset_id}': expected {args.epoch}, local {local_epoch}",
+                exit_code=4,
+                reason="epoch_mismatch",
+            )
+
+        # Verify authoritative S3 ownership BEFORE flushing
+        try:
+            cur, _ = store.get_owner(dataset_id)
+        except s3_epoch.S3EpochError as e:
+            raise GrailError(str(e), exit_code=e.exit_code, reason="s3_error") from e
+        if not cur or int(cur.get("epoch", 0)) != target_epoch or cur.get("owner") != cfg["host_id"]:
+            raise GrailError(
+                f"Stale writer: S3 owner={cur.get('owner') if cur else None} epoch={cur.get('epoch') if cur else None}, "
+                f"local host={cfg['host_id']} epoch={target_epoch}",
+                exit_code=4,
+                reason="fenced",
+            )
+
+        cpath = st.get("cfg_path", "")
+        if not cpath or not os.path.exists(cpath):
+            raise GrailError(f"Missing runtime zerofs.toml for '{dataset_id}'", exit_code=6, reason="missing_runtime_cfg")
+
+        # Real S3 durability barrier via zerofs flush
+        try:
+            lib.zerofs_flush(cfg["zerofs_bin"], cpath, timeout=30.0)
+        except subprocess.TimeoutExpired as e:
+            raise GrailError(f"zerofs flush timed out for '{dataset_id}'", exit_code=5, reason="flush_timeout") from e
+        except Exception as e:
+            if lib.check_fenced_in_log(st.get("srv_log", "")):
+                raise GrailError(f"Writer fenced during flush: {e}", exit_code=4, reason="fenced") from e
+            # Watchdog may have SIGKILLed srv_pid on epoch takeover before writing state.json (holding lock)
+            try:
+                cur_err, _ = store.get_owner(dataset_id)
+            except s3_epoch.S3EpochError:
+                cur_err = None
+            if cur_err and (int(cur_err.get("epoch", 0)) != target_epoch or cur_err.get("owner") != cfg["host_id"]):
+                raise GrailError(
+                    f"Writer fenced during flush (S3 owner={cur_err.get('owner')} epoch={cur_err.get('epoch')}): {e}",
+                    exit_code=4,
+                    reason="fenced",
+                ) from e
+            raise GrailError(f"zerofs flush failed: {e}", exit_code=5, reason="flush_failed") from e
+
+        # Confirm generation in S3 owner record via If-Match (unless --skip-owner-update is passed)
+        if getattr(args, "skip_owner_update", False):
+            # Re-verify S3 ownership after flush (0 Class A, 1 Class B) so concurrent takeover is never missed!
+            try:
+                cur_after, _ = store.get_owner(dataset_id)
+            except s3_epoch.S3EpochError as e:
+                raise GrailError(str(e), exit_code=e.exit_code, reason="s3_error") from e
+            if (
+                lib.check_fenced_in_log(st.get("srv_log", ""))
+                or not cur_after
+                or int(cur_after.get("epoch", 0)) != target_epoch
+                or cur_after.get("owner") != cfg["host_id"]
+            ):
+                raise GrailError(
+                    f"Writer fenced during flush: S3 owner={cur_after.get('owner') if cur_after else None} "
+                    f"epoch={cur_after.get('epoch') if cur_after else None}, local host={cfg['host_id']} epoch={target_epoch}",
+                    exit_code=4,
+                    reason="fenced_after_flush",
+                )
+            conf_epoch = target_epoch
+            conf_gen = int(cur_after.get("generation", st.get("generation", 1)))
+            flushed_at = lib.now_iso()
+            st["flushed_at"] = flushed_at
+            lib.write_json_atomic(spath, st)
+            owner_updated = False
+        else:
+            try:
+                updated = store.record_flush(dataset_id, cfg["host_id"], target_epoch)
+            except s3_epoch.S3EpochError as e:
+                raise GrailError(str(e), exit_code=e.exit_code, reason="fenced_after_flush") from e
+            conf_epoch = int(updated["epoch"])
+            conf_gen = int(updated["generation"])
+            flushed_at = updated["flushed_at"]
+            st["generation"] = conf_gen
+            st["flushed_at"] = flushed_at
+            lib.write_json_atomic(spath, st)
+            owner_updated = True
+
+    pitr_result = None
+    pitr_source = getattr(args, "pitr_source", None) or ds.get("pitr_source_dir")
+    pitr_enabled = bool(getattr(args, "pitr_source", None)) or bool(ds.get("pitr_enabled", False))
+    if pitr_enabled and pitr_source:
+        pitr_interval = getattr(args, "pitr_interval_secs", None)
+        if pitr_interval is None:
+            pitr_interval = int(ds.get("pitr_interval_secs", 0) or 0)
+        pitr_full = bool(getattr(args, "pitr_full", False))
+        pitr_force = bool(getattr(args, "pitr_force", False))
+        pitr_tier = getattr(args, "pitr_tier", None) or ds.get("pitr_tier") or "hot"
+        now_ts = time.time()
+        last_pitr_ts = float(st.get("pitr_last_snapshot_ts") or 0.0)
+        if pitr_interval > 0 and not pitr_full and not pitr_force and (now_ts - last_pitr_ts) < pitr_interval:
+            pitr_result = {"ok": True, "skipped": True, "reason": "cadence", "next_due_in_secs": round(pitr_interval - (now_ts - last_pitr_ts), 1)}
+        else:
+            try:
+                _refuse_unmounted_snapshot_source(cfg, dataset_id, pitr_source)
+                pstore = _make_pitr_store(cfg, dataset_id, check_epoch=True)
+                if not bool(ds.get("pitr_enabled", False)):
+                    pstore.ignore_handover_pending = True
+                snap_res = pstore.snapshot(
+                    pitr_source,
+                    tier=pitr_tier,
+                    full=pitr_full,
+                    force=pitr_force,
+                    expected_epoch=conf_epoch,
+                )
+                with lib.workspace_lock(cfg["registry_dir"], dataset_id):
+                    st_fresh = lib.read_json_safe(spath) or st
+                    st_fresh["pitr_last_snapshot_ts"] = now_ts
+                    if not snap_res.get("skipped") and snap_res.get("uberblock"):
+                        st_fresh["pitr_head_txg"] = snap_res["uberblock"].get("txg")
+                    lib.write_json_atomic(spath, st_fresh)
+                pitr_result = {"ok": True, **snap_res}
+            except Exception as exc:
+                print(f"[grailctl] WARN pitr_post_sync_failed dataset={dataset_id}: {lib.redact_secrets(str(exc), cfg)}", file=sys.stderr)
+                pitr_result = {"ok": False, "error": str(exc)}
+
+    out_payload: Dict[str, Any] = {
+        "ok": True,
+        "dataset": dataset_id,
+        "confirmed_epoch": conf_epoch,
+        "confirmed_generation": conf_gen,
+        "flushed_at": flushed_at,
+        "owner_updated": owner_updated,
+    }
+    if pitr_result is not None:
+        out_payload["pitr"] = pitr_result
+    _emit(out_payload, cfg)
+    return 0
+
+
+def cmd_unmount(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    dataset_id = args.dataset
+    spath = _state_path(cfg, dataset_id)
+    os.makedirs(cfg["registry_dir"], exist_ok=True)
+
+    with lib.workspace_lock(cfg["registry_dir"], dataset_id):
+        st = lib.read_json_safe(spath)
+        if not st:
+            _emit({"ok": True, "dataset": dataset_id, "unmounted": True, "already_unmounted": True, "epoch": args.epoch}, cfg)
+            return 0
+
+        st = _recover_rollback_before_command(spath, dataset_id, cfg, st)
+        local_epoch = st.get("epoch")
+        if args.epoch is not None and local_epoch is not None and int(local_epoch) > int(args.epoch):
+            _emit({
+                "ok": True,
+                "dataset": dataset_id,
+                "unmounted": False,
+                "reason": "newer_epoch_active",
+                "epoch": int(local_epoch),
+            }, cfg)
+            return 0
+
+        prev_status = st.get("status")
+        st["status"] = "unmounting"
+        st["desired_mounted"] = False
+        lib.write_json_atomic(spath, st)
+
+        # Keep watchdog (zerofs otrace) alive through unmount flushes and server shutdown so
+        # shutdown/flush/orphan-sweep S3 ops are counted accurately in r2_usage.json!
+        force_unmount = bool(getattr(args, "force", False))
+        flushed = False
+        srv_alive = lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime"))
+        fenced = (prev_status == "fenced") or lib.check_fenced_in_log(st.get("srv_log", ""))
+        cpath = st.get("cfg_path", "")
+        def _confirm_s3_fenced() -> bool:
+            if not (cfg.get("access_key") and cfg.get("secret_key")):
+                return False
+            st_epoch = st.get("epoch")
+            st_host = st.get("host_id")
+            if st_epoch is None or not st_host:
+                return False
+            # Bind ownership check strictly to the mounted instance's recorded backend identity.
+            # Legacy mounts without s3_endpoint/s3_bucket return False rather than guessing from current CLI cfg.
+            st_ep = st.get("s3_endpoint")
+            st_bucket = st.get("s3_bucket")
+            st_prefix = st.get("s3_prefix", "")
+            if not (st_ep and st_bucket and "s3_prefix" in st):
+                return False
+            if cfg.get("s3_endpoint") and st_ep.rstrip("/") != cfg["s3_endpoint"].rstrip("/"):
+                return False
+            if cfg.get("bucket") and st_bucket != cfg["bucket"]:
+                return False
+            if st_prefix != cfg.get("prefix", ""):
+                return False
+            try:
+                _st_cfg = dict(cfg)
+                _st_cfg["s3_endpoint"] = st_ep
+                _st_cfg["bucket"] = st_bucket
+                _st_cfg["prefix"] = st_prefix
+                _st_check = _make_epoch_store(_st_cfg, dataset_id)
+                _rec, _ = _st_check.get_owner(dataset_id, timeout_override=5.0, max_attempts_override=1)
+                _parsed = lib.parse_valid_owner_record(_rec)
+                if _parsed is None:
+                    return False
+                _rec_owner, _rec_epoch = _parsed
+                return bool(_rec_epoch != int(st_epoch) or _rec_owner != st_host)
+            except Exception:
+                return False
+
+        unmount_flush_err: Optional[Exception] = None
+
+        # Default (and legacy) profile: flush while the volume is still mounted.
+        if st.get("sync_profile", "default") != "mirror" and srv_alive and not fenced and cpath and os.path.exists(cpath):
+            try:
+                lib.zerofs_flush(cfg["zerofs_bin"], cpath, timeout=20.0)
+                flushed = True
+            except Exception as e:
+                fenced = fenced or lib.check_fenced_in_log(st.get("srv_log", "")) or _confirm_s3_fenced()
+                if not force_unmount and not fenced:
+                    if lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime")):
+                        # Keep live server, mount and watchdog alive so unflushed data is NOT discarded!
+                        st["status"] = "mounted"
+                        st["desired_mounted"] = True
+                        lib.write_json_atomic(spath, st)
+                        raise GrailError(
+                            f"Unmount aborted: zerofs flush failed (server kept alive to preserve data; pass --force to discard): {e}",
+                            exit_code=5,
+                            reason="unmount_flush_failed",
+                        ) from e
+                    # F-05: Server died during flush (not fenced) -> clean up dead mount, but MUST NOT return rc=0!
+                    unmount_flush_err = e
+
+        actual_mnt = st.get("mnt")
+        sudo_mount = bool(st.get("sudo_mount", False))
+        if actual_mnt:
+            lib.unmount_fuse(actual_mnt, use_sudo=sudo_mount, expected_mount_id=st.get("mount_id"))
+
+        # Stop FUSE client first while server is alive, then do a final flush for any last writeback!
+        lib.terminate_pid(st.get("mnt_pid"), timeout=5.0, expected_starttime=st.get("mnt_starttime"), use_sudo=sudo_mount)
+        if not fenced and cpath and os.path.exists(cpath) and lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime")):
+            try:
+                lib.zerofs_flush(cfg["zerofs_bin"], cpath, timeout=20.0)
+                flushed = True
+            except Exception as e:
+                fenced = fenced or lib.check_fenced_in_log(st.get("srv_log", "")) or _confirm_s3_fenced()
+                if not force_unmount and not fenced:
+                    if lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime")):
+                        # Keep zerofs server, rpc socket, config, and watchdog alive so unflushed data can still be flushed on retry!
+                        st["status"] = "flush_failed"
+                        st["desired_mounted"] = False
+                        lib.write_json_atomic(spath, st)
+                        raise GrailError(
+                            f"Unmount aborted: post-unmount zerofs flush failed (server kept alive to preserve data; retry unmount or pass --force): {e}",
+                            exit_code=5,
+                            reason="unmount_flush_failed",
+                        ) from e
+                    # F-05: Server died during post-unmount flush (not fenced) -> clean up dead mount, but MUST NOT return rc=0!
+                    unmount_flush_err = e
+        if fenced and lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime")):
+            try:
+                os.kill(int(st["srv_pid"]), signal.SIGKILL)
+            except OSError:
+                pass
+        else:
+            lib.terminate_pid(st.get("srv_pid"), timeout=5.0, expected_starttime=st.get("srv_starttime"))
+
+        # Now stop watchdog after srv_pid exited so otrace drains all trailing shutdown ops to r2_usage.json
+        if st.get("watchdog_pid"):
+            lib.terminate_pid(st["watchdog_pid"], timeout=4.0, expected_starttime=st.get("watchdog_starttime"))
+
+        _unm_inodes = st.get("runtime_file_inodes") or {}
+        for sp in (st.get("sock_9p"), st.get("sock_rpc"), cpath):
+            if sp:
+                lib.unlink_if_inode_matches(sp, _unm_inodes.get(sp), allow_if_unknown=False)
+        if cpath:
+            _clink = os.path.join(os.path.dirname(cpath), "zerofs.toml")
+            lib.unlink_compat_symlink_if_ours(_clink, os.path.basename(cpath))
+
+        # Clean up per-epoch cache-e* directory on clean unmount so runtime_dir does not leak
+        cdir = st.get("cache_dir", "")
+        rdir = os.path.join(cfg["runtime_dir"], "workspaces", dataset_id)
+        if cdir and os.path.isdir(cdir) and os.path.basename(cdir).startswith("cache-e") and os.path.dirname(os.path.abspath(cdir)) == os.path.abspath(rdir):
+            shutil.rmtree(cdir, ignore_errors=True)
+
+        if unmount_flush_err is not None:
+            st["status"] = "flush_failed"
+            st["unmounted_at"] = lib.now_iso()
+            lib.write_json_atomic(spath, st)
+            raise GrailError(
+                f"Unmount cleaned dead mount but flush failed (server exited during flush): {unmount_flush_err}",
+                exit_code=5,
+                reason="unmount_flush_failed",
+            ) from unmount_flush_err
+
+        st["status"] = "unmounted"
+        st["unmounted_at"] = lib.now_iso()
+        for _fk in ("fenced_reason", "fenced_by_owner", "fenced_by_epoch", "fenced_at", "takeover_hook_result", "lease_expired_at", "remount_required"):
+            st.pop(_fk, None)
+        lib.write_json_atomic(spath, st)
+
+    _emit({
+        "ok": True,
+        "dataset": dataset_id,
+        "unmounted": True,
+        "flushed": flushed,
+        "epoch": local_epoch,
+        "mount_path": st.get("public_mnt") or actual_mnt,
+    }, cfg)
+    return 0
+
+
+def _reconcile_profile_cfg(cfg: Dict[str, Any], ds: Dict[str, Any], st: Optional[Dict[str, Any]], args) -> Dict[str, Any]:
+    """Keep the previously selected profile when autostarting, if config does not override it."""
+    if not st or not st.get("sync_profile") or "sync_profile" in ds:
+        return cfg
+    raw = _load_raw_config(getattr(args, "config", None))
+    if "sync_profile" in raw:
+        return cfg
+    saved = st["sync_profile"]
+    if saved not in ("default", "mirror") or saved == cfg.get("sync_profile", "default"):
+        return cfg
+    out = dict(cfg)
+    out["sync_profile"] = saved
+    out["ignore_fsync"] = saved == "mirror"
+    if "flush_secs" not in ds and "flush_secs" not in raw:
+        out["flush_secs"] = 300 if saved == "mirror" else 10
+    return out
+
+
+
+def _recover_pitr_handover_if_enabled(cfg: Dict[str, Any], ds: Dict[str, Any], dataset_id: str) -> None:
+    """If PITR is on, finish an abandoned ring handover. No S3 calls when PITR is off."""
+    if pitr_lib is None or not bool(ds.get("pitr_enabled", False)):
+        return
+    try:
+        if cfg.get("master_key"):
+            _make_pitr_store(cfg, dataset_id, check_epoch=True).recover_abandoned_handover()
+        else:
+            _fence_pitr_ring_without_master_key(cfg, dataset_id, recover=True)
+    except Exception as exc:
+        print(f"[grailctl] WARN pitr_handover_recover_failed dataset={dataset_id}: {exc}", file=sys.stderr)
+
+
+def cmd_reconcile(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    """Reconcile local registry after restart/VM replacement/watchdog crash.
+    - Detects stale idle mounts whose S3 owner moved elsewhere and cleans them up.
+    - Respawns dead _watchdog on healthy mounted volumes so metering & fencing protection resume.
+    - With --autostart, ONLY remounts datasets (including crash-during-promote) where S3 owner == host_id and epoch matches.
+    - NEVER silently steals a volume owned by another host or unowned!
+    """
+    sdir = cfg["registry_dir"]
+    wroot = os.path.join(sdir, "workspaces")
+    os.makedirs(wroot, exist_ok=True)
+    target_ids = [args.dataset] if args.dataset else sorted(os.listdir(wroot))
+
+    actions = []
+    refused_steal = False
+    for dsid in target_ids:
+        ds_cfg, ds_raw = _resolve_config(args, dataset_override=dsid)
+        _recover_pitr_handover_if_enabled(ds_cfg, ds_raw, dsid)
+        spath = _state_path(ds_cfg, dsid)
+        with lib.workspace_lock(sdir, dsid):
+            st = lib.read_json_safe(spath)
+            if not st:
+                if args.dataset and args.autostart:
+                    store = _make_epoch_store(ds_cfg, dsid)
+                    rec, _ = store.get_owner(dsid)
+                    if not rec or rec.get("owner") != ds_cfg["host_id"]:
+                        refused_steal = True
+                        actions.append({
+                            "dataset": dsid,
+                            "action": "refused_autostart",
+                            "reason": "owned_by_other_host" if rec else "unowned_requires_promote",
+                            "r2_owner": rec.get("owner") if rec else None,
+                            "r2_epoch": rec.get("epoch") if rec else None,
+                        })
+                    else:
+                        # Recover from crash between S3 CAS and first local state.json write
+                        if not ds_cfg["password"]:
+                            raise GrailError(f"Missing ZEROFS_PASSWORD for autostart of '{dsid}'", exit_code=3, reason="missing_credentials")
+                        _check_admission_and_budget(ds_cfg, dsid)
+                        gm = _resolve_guard_mode(ds_cfg["guard_mode"])
+                        _recover_pitr_handover_if_enabled(ds_cfg, ds_raw, dsid)
+                        res = _mount_internal(
+                            ds_cfg,
+                            dsid,
+                            guard_mode=gm,
+                            epoch=int(rec["epoch"]),
+                            generation=int(rec["generation"]),
+                            store=store,
+                            handover=True,
+                        )
+                        actions.append({"dataset": dsid, "action": "recovered_from_s3_owner", "mount_id": res["mount_id"], "pid": res["pid"]})
+                continue
+
+            actual_mnt = st.get("mnt", "")
+            sudo_mount = bool(st.get("sudo_mount", False))
+            srv_alive = lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime"))
+            wd_alive = lib.pid_matches(st.get("watchdog_pid"), st.get("watchdog_starttime"))
+            mounted = lib.is_fuse_mounted(actual_mnt, expected_mount_id=st.get("mount_id")) if actual_mnt else False
+            log_fenced = lib.check_fenced_in_log(st.get("srv_log", ""))
+
+            # Authoritative S3 check (catches idle volumes fenced by another host before any write!)
+            s3_rec = None
+            s3_checked = False
+            if ds_cfg["s3_endpoint"] and ds_cfg["bucket"] and ds_cfg["access_key"] and ds_cfg["secret_key"]:
+                try:
+                    store = _make_epoch_store(ds_cfg, dsid)
+                    s3_rec, _ = store.get_owner(dsid)
+                    s3_checked = True
+                except s3_epoch.S3EpochError:
+                    s3_checked = False
+
+            s3_fenced = False
+            if s3_checked and st.get("epoch") is not None:
+                # Only a valid record naming a different owner/epoch is a confirmed takeover.
+                # Missing (404) or malformed owner.json is NOT confirmation and must not kill a live server.
+                _parsed_rec = lib.parse_valid_owner_record(s3_rec)
+                if _parsed_rec is not None:
+                    _r_owner, _r_epoch = _parsed_rec
+                    try:
+                        _local_ep = int(st["epoch"])
+                    except (TypeError, ValueError):
+                        _local_ep = None
+                    if _r_owner != (st.get("host_id") or ds_cfg["host_id"]) or (_local_ep is not None and _r_epoch != _local_ep):
+                        s3_fenced = True
+                # Bind to the mounted instance backend when recorded: a different CLI backend is not authoritative.
+                if st.get("s3_endpoint") and ds_cfg.get("s3_endpoint") and st["s3_endpoint"].rstrip("/") != ds_cfg["s3_endpoint"].rstrip("/"):
+                    s3_fenced = False
+                if st.get("s3_bucket") and ds_cfg.get("bucket") and st["s3_bucket"] != ds_cfg["bucket"]:
+                    s3_fenced = False
+                if "s3_prefix" in st and st.get("s3_prefix", "") != ds_cfg.get("prefix", ""):
+                    s3_fenced = False
+
+            # Own successful rollback that was not recorded locally (read failed, or promoter died).
+            # Same owner, and S3 epoch is the pre-promote / rollback-target epoch: not a takeover.
+            if s3_fenced and s3_checked and srv_alive:
+                if _restore_own_rollback(spath, st, s3_rec, ds_cfg):
+                    s3_fenced = False
+
+            if mounted and srv_alive and not log_fenced and not s3_fenced:
+                if not wd_alive:
+                    wd_log = st.get("wd_log") or os.path.join(os.path.dirname(spath), "watchdog.log")
+                    wp_pid, wp_st = _spawn_watchdog(ds_cfg["bot_ws_bin"], spath, wd_log)
+                    st["watchdog_pid"] = wp_pid
+                    st["watchdog_starttime"] = wp_st
+                    lib.write_json_atomic(spath, st)
+                    actions.append({"dataset": dsid, "action": "watchdog_restarted", "watchdog_pid": wp_pid, "mount_id": st.get("mount_id")})
+                else:
+                    actions.append({"dataset": dsid, "action": "healthy", "mount_id": st.get("mount_id")})
+                continue
+
+            # Live server, not confirmed fenced, FUSE missing: may be the window between lease detach
+            # and publishing lease_expired, or a crashed FUSE client. Never kill the server here.
+            if srv_alive and not log_fenced and not s3_fenced and not mounted:
+                if not wd_alive:
+                    wd_log = st.get("wd_log") or os.path.join(os.path.dirname(spath), "watchdog.log")
+                    wp_pid, wp_st = _spawn_watchdog(ds_cfg["bot_ws_bin"], spath, wd_log)
+                    st["watchdog_pid"] = wp_pid
+                    st["watchdog_starttime"] = wp_st
+                    lib.write_json_atomic(spath, st)
+                    actions.append({"dataset": dsid, "action": "live_server_detached_watchdog_restarted", "watchdog_pid": wp_pid})
+                else:
+                    actions.append({"dataset": dsid, "action": "live_server_detached_preserved"})
+                continue
+
+            # F-02: Preserve live ZeroFS server during lease_expired / remount_required outage (FUSE intentionally detached)
+            if (
+                st.get("status") in ("lease_expired", "remount_required")
+                and srv_alive
+                and not log_fenced
+                and not s3_fenced
+            ):
+                if not wd_alive:
+                    wd_log = st.get("wd_log") or os.path.join(os.path.dirname(spath), "watchdog.log")
+                    wp_pid, wp_st = _spawn_watchdog(ds_cfg["bot_ws_bin"], spath, wd_log)
+                    st["watchdog_pid"] = wp_pid
+                    st["watchdog_starttime"] = wp_st
+                    lib.write_json_atomic(spath, st)
+                    actions.append({"dataset": dsid, "action": "lease_expired_watchdog_restarted", "watchdog_pid": wp_pid})
+                else:
+                    actions.append({"dataset": dsid, "action": "lease_expired_preserved"})
+                continue
+
+            # Clean stale/fenced/crashed local state/mount
+            if mounted:
+                lib.unmount_fuse(actual_mnt, lazy_only=True, use_sudo=sudo_mount, expected_mount_id=st.get("mount_id"))
+            lib.terminate_pid(st.get("mnt_pid"), timeout=2.0, expected_starttime=st.get("mnt_starttime"), use_sudo=sudo_mount)
+            if s3_fenced and lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime")):
+                # Confirmed takeover: SIGKILL, never SIGTERM, so the deposed server cannot attempt graceful writeback.
+                try:
+                    os.kill(int(st["srv_pid"]), signal.SIGKILL)
+                except OSError:
+                    pass
+            else:
+                lib.terminate_pid(st.get("srv_pid"), timeout=2.0, expected_starttime=st.get("srv_starttime"))
+            lib.terminate_pid(st.get("watchdog_pid"), timeout=2.0, expected_starttime=st.get("watchdog_starttime"))
+
+            if s3_fenced:
+                st["status"] = "fenced"
+                st["desired_mounted"] = False
+                lib.write_json_atomic(spath, st)
+                if args.autostart:
+                    refused_steal = True
+                    actions.append({
+                        "dataset": dsid,
+                        "action": "refused_autostart",
+                        "reason": "owned_by_other_host" if s3_rec else "unowned_requires_promote",
+                        "r2_owner": s3_rec.get("owner") if s3_rec else None,
+                        "r2_epoch": s3_rec.get("epoch") if s3_rec else None,
+                    })
+                else:
+                    actions.append({
+                        "dataset": dsid,
+                        "action": "fenced_cleaned",
+                        "r2_owner": s3_rec.get("owner") if s3_rec else None,
+                        "r2_epoch": s3_rec.get("epoch") if s3_rec else None,
+                    })
+                continue
+
+            if not args.autostart or not st.get("desired_mounted", False):
+                st["status"] = "cleaned"
+                lib.write_json_atomic(spath, st)
+                actions.append({"dataset": dsid, "action": "cleaned"})
+                continue
+
+            # Autostart requested: MUST verify S3 owner == host_id and epoch matches!
+            store = _make_epoch_store(ds_cfg, dsid)
+            rec = s3_rec if s3_checked else store.get_owner(dsid)[0]
+            if not rec or rec.get("owner") != ds_cfg["host_id"]:
+                st["status"] = "fenced" if rec else "unowned"
+                st["desired_mounted"] = False
+                lib.write_json_atomic(spath, st)
+                refused_steal = True
+                actions.append({
+                    "dataset": dsid,
+                    "action": "refused_autostart",
+                    "reason": "owned_by_other_host" if rec else "unowned_requires_promote",
+                    "r2_owner": rec.get("owner") if rec else None,
+                    "r2_epoch": rec.get("epoch") if rec else None,
+                })
+                continue
+
+            if st.get("epoch") is not None and int(rec["epoch"]) != int(st["epoch"]):
+                st["status"] = "fenced"
+                st["desired_mounted"] = False
+                lib.write_json_atomic(spath, st)
+                refused_steal = True
+                actions.append({
+                    "dataset": dsid,
+                    "action": "refused_autostart",
+                    "reason": "epoch_advanced_elsewhere",
+                    "local_epoch": st.get("epoch"),
+                    "r2_epoch": rec.get("epoch"),
+                })
+                continue
+
+            ds_cfg = _reconcile_profile_cfg(ds_cfg, ds_raw, st, args)
+            if not ds_cfg["password"]:
+                raise GrailError(f"Missing ZEROFS_PASSWORD for autostart of '{dsid}'", exit_code=3, reason="missing_credentials")
+
+            _check_admission_and_budget(ds_cfg, dsid)
+            gm = _resolve_guard_mode(st.get("guard_mode") or ds_cfg["guard_mode"])
+            _recover_pitr_handover_if_enabled(ds_cfg, ds_raw, dsid)
+            res = _mount_internal(
+                ds_cfg,
+                dsid,
+                guard_mode=gm,
+                epoch=int(rec["epoch"]),
+                generation=int(rec["generation"]),
+                store=store,
+                handover=True,
+            )
+            actions.append({"dataset": dsid, "action": "restarted", "mount_id": res["mount_id"], "pid": res["pid"]})
+
+    _emit({"ok": not refused_steal, "host_id": cfg["host_id"], "actions": actions}, cfg)
+    return 4 if refused_steal else 0
+
+
+def cmd_usage(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    """Report monthly R2 Class A/B usage; with --aggregate, publish host snapshot and sum across hosts in S3."""
+    bud = cfg["budget"]
+    local_u = r2_usage.get_month_usage(
+        cfg["registry_dir"],
+        dataset=args.dataset,
+        warn_threshold=int(bud["class_a_warn"]),
+        hard_limit=int(bud["class_a_hard_limit"]),
+        per_volume_hard_limit=bud.get("per_volume_class_a_hard_limit"),
+    )
+    payload: Dict[str, Any] = {"ok": True, "host_id": cfg["host_id"], "local": local_u}
+    if args.aggregate:
+        store = _make_epoch_store(cfg, args.dataset or "_usage")
+        full_local = r2_usage.get_month_usage(cfg["registry_dir"])
+        month = full_local["month"]
+        store.publish_host_usage(month, cfg["host_id"], full_local)
+        payload["fleet"] = store.aggregate_month_usage(month)
+    tot_u = (payload.get("fleet") or {}).get("fleet_total") or local_u.get("total") or {}
+    payload["cadence"] = {
+        "priority": rpo_policy.compute_effective_cadence(
+            int(tot_u.get("class_a") or 0),
+            int(tot_u.get("class_b") or 0),
+            cfg["rpo"],
+            is_priority=True,
+        ),
+        "normal": rpo_policy.compute_effective_cadence(
+            int(tot_u.get("class_a") or 0),
+            int(tot_u.get("class_b") or 0),
+            cfg["rpo"],
+            is_priority=False,
+        ),
+    }
+    _emit(payload, cfg)
+    return 0
+
+
+def cmd_cadence(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    """Compute effective RPO sync interval and budget-guard admission decision (0 S3 ops)."""
+    overrides: Dict[str, Any] = {}
+    if getattr(args, "priority_interval_secs", None) is not None:
+        overrides["priority_interval_secs"] = args.priority_interval_secs
+    if getattr(args, "default_interval_secs", None) is not None:
+        overrides["default_interval_secs"] = args.default_interval_secs
+    if getattr(args, "headroom_factor", None) is not None:
+        overrides["headroom_factor"] = args.headroom_factor
+    if getattr(args, "active_priority_volumes", None) is not None:
+        overrides["active_priority_volumes"] = args.active_priority_volumes
+
+    policy = dict(cfg["rpo"])
+    if overrides:
+        policy = rpo_policy.resolve_rpo_config({"rpo": policy, "budget": cfg["budget"]}, None, overrides=overrides)
+
+    local_u = r2_usage.get_month_usage(
+        cfg["registry_dir"],
+        dataset=args.dataset,
+        warn_threshold=int(cfg["budget"]["class_a_warn"]),
+        hard_limit=int(cfg["budget"]["class_a_hard_limit"]),
+    )
+    used_a = int(args.fleet_class_a) if getattr(args, "fleet_class_a", None) is not None else int(local_u["total"]["class_a"])
+    used_b = int(args.fleet_class_b) if getattr(args, "fleet_class_b", None) is not None else int(local_u["total"]["class_b"])
+
+    is_prio = bool(getattr(args, "priority", False)) or bool(ds.get("priority", False))
+    decision = rpo_policy.compute_effective_cadence(
+        used_a,
+        used_b,
+        policy,
+        is_priority=is_prio,
+        active_priority_volumes=getattr(args, "active_priority_volumes", None),
+    )
+    _emit({"ok": True, "dataset": args.dataset, "policy": policy, "cadence": decision}, cfg)
+    return 0 if decision["admitted"] else 7
+
+
+def _confirm_sqlite_writer(args, cfg, store, dataset_id: str, epoch: Optional[int], epoch_source: str) -> int:
+    """Fail-closed ownership confirmation for SQLite lane writes (R-01/R-02).
+
+    Returns the confirmed epoch. Raises GrailError rc=4 unless owner.json names this host
+    and its epoch equals the resolved local epoch. With no owner record, only an explicit
+    --init may create epoch 1 for this host.
+    """
+    host = cfg["host_id"]
+    try:
+        cur, _ = store.get_owner(dataset_id)
+        if cur is None:
+            if not getattr(args, "init", False):
+                raise GrailError(
+                    f"SQLite lane refused: no S3 owner record for dataset '{dataset_id}'; "
+                    "pass --init to create the first owner record for this host",
+                    exit_code=4, reason="no_owner_record",
+                )
+            if epoch is not None and epoch != 1:
+                raise GrailError(
+                    f"SQLite lane --init creates epoch 1, but {epoch_source} says epoch {epoch}",
+                    exit_code=4, reason="fenced",
+                )
+            promote_err = None
+            try:
+                store.promote_epoch(dataset_id, host, expect_epoch=0)
+            except s3_epoch.S3EpochError as e:
+                promote_err = e  # Lost the race or ambiguous result: re-read and verify below.
+            cur, _ = store.get_owner(dataset_id)
+            if cur is None:
+                if promote_err is not None:
+                    raise GrailError(
+                        f"SQLite lane --init could not create the owner record: {promote_err}",
+                        exit_code=getattr(promote_err, "exit_code", 5), reason="s3_error",
+                    ) from promote_err
+                raise GrailError("SQLite lane --init could not create the owner record", exit_code=5, reason="s3_error")
+            if epoch is None:
+                epoch = 1
+    except s3_epoch.S3EpochError as e:
+        raise GrailError(str(e), exit_code=getattr(e, "exit_code", 5), reason="s3_error") from e
+
+    owner_epoch = cur.get("epoch") if isinstance(cur, dict) else None
+    if isinstance(owner_epoch, bool) or not isinstance(owner_epoch, int) or owner_epoch <= 0:
+        raise GrailError("SQLite lane refused: malformed S3 owner record", exit_code=4, reason="invalid_owner_record")
+    if cur.get("owner") != host:
+        raise GrailError(
+            f"SQLite lane fenced: S3 owner={cur.get('owner')} epoch={owner_epoch}, local host={host}",
+            exit_code=4, reason="fenced",
+        )
+    if epoch is None:
+        # No local epoch: adopt the owner epoch only because this host is the confirmed owner.
+        return owner_epoch
+    if epoch != owner_epoch:
+        raise GrailError(
+            f"SQLite lane fenced: S3 owner={cur.get('owner')} epoch={owner_epoch}, "
+            f"local host={host} epoch={epoch} ({epoch_source})",
+            exit_code=4, reason="fenced",
+        )
+    return epoch
+
+
+def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    """Optional near-real-time SQLite WAL-shipping lane (disabled by default; requires --enable-sqlite-lane)."""
+    if not cfg.get("sqlite_lane", {}).get("enabled", False):
+        raise GrailError(
+            "SQLite lane is disabled by default. Pass --enable-sqlite-lane or set sqlite_lane.enabled=true in config.",
+            exit_code=2,
+            reason="sqlite_lane_disabled",
+        )
+    dataset_id = args.dataset
+    action = args.action
+    store = _make_epoch_store(cfg, dataset_id)
+    encrypt = not bool(getattr(args, "no_encrypt", False))
+    pw = cfg.get("password") if encrypt else None
+    if encrypt and not pw and action != "status":
+        raise GrailError(
+            "SQLite lane requires a password for encryption; pass --no-encrypt to use plaintext explicitly",
+            exit_code=3,
+            reason="decryption_failed" if action == "restore" else "encryption_required",
+        )
+
+    if action == "restore":
+        db_id = args.db_id or (os.path.basename(args.db) if args.db else None)
+        if not db_id or not args.out:
+            raise GrailError("sqlite-lane restore requires --db-id (or --db) and --out", exit_code=2, reason="invalid_args")
+        try:
+            res = sqlite_lane.restore_sqlite_lane(
+                store,
+                dataset_id,
+                db_id,
+                args.out,
+                epoch=args.epoch,
+                password=pw,
+            )
+        except sqlite_lane.SqliteLaneError as e:
+            raise GrailError(str(e), exit_code=e.exit_code, reason=e.reason) from e
+        _emit(res, cfg)
+        return 0
+
+    if action == "gc":
+        db_id = args.db_id or (os.path.basename(args.db) if args.db else None)
+        if not db_id:
+            raise GrailError("sqlite-lane gc requires --db-id or --db", exit_code=2, reason="invalid_args")
+        safe_gc_id = sqlite_lane._safe_db_id(db_id, db_id)
+        lane_file = os.path.join(cfg["registry_dir"], "sqlite_lane", dataset_id, f"{safe_gc_id}.json")
+        lane = lib.read_json_safe(lane_file) or {}
+        local = lib.read_json_safe(_state_path(cfg, dataset_id)) or {}
+        if getattr(args, "init", False):
+            raise GrailError("sqlite-lane gc does not accept --init", exit_code=2, reason="invalid_args")
+        local = local if isinstance(local, dict) else {}
+        lane = lane if isinstance(lane, dict) else {}
+        # Never infer a destructive GC epoch from the remote owner: a deposed host must stay deposed.
+        gc_epoch = args.epoch if args.epoch is not None else (local.get("epoch") or lane.get("epoch"))
+        if gc_epoch is None:
+            # No local epoch: only a confirmed current owner may run GC, using its own owner epoch (R-01).
+            try:
+                cur, _ = store.get_owner(dataset_id)
+            except s3_epoch.S3EpochError as e:
+                raise GrailError(str(e), exit_code=getattr(e, "exit_code", 5), reason="s3_error") from e
+            if cur is None:
+                raise GrailError(
+                    f"SQLite lane GC refused: no S3 owner record for dataset '{dataset_id}'",
+                    exit_code=4, reason="no_owner_record",
+                )
+            if not isinstance(cur, dict) or cur.get("owner") != cfg["host_id"]:
+                raise GrailError(
+                    f"SQLite lane GC fenced: S3 owner={cur.get('owner') if isinstance(cur, dict) else None}, local host={cfg['host_id']}",
+                    exit_code=4, reason="fenced",
+                )
+            gc_epoch = cur.get("epoch")
+        try:
+            if isinstance(gc_epoch, bool):
+                raise ValueError()
+            gc_epoch = int(gc_epoch)
+        except (TypeError, ValueError):
+            raise GrailError(f"Invalid GC epoch {gc_epoch!r}", exit_code=4, reason="invalid_owner_record")
+        local_gen = int(lane.get("generation") or 0) if int(lane.get("epoch") or -1) == int(gc_epoch) else None
+        import sqlite_lane_gc
+        try:
+            res = sqlite_lane_gc.gc_sqlite_lane(
+                store, dataset_id, db_id, cfg["host_id"], int(gc_epoch),
+                keep_previous=int(cfg["sqlite_lane"]["keep_previous"]),
+                dry_run=bool(getattr(args, "dry_run", False)), password=pw,
+                local_generation=local_gen,
+            )
+        except sqlite_lane.SqliteLaneError as e:
+            raise GrailError(str(e), exit_code=e.exit_code, reason=e.reason) from e
+        except s3_epoch.S3EpochError as e:
+            raise GrailError(str(e), exit_code=getattr(e, "exit_code", 5), reason="s3_error") from e
+        _emit(res, cfg)
+        return 0
+
+    if not args.db:
+        raise GrailError(f"sqlite-lane {action} requires --db <path>", exit_code=2, reason="invalid_args")
+
+    # Resolve epoch fail-closed (R-01/R-02): explicit --epoch > local state.json > lane state.
+    # The remote owner record is never adopted blindly and epoch 1 is never invented.
+    safe_id = sqlite_lane._safe_db_id(args.db, args.db_id)
+    lane_state = os.path.join(cfg["registry_dir"], "sqlite_lane", dataset_id, f"{safe_id}.json")
+    epoch = args.epoch
+    epoch_source = "--epoch"
+    if epoch is None:
+        st = lib.read_json_safe(_state_path(cfg, dataset_id)) or {}
+        st = st if isinstance(st, dict) else {}
+        if st.get("epoch") is not None:
+            epoch, epoch_source = st.get("epoch"), "local state.json"
+        else:
+            lane_prev = lib.read_json_safe(lane_state) or {}
+            lane_prev = lane_prev if isinstance(lane_prev, dict) else {}
+            if lane_prev.get("epoch") is not None and lane_prev.get("dataset", dataset_id) == dataset_id:
+                epoch, epoch_source = lane_prev.get("epoch"), "sqlite lane state"
+    if epoch is not None:
+        try:
+            if isinstance(epoch, bool):
+                raise ValueError()
+            epoch = int(epoch)
+            if epoch <= 0:
+                raise ValueError()
+        except (TypeError, ValueError):
+            raise GrailError(f"Invalid writer epoch {epoch!r} from {epoch_source}", exit_code=2, reason="invalid_args")
+
+    watch_base_int = None
+    watch_verify_secs = 60.0
+    if action == "watch":
+        # Validate watch arguments before --init can create an ownership record.
+        watch_base_int = float(args.interval_secs if args.interval_secs is not None else cfg["sqlite_lane"]["interval_secs"])
+        if not (watch_base_int > 0) or watch_base_int != watch_base_int or watch_base_int == float("inf"):
+            raise GrailError("--interval-secs must be a positive number", exit_code=2, reason="invalid_args")
+        if args.verify_owner_secs is not None:
+            watch_verify_secs = float(args.verify_owner_secs)
+        if args.verify_owner_every is not None:
+            if int(args.verify_owner_every) <= 0:
+                raise GrailError("--verify-owner-every must be >= 1 (owner checks cannot be disabled)", exit_code=2, reason="invalid_args")
+            if args.verify_owner_secs is None:
+                watch_verify_secs = float(args.verify_owner_every) * watch_base_int
+        if not (watch_verify_secs > 0) or watch_verify_secs != watch_verify_secs or watch_verify_secs == float("inf"):
+            raise GrailError("--verify-owner-secs must be a positive number", exit_code=2, reason="invalid_args")
+
+    if action in ("sync-once", "watch"):
+        epoch = _confirm_sqlite_writer(args, cfg, store, dataset_id, epoch, epoch_source)
+
+    if epoch is None and action != "status":
+        raise GrailError(f"sqlite-lane {action}: no writer epoch", exit_code=2, reason="invalid_args")
+    shipper = sqlite_lane.SqliteLaneShipper(
+        store,
+        dataset_id,
+        cfg["host_id"],
+        args.db,
+        epoch if epoch is not None else 0,
+        db_id=args.db_id,
+        password=pw,
+        encrypt=encrypt,
+        state_file=lane_state,
+        checkpoint_frame_threshold=int(cfg["sqlite_lane"]["checkpoint_frames"]),
+    )
+
+    if action == "status":
+        _emit({
+            "ok": True,
+            "dataset": dataset_id,
+            "db_id": safe_id,
+            "epoch": epoch,
+            "enabled": True,
+            "state": shipper.state,
+            "state_file": lane_state,
+        }, cfg)
+        return 0
+
+    def maybe_auto_gc(sync_res: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not cfg["sqlite_lane"].get("auto_gc", True):
+            return None
+        if sync_res.get("action") not in ("base_snapshot", "base_and_wal"):
+            return None
+        import sqlite_lane_gc
+        try:
+            return sqlite_lane_gc.gc_sqlite_lane(
+                store, dataset_id, safe_id, cfg["host_id"], int(epoch),
+                keep_previous=int(cfg["sqlite_lane"]["keep_previous"]), password=pw,
+                local_generation=int(shipper.state.get("generation") or 0),
+            )
+        except sqlite_lane.SqliteLaneError as e:
+            if e.exit_code == 4 and e.reason in ("fenced", "newer_epoch_objects"):
+                raise
+            # The new snapshot is already durable; GC can be retried later.
+            return {"ok": False, "action": "gc", "skipped": True, "reason": e.reason, "error": str(e)}
+        except s3_epoch.S3EpochError as e:
+            return {"ok": False, "action": "gc", "skipped": True, "reason": "s3_error", "error": str(e)}
+
+    if action == "sync-once":
+        try:
+            shipper.verify_epoch_owner()
+            res = shipper.sync_once(verify_owner=True)
+            gc_res = maybe_auto_gc(res)
+            if gc_res is not None:
+                res["gc"] = gc_res
+        except sqlite_lane.SqliteLaneError as e:
+            raise GrailError(str(e), exit_code=e.exit_code, reason=e.reason) from e
+        except s3_epoch.S3EpochError as e:
+            raise GrailError(str(e), exit_code=getattr(e, "exit_code", 5), reason="s3_error") from e
+        _emit(res, cfg)
+        return 0
+
+    if action == "watch":
+        base_int = watch_base_int
+        verify_secs = watch_verify_secs
+        max_cycles = args.max_cycles
+        cycles_done = 0
+        total_puts = 0
+        total_frames = 0
+        gc_deleted = 0
+        last_gc_error = None
+        transient_errors = 0
+        last_transient = None
+        last_check = time.monotonic()  # ownership confirmed by _confirm_sqlite_writer
+        next_sync = last_check
+        try:
+            while max_cycles is None or cycles_done < max_cycles:
+                local_u = r2_usage.get_month_usage(cfg["registry_dir"])
+                cad = rpo_policy.compute_effective_cadence(
+                    int(local_u["total"]["class_a"]),
+                    int(local_u["total"]["class_b"]),
+                    cfg["rpo"],
+                    is_priority=True,
+                )
+                if not cad["admitted"]:
+                    raise GrailError("SQLite lane paused: R2 hard limit reached", exit_code=7, reason="r2_hard_limit", extra={"cadence": cad})
+                # Scale watch interval proportionally if budget guard lengthened priority interval
+                scale = max(1.0, float(cad["effective_interval_secs"]) / float(max(1, cad["configured_interval_secs"])))
+                eff_sleep = base_int * scale
+                now = time.monotonic()
+                sync_due = now >= next_sync
+                try:
+                    if sync_due:
+                        # Every sync cycle re-confirms ownership right before it may write.
+                        shipper.verify_epoch_owner()
+                        last_check = time.monotonic()
+                        r = shipper.sync_once(verify_owner=False)
+                        gc_res = maybe_auto_gc(r)
+                        if gc_res is not None:
+                            gc_deleted += int(gc_res.get("deleted_objects") or 0)
+                            if not gc_res.get("ok"):
+                                last_gc_error = gc_res
+                        total_puts += int(r["puts"])
+                        total_frames += int(r["frames_shipped"])
+                        cycles_done += 1
+                        next_sync = time.monotonic() + eff_sleep
+                    elif now - last_check >= verify_secs:
+                        # Time-based owner check between sync cycles (budget slowdown may stretch them).
+                        shipper.verify_epoch_owner()
+                        last_check = time.monotonic()
+                except sqlite_lane.SqliteLaneError as e:
+                    if e.exit_code == 4:
+                        raise
+                    if e.exit_code == 5 and e.reason in ("snapshot_inconsistent", "wal_unstable", "generation_conflict", "s3_transient"):
+                        transient_errors += 1
+                        last_transient = str(e)
+                        last_check = time.monotonic()
+                        if sync_due:
+                            cycles_done += 1
+                            next_sync = time.monotonic() + eff_sleep
+                    else:
+                        raise
+                except s3_epoch.S3EpochError as e:
+                    if getattr(e, "exit_code", 5) != 5:
+                        raise
+                    # Transient S3 failure: nothing was written; keep watching (R-06).
+                    transient_errors += 1
+                    last_transient = str(e)
+                    last_check = time.monotonic()
+                    if sync_due:
+                        cycles_done += 1
+                        next_sync = time.monotonic() + eff_sleep
+                if max_cycles is None or cycles_done < max_cycles:
+                    now = time.monotonic()
+                    wake = min(next_sync, last_check + verify_secs)
+                    time.sleep(max(0.05, wake - now))
+        except sqlite_lane.SqliteLaneError as e:
+            raise GrailError(str(e), exit_code=e.exit_code, reason=e.reason) from e
+        except s3_epoch.S3EpochError as e:
+            raise GrailError(str(e), exit_code=getattr(e, "exit_code", 5), reason="s3_error") from e
+        except KeyboardInterrupt:
+            pass
+        _emit({
+            "ok": True,
+            "action": "watch",
+            "dataset": dataset_id,
+            "db_id": safe_id,
+            "epoch": epoch,
+            "cycles": cycles_done,
+            "total_puts": total_puts,
+            "total_frames_shipped": total_frames,
+            "gc_deleted_objects": gc_deleted,
+            "gc_last_error": last_gc_error,
+            "transient_errors": transient_errors,
+            "last_transient_error": last_transient,
+            "verify_owner_secs": verify_secs,
+        }, cfg)
+        return 0
+
+    raise GrailError(f"Unknown sqlite-lane action: {action}", exit_code=2, reason="invalid_args")
+
+def _fence_pitr_ring_without_master_key(cfg: Dict[str, Any], dataset_id: str, prepare: bool = False, owner_epoch: Optional[int] = None, handover_id: Optional[str] = None, recover: bool = False):
+    if not (cfg["s3_endpoint"] and cfg["bucket"] and cfg["access_key"] and cfg["secret_key"]):
+        raise GrailError("Missing S3/R2 credentials for PITR ring fence", exit_code=3, reason="missing_credentials")
+    client = s3_epoch.S3Client(
+        endpoint=cfg["s3_endpoint"],
+        bucket=cfg["bucket"],
+        access_key=cfg["access_key"],
+        secret_key=cfg["secret_key"],
+        region=cfg["region"],
+        usage_registry_dir=cfg["registry_dir"],
+        usage_dataset=dataset_id,
+    )
+    store_fence = pitr_lib.PitrStore(
+        s3=pitr_lib.MeteredS3(client),
+        base_prefix=cfg["prefix"],
+        dataset=dataset_id,
+        master_key="fence-only",
+        host_id=cfg["host_id"],
+        epoch_store=s3_epoch.EpochStore(client, base_prefix=cfg["prefix"]),
+    )
+    if recover:
+        return store_fence.recover_abandoned_handover()
+    if prepare:
+        return store_fence.prepare_ring_handover().get("handover_id")
+    else:
+        store_fence.fence_ring_after_handover(owner_epoch=owner_epoch, handover_id=handover_id)
+        return None
+
+
+def _refuse_unmounted_snapshot_source(cfg: Dict[str, Any], dataset_id: str, source: Optional[str]) -> None:
+    """If the snapshot source is this dataset's mountpoint and it is not mounted, the directory is the empty underlying mountpoint."""
+    if not source:
+        return
+    st = lib.read_json_safe(_state_path(cfg, dataset_id)) or {}
+    mnt = st.get("mnt")
+    if not mnt:
+        return
+    if os.path.realpath(source) != os.path.realpath(mnt):
+        return
+    if not lib.is_fuse_mounted(mnt):
+        raise GrailError(
+            f"PITR snapshot source {source} is the mountpoint of {dataset_id}, but it is not mounted; refusing to snapshot the empty underlying directory",
+            exit_code=2,
+            reason="pitr_source_not_mounted",
+        )
+
+def _make_pitr_store(cfg: Dict[str, Any], dataset_id: str, check_epoch: bool = True):
+    if pitr_lib is None:
+        raise GrailError(
+            f"PITR library unavailable (install cryptography>=41): {_PITR_IMPORT_ERR}",
+            exit_code=3,
+            reason="pitr_unavailable",
+        )
+    if not (cfg["s3_endpoint"] and cfg["bucket"] and cfg["access_key"] and cfg["secret_key"]):
+        raise GrailError("Missing S3/R2 endpoint, bucket, or credentials for PITR", exit_code=3, reason="missing_credentials")
+    if not cfg.get("master_key"):
+        raise GrailError(
+            "Missing GRAIL_MASTER_KEY / GRAIL_BUNDLE master key for PITR encryption",
+            exit_code=3,
+            reason="missing_master_key",
+        )
+    client = s3_epoch.S3Client(
+        endpoint=cfg["s3_endpoint"],
+        bucket=cfg["bucket"],
+        access_key=cfg["access_key"],
+        secret_key=cfg["secret_key"],
+        region=cfg["region"],
+        usage_registry_dir=cfg["registry_dir"],
+        usage_dataset=dataset_id,
+    )
+    metered = pitr_lib.MeteredS3(client)
+    estore = s3_epoch.EpochStore(client, base_prefix=cfg["prefix"]) if check_epoch else None
+    return pitr_lib.PitrStore(
+        s3=metered,
+        base_prefix=cfg["prefix"],
+        dataset=dataset_id,
+        master_key=cfg["master_key"],
+        host_id=cfg["host_id"],
+        epoch_store=estore,
+    )
+
+
+def cmd_history(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    """PITR history commands: list, show, snapshot, restore, prune (CAS-fenced Uberblock Ring + .kpack)."""
+    dataset_id = args.dataset
+    action = args.history_cmd
+    check_epoch = not bool(getattr(args, "no_epoch_check", False))
+    expected_epoch = getattr(args, "expected_epoch", None)
+    if expected_epoch is None and check_epoch and action in ("snapshot", "restore", "prune"):
+        st = lib.read_json_safe(_state_path(cfg, dataset_id)) or {}
+        if st.get("epoch") is not None:
+            expected_epoch = int(st["epoch"])
+
+    if action == "restore" and getattr(args, "promote", False) and not (
+        getattr(args, "experimental_promote", False)
+        and os.environ.get("KEELSTATE_EXPERIMENTAL_PROMOTE") == "1"
+    ):
+        raise GrailError(
+            "in-place promote disabled in v1; restore into a new path and swap manually after unmount",
+            exit_code=2,
+            reason="promote_disabled_v1",
+        )
+    pstore = _make_pitr_store(cfg, dataset_id, check_epoch=check_epoch)
+    if not bool(ds.get("pitr_enabled", False)):
+        pstore.ignore_handover_pending = True
+    try:
+        if action == "list":
+            res = pstore.list_history(tier=args.tier, since=args.since, limit=args.limit, verify=args.verify)
+        elif action == "show":
+            res = pstore.show_snapshot(
+                args.at,
+                include_files=args.files,
+                diff_prev=args.diff_prev,
+                verify_chunks=args.verify_chunks,
+            )
+        elif action == "snapshot":
+            _refuse_unmounted_snapshot_source(cfg, dataset_id, args.source)
+            res = pstore.snapshot(
+                args.source,
+                tier=args.tier,
+                full=args.full,
+                force=args.force,
+                expected_epoch=expected_epoch,
+            )
+        elif action == "restore":
+            res = pstore.restore(
+                args.at,
+                to_dir=args.to_dir,
+                promote=args.promote,
+                target_dir=args.target_dir,
+                verify_only=args.verify_only,
+                dry_run=args.dry_run,
+                expected_epoch=expected_epoch,
+            )
+        elif action == "prune":
+            res = pstore.prune(
+                keep_hot=args.keep_hot,
+                keep_daily=args.keep_daily,
+                keep_weekly=args.keep_weekly,
+                grace_secs=args.grace,
+                unsafe_grace=bool(getattr(args, "unsafe_grace", False)),
+                pin_selector=args.at,
+                dry_run=args.dry_run,
+                expected_epoch=expected_epoch,
+            )
+        else:
+            raise GrailError(f"Unknown history subcommand: {action}", exit_code=2, reason="invalid_args")
+    except pitr_lib.EpochFencedError as e:
+        raise GrailError(str(e), exit_code=4, reason="epoch_fenced") from e
+    except pitr_lib.RingConflictError as e:
+        raise GrailError(str(e), exit_code=4, reason="ring_cas_conflict") from e
+    except pitr_lib.SelectorError as e:
+        raise GrailError(str(e), exit_code=2, reason="invalid_selector") from e
+    except pitr_lib.PromoteOutcomeUnknownError as e:
+        raise GrailError(str(e), exit_code=5, reason="promote_outcome_unknown") from e
+    except pitr_lib.PitrError as e:
+        raise GrailError(str(e), exit_code=6, reason="pitr_error") from e
+
+    _emit({"ok": True, "action": f"history.{action}", "dataset": dataset_id, **res}, cfg)
+    return 0
+
+
+def _pp_item_exists(pp_bin: str, vault: str, title: str) -> bool:
+    env = os.environ.copy()
+    env.setdefault("GROK_BOT_NAME", "Keelstate")
+    r = subprocess.run([pp_bin, "find", "--vault", vault, title], env=env, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        return False
+    for line in r.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[0] == vault and parts[2] == title:
+            return True
+    return False
+
+
+def _pp_readback_sha256(pp_bin: str, vault: str, title: str, runtime_dir: str) -> Tuple[str, int]:
+    """Read back password via the EXACT pp run --env-file code path grailctl uses; return (sha256_hex, length) only."""
+    lib.ensure_runtime_dir(runtime_dir)
+    fd, tmp_env = tempfile.mkstemp(prefix="grail-rb-", suffix=".env", dir=runtime_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"ZEROFS_PASSWORD=pass://{vault}/{title}/password\n")
+        os.chmod(tmp_env, 0o600)
+        env = os.environ.copy()
+        env.setdefault("GROK_BOT_NAME", "Keelstate")
+        py_code = (
+            "import hashlib, json, os; "
+            "pw = os.environ.get('ZEROFS_PASSWORD', ''); "
+            "print(json.dumps({'sha256': hashlib.sha256(pw.encode()).hexdigest(), 'len': len(pw)}))"
+        )
+        r = subprocess.run(
+            [pp_bin, "run", "--env-file", tmp_env, "--", sys.executable, "-c", py_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r.returncode != 0:
+            raise GrailError(f"pp run read-back failed (rc={r.returncode}): {r.stderr.strip()[:200]}", exit_code=3, reason="pp_readback_failed")
+        info = json.loads(r.stdout.strip())
+        return info["sha256"], int(info["len"])
+    finally:
+        if os.path.exists(tmp_env):
+            try:
+                os.unlink(tmp_env)
+            except OSError:
+                pass
+
+
+def cmd_provision_password(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    """Idempotently provision a per-dataset ZeroFS encryption password in Proton Pass with read-back hash check.
+    Never overwrites an existing item; never prints, logs, or passes the password in argv.
+    """
+    pp_bin = cfg.get("pp_bin")
+    if not pp_bin or not os.path.exists(pp_bin):
+        raise GrailError("Proton Pass wrapper (pp) not found", exit_code=3, reason="pp_unavailable")
+
+    vault = args.vault or cfg.get("pp_vault") or ""
+    item_name = args.item_name or f"grail-zerofs-{args.dataset}"
+
+    if _pp_item_exists(pp_bin, vault, item_name):
+        rb_hash, rb_len = _pp_readback_sha256(pp_bin, vault, item_name, cfg["runtime_dir"])
+        if rb_len < 8:
+            raise GrailError(f"Existing item '{item_name}' has password shorter than 8 chars", exit_code=3, reason="invalid_password")
+        _emit({
+            "ok": True,
+            "dataset": args.dataset,
+            "vault": vault,
+            "item": item_name,
+            "created": False,
+            "existed": True,
+            "verified": True,
+            "password_len": rb_len,
+            "sha256_prefix": rb_hash[:12],
+            "password_ref": f"pass://{vault}/{item_name}/password",
+        })
+        return 0
+
+    # Generate 256-bit URL-safe password (no '$' or quotes that could trip TOML / ZeroFS env expansion)
+    pw = secrets.token_urlsafe(32)
+    expected_hash = hashlib.sha256(pw.encode("utf-8")).hexdigest()
+    pw_len = len(pw)
+
+    lib.ensure_runtime_dir(cfg["runtime_dir"])
+    fd, tpl_path = tempfile.mkstemp(prefix="grail-pp-tpl-", suffix=".json", dir=cfg["runtime_dir"])
+    try:
+        tpl = {
+            "title": item_name,
+            "username": f"grail-{args.dataset}",
+            "email": None,
+            "password": pw,
+            "totp_uri": None,
+            "urls": [],
+            "extra_fields": [
+                {"title": "purpose", "kind": "text", "value": f"Keelstate ZeroFS encryption password for dataset {args.dataset}"},
+                {"title": "dataset_id", "kind": "text", "value": args.dataset},
+            ],
+        }
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(tpl, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tpl_path, 0o600)
+        del pw
+        del tpl
+
+        env = os.environ.copy()
+        env.setdefault("GROK_BOT_NAME", "Keelstate")
+        r = subprocess.run(
+            [pp_bin, "cli", "item", "create", "login", "--vault-name", vault, "--from-template", tpl_path],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r.returncode != 0:
+            raise GrailError(f"pp item create failed (rc={r.returncode}): {r.stderr.strip()[:200]}", exit_code=3, reason="pp_create_failed")
+    finally:
+        if os.path.exists(tpl_path):
+            try:
+                sz = os.path.getsize(tpl_path)
+                with open(tpl_path, "r+b") as wf:
+                    wf.write(b"\x00" * max(64, sz))
+                    wf.flush()
+                    os.fsync(wf.fileno())
+            except OSError:
+                pass
+            try:
+                os.unlink(tpl_path)
+            except OSError:
+                pass
+
+    # Verify read-back through exact grailctl pp run --env-file code path by hash comparison only
+    rb_hash, rb_len = _pp_readback_sha256(pp_bin, vault, item_name, cfg["runtime_dir"])
+    if rb_hash != expected_hash or rb_len != pw_len:
+        raise GrailError("Proton Pass read-back hash mismatch after creation!", exit_code=3, reason="pp_hash_mismatch")
+
+    _emit({
+        "ok": True,
+        "dataset": args.dataset,
+        "vault": vault,
+        "item": item_name,
+        "created": True,
+        "existed": False,
+        "verified": True,
+        "password_len": rb_len,
+        "sha256_prefix": rb_hash[:12],
+        "password_ref": f"pass://{vault}/{item_name}/password",
+    })
+    return 0
+
+
+# ---------------- Parser ----------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="grailctl", description="Keelstate coordinator contract CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_common(sp, require_dataset: bool = True):
+        sp.add_argument("--config", default=None, help="JSON/TOML config file (no secrets)")
+        sp.add_argument("--r2-config", default=None, help="Optional r2-config.json path (default: ~/.config/grail/r2-config.json if present)")
+        sp.add_argument("--env-file", default=None, help="Optional env-file with pass:// refs for pp run")
+        sp.add_argument("--pp-bin", default=None, help="Path to Proton Pass wrapper (default: pp)")
+        sp.add_argument("--registry-dir", default=None)
+        sp.add_argument("--runtime-dir", default=None)
+        sp.add_argument("--mount-root", default=None)
+        sp.add_argument("--guard-mode", default=None, choices=["auto", "sudo", "rootless", "none"])
+        if require_dataset:
+            sp.add_argument("--dataset", required=True)
+        else:
+            sp.add_argument("--dataset", default=None)
+        sp.add_argument("--json", action="store_true")
+
+    add_common(sub.add_parser("preflight", help="Check FUSE, R2 access, registry, secrets"))
+
+    sp_pr = sub.add_parser("promote", help="Atomically advance S3 writer epoch and mount RW")
+    add_common(sp_pr)
+    sp_pr.add_argument("--profile", choices=["default", "mirror"], default=None,
+                       help="default: durable fsync, flush every 10 s; mirror: only for copy volumes that call grailctl flush (fsync ignored, background flush every 300 s)")
+    sp_pr.add_argument("--expect-epoch", type=int, default=None)
+    sp_pr.add_argument("--reuse-if-owner", action="store_true", help="Reuse healthy local mount if this host is still authoritative S3 owner (0 Class A)")
+    sp_pr.add_argument("--cost-tuning", action="store_true", help="Enable opt-in ZeroFS cost-tuning env knobs (single-LIST sweep, 7d sweep, 6h GC, 30s polls, CAS-gated compat skip)")
+    sp_pr.add_argument("--fencing-poll-secs", type=float, default=None, help="Experimental: watchdog S3 owner.json epoch poll interval in seconds (default 0 = off; e.g. 10 shortens stale reads from ~25 s to ~7 s)")
+    sp_pr.add_argument("--lease-ttl-secs", type=float, default=None, help="Fail-closed local lease TTL in seconds when S3 is unreachable (default 30.0; 0 disables)")
+    sp_pr.add_argument("--takeover-hook", default=None, help="Optional command/script run on OLD host when fenced (off by default)")
+    sp_pr.add_argument("--takeover-hook-timeout-secs", type=float, default=None, help="Timeout in seconds for takeover hook (default 15.0)")
+
+    add_common(sub.add_parser("status", help="Show S3 authoritative owner/epoch, local mount, and R2 usage"))
+
+    sp_fl = sub.add_parser("flush", help="Durability barrier to S3 and confirm generation")
+    add_common(sp_fl)
+    sp_fl.add_argument("--epoch", type=int, default=None)
+    sp_fl.add_argument("--skip-owner-update", action="store_true", help="Verify S3 ownership and flush ZeroFS durably without PUT owner.json (-1 Class A)")
+    sp_fl.add_argument("--pitr-source", default=None, help="Optional local source dir for post-sync PITR snapshot hook (fail-open on PITR error)")
+    sp_fl.add_argument("--pitr-tier", default=None, choices=["hot", "warm", "cold"], help="PITR snapshot tier (default: hot)")
+    sp_fl.add_argument("--pitr-full", action="store_true", help="Force a new PITR generation base pack")
+    sp_fl.add_argument("--pitr-force", action="store_true", help="Bypass PITR zero-delta and cadence suppression")
+    sp_fl.add_argument("--pitr-interval-secs", type=int, default=None, help="Minimum seconds between PITR snapshots (cadence gate)")
+
+    sp_un = sub.add_parser("unmount", help="Idempotently unmount matching local mount")
+    add_common(sp_un)
+    sp_un.add_argument("--epoch", type=int, default=None)
+
+    sp_rc = sub.add_parser("reconcile", help="Reconcile local registry after restart/VM replacement")
+    add_common(sp_rc, require_dataset=False)
+    sp_rc.add_argument("--autostart", action="store_true")
+
+    sp_us = sub.add_parser("usage", help="Show local or S3-aggregated monthly R2 Class A/B usage")
+    add_common(sp_us, require_dataset=False)
+    sp_us.add_argument("--aggregate", action="store_true", help="Publish host snapshot and aggregate across hosts in S3")
+
+    sp_pp = sub.add_parser("provision-password", help="Idempotently provision per-dataset ZeroFS password in Proton Pass")
+    add_common(sp_pp, require_dataset=True)
+    sp_pp.add_argument("--vault", default=None, help="Proton Pass vault (default from r2-config or GRAIL_PP_VAULT)")
+    sp_pp.add_argument("--item-name", default=None, help="Proton Pass item title (default: grail-zerofs-<dataset>)")
+
+    sp_hi = sub.add_parser("history", help="Point-in-Time Recovery (PITR) via CAS-fenced Uberblock Ring + .kpack")
+    hi_sub = sp_hi.add_subparsers(dest="history_cmd", required=True)
+
+    hi_list = hi_sub.add_parser("list", help="List snapshot Uberblocks")
+    add_common(hi_list)
+    hi_list.add_argument("--tier", choices=["hot", "warm", "cold"], default=None)
+    hi_list.add_argument("--since", default=None)
+    hi_list.add_argument("--limit", type=int, default=None)
+    hi_list.add_argument("--verify", action="store_true", default=True)
+    hi_list.add_argument("--no-epoch-check", action="store_true")
+
+    hi_show = hi_sub.add_parser("show", help="Show Uberblock details")
+    add_common(hi_show)
+    hi_show.add_argument("--at", required=True)
+    hi_show.add_argument("--files", action="store_true")
+    hi_show.add_argument("--diff-prev", action="store_true")
+    hi_show.add_argument("--verify-chunks", action="store_true")
+    hi_show.add_argument("--no-epoch-check", action="store_true")
+
+    hi_snap = hi_sub.add_parser("snapshot", help="Take an encrypted CoW PITR snapshot")
+    add_common(hi_snap)
+    hi_snap.add_argument("--source", required=True)
+    hi_snap.add_argument("--tier", default="hot", choices=["hot", "warm", "cold"])
+    hi_snap.add_argument("--full", action="store_true")
+    hi_snap.add_argument("--force", action="store_true")
+    hi_snap.add_argument("--expected-epoch", type=int, default=None)
+    hi_snap.add_argument("--no-epoch-check", action="store_true")
+
+    hi_rest = hi_sub.add_parser("restore", help="Restore dataset to a point in time")
+    add_common(hi_rest)
+    hi_rest.add_argument("--at", required=True)
+    hi_rest.add_argument("--to", dest="to_dir", default=None)
+    hi_rest.add_argument("--promote", action="store_true")
+    hi_rest.add_argument("--experimental-promote", action="store_true", help="Allow --promote only together with KEELSTATE_EXPERIMENTAL_PROMOTE=1")
+    hi_rest.add_argument("--target", dest="target_dir", default=None)
+    hi_rest.add_argument("--verify-only", action="store_true")
+    hi_rest.add_argument("--dry-run", action="store_true")
+    hi_rest.add_argument("--expected-epoch", type=int, default=None)
+    hi_rest.add_argument("--no-epoch-check", action="store_true")
+
+    hi_prune = hi_sub.add_parser("prune", help="GFS retention prune + fail-closed pack GC")
+    add_common(hi_prune)
+    hi_prune.add_argument("--keep-hot", default="24h")
+    hi_prune.add_argument("--keep-daily", type=int, default=14)
+    hi_prune.add_argument("--keep-weekly", type=int, default=4)
+    hi_prune.add_argument("--grace", type=float, default=3600.0)
+    hi_prune.add_argument("--unsafe-grace", action="store_true", help="Allow --grace below 600 s (only when no writer can be running)")
+    hi_prune.add_argument("--at", default=None)
+    hi_prune.add_argument("--dry-run", action="store_true")
+    hi_prune.add_argument("--expected-epoch", type=int, default=None)
+    hi_prune.add_argument("--no-epoch-check", action="store_true")
+
+    sp_cad = sub.add_parser("cadence", help="Compute effective RPO sync interval and budget-guard admission decision")
+    add_common(sp_cad, require_dataset=False)
+    sp_cad.add_argument("--priority", action="store_true", help="Compute for priority-lane dataset")
+    sp_cad.add_argument("--priority-interval-secs", type=int, default=None)
+    sp_cad.add_argument("--default-interval-secs", type=int, default=None)
+    sp_cad.add_argument("--headroom-factor", type=float, default=None)
+    sp_cad.add_argument("--fleet-class-a", type=int, default=None, help="Override fleet Class A count (e.g. from coordinator aggregate)")
+    sp_cad.add_argument("--fleet-class-b", type=int, default=None, help="Override fleet Class B count")
+    sp_cad.add_argument("--active-priority-volumes", type=int, default=None)
+
+    sp_sql = sub.add_parser("sqlite-lane", help="Optional near-real-time SQLite WAL-shipping lane to R2 (opt-in)")
+    add_common(sp_sql, require_dataset=True)
+    sp_sql.add_argument("--enable-sqlite-lane", action="store_true", help="Opt-in flag to activate SQLite WAL lane")
+    sp_sql.add_argument("--action", choices=["sync-once", "watch", "restore", "status", "gc"], required=True)
+    sp_sql.add_argument("--db", default=None, help="Path to local SQLite database (WAL mode)")
+    sp_sql.add_argument("--db-id", default=None, help="Logical DB identifier in R2 (default: basename of --db)")
+    sp_sql.add_argument("--out", default=None, help="Output path for restore")
+    sp_sql.add_argument("--epoch", type=int, default=None, help="Override writer epoch")
+    sp_sql.add_argument("--interval-secs", type=float, default=None, help="Watch sync interval in seconds (default: 5)")
+    sp_sql.add_argument("--max-cycles", type=int, default=None, help="Stop watch after N cycles")
+    sp_sql.add_argument("--verify-owner", action="store_true", help="Deprecated: write operations always verify S3 owner/epoch")
+    sp_sql.add_argument("--verify-owner-every", type=int, default=None, help="Deprecated: owner check period = N x interval (N >= 1)")
+    sp_sql.add_argument("--verify-owner-secs", type=float, default=None, help="Re-check S3 owner at least every N seconds while watching (default: 60)")
+    sp_sql.add_argument("--init", action="store_true", help="Create the first S3 owner record (epoch 1) for this host if none exists")
+    sp_sql.add_argument("--keep-previous", type=int, default=None, help="Previous generations retained besides the current one (default: 2)")
+    sp_sql.add_argument("--dry-run", action="store_true", help="With --action gc, report deletions without deleting")
+    sp_sql.add_argument("--no-auto-gc", action="store_true", help="Disable automatic retention GC after new base snapshots")
+    sp_sql.add_argument("--no-encrypt", action="store_true", help="Disable AES-256-GCM encryption (testing only)")
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args()
+    except SystemExit as e:
+        return int(e.code) if isinstance(e.code, int) else 2
+
+    cfg = None
+    try:
+        cfg, ds = _resolve_config(args)
+        _maybe_reexec_via_pp(args, cfg, ds)
+        if args.cmd == "preflight":
+            return cmd_preflight(args, cfg, ds)
+        if args.cmd == "promote":
+            return cmd_promote(args, cfg, ds)
+        if args.cmd == "status":
+            return cmd_status(args, cfg, ds)
+        if args.cmd == "flush":
+            return cmd_flush(args, cfg, ds)
+        if args.cmd == "unmount":
+            return cmd_unmount(args, cfg, ds)
+        if args.cmd == "reconcile":
+            return cmd_reconcile(args, cfg, ds)
+        if args.cmd == "usage":
+            return cmd_usage(args, cfg, ds)
+        if args.cmd == "provision-password":
+            return cmd_provision_password(args, cfg, ds)
+        if args.cmd == "history":
+            return cmd_history(args, cfg, ds)
+
+        if args.cmd == "cadence":
+            return cmd_cadence(args, cfg, ds)
+        if args.cmd == "sqlite-lane":
+            return cmd_sqlite_lane(args, cfg, ds)
+        raise GrailError(f"Unknown command: {args.cmd}", exit_code=2, reason="invalid_args")
+    except GrailError as e:
+        payload = {"ok": False, "error": str(e), "exit_code": e.exit_code}
+        if e.reason:
+            payload["reason"] = e.reason
+        payload.update(e.extra)
+        _emit(payload, cfg)
+        print(f"[grailctl] ERROR rc={e.exit_code}: {lib.redact_secrets(str(e), cfg)}", file=sys.stderr)
+        return e.exit_code
+    except s3_epoch.S3EpochError as e:
+        payload = {"ok": False, "error": str(e), "exit_code": e.exit_code, "reason": "s3_error"}
+        _emit(payload, cfg)
+        print(f"[grailctl] S3 ERROR rc={e.exit_code}: {lib.redact_secrets(str(e), cfg)}", file=sys.stderr)
+        return e.exit_code
+    except r2_usage.CorruptUsageLedgerError as e:
+        payload = {"ok": False, "error": str(e), "exit_code": 5, "reason": "corrupt_usage_ledger"}
+        _emit(payload, cfg)
+        print(f"[grailctl] LEDGER ERROR rc=5: {lib.redact_secrets(str(e), cfg)}", file=sys.stderr)
+        return 5
+    except Exception as e:
+        payload = {"ok": False, "error": str(e), "exit_code": 6, "reason": "internal_error"}
+        _emit(payload, cfg)
+        print(f"[grailctl] INTERNAL ERROR: {lib.redact_secrets(str(e), cfg)}", file=sys.stderr)
+        return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main())

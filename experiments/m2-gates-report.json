@@ -1,0 +1,79 @@
+{
+  "timestamp_utc": "2026-12-31T12:40:22Z",
+  "total_elapsed_s": 21.78,
+  "mem_available_mib": 6773.86,
+  "results": {
+    "M2-G1_flock": {
+      "status": "PASS",
+      "parallel_ops": 6,
+      "errors": 0,
+      "state_valid_json": true
+    },
+    "M2-G2_s3_epoch_cas": {
+      "status": "PASS",
+      "wrong_expect_rc": 4,
+      "steal_refused_rc": 4,
+      "race_rcs": [
+        0,
+        4
+      ],
+      "stale_flush_rc": 4,
+      "newer_epoch_protected": true
+    },
+    "M2-G3_persistent_reconcile": {
+      "status": "PASS",
+      "pid_reuse_guard_ok": true,
+      "restarted_after_runtime_wipe": true,
+      "data_survived": true
+    },
+    "M2-G4a_sudo_guard_posix": {
+      "status": "PASS",
+      "unpriv_server_uid": 1000,
+      "git_ok": true,
+      "sqlite_wal_ok": true,
+      "exec_symlink_ok": true,
+      "unmounted_write_denied": true
+    },
+    "M2-G4b_rootless_guard_sigkill": {
+      "status": "PASS",
+      "git_ok": true,
+      "sqlite_wal_ok": true,
+      "dangling_open_failed": true,
+      "dangling_mkdir_failed": true,
+      "migrate_guard_compatible": true
+    },
+    "M2-G5_flush_sigkill": {
+      "status": "PASS",
+      "confirmed_generation": 2,
+      "no_fsync_file_survived_sigkill": true
+    },
+    "M2-G6_secrets_pp_wrong_pw": {
+      "status": "PASS",
+      "fake_pp_resolved": true,
+      "distinct_passwords": 2,
+      "secret_leaks": 0,
+      "wrong_pw_rc": 3,
+      "volume_intact_after_wrong_pw": true
+    },
+    "M2-G7_disabled_by_default": {
+      "status": "PASS",
+      "branch_rc": 2,
+      "merge_rc": 2,
+      "checkpoint_create_rc": 2
+    },
+    "M2-G8_admission_control": {
+      "status": "PASS",
+      "third_mount_rc": 7,
+      "after_unmount_rc": 0
+    },
+    "M2-G9_r2_class_a_budget": {
+      "status": "PASS",
+      "warning_detected_at": 310,
+      "tight_hard_limit": 338,
+      "watchdog_budget_stopped": true,
+      "budget_flushed_cleanly": true,
+      "new_mount_refused_rc": 7,
+      "data_survived_budget_stop": true
+    }
+  }
+}

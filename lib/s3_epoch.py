@@ -1,0 +1,749 @@
+#!/usr/bin/env python3
+"""
+Cross-host S3 epoch / ownership store for Keelstate (bot-ws / grailctl).
+Stdlib-only AWS SigV4 client using conditional PUTs (If-None-Match / If-Match).
+Stores ownership records OUTSIDE the ZeroFS prefix at:
+  <base_prefix>/_grail_meta/<dataset>/owner.json
+And optional monthly fleet usage snapshots at:
+  <base_prefix>/_grail_meta/_usage/<YYYY-MM>/<host_id>.json
+Never logs or prints credentials.
+"""
+import datetime
+import hashlib
+import hmac
+import json
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlsplit
+
+try:
+    import r2_usage
+except ImportError:
+    r2_usage = None
+
+
+class S3EpochError(Exception):
+    """Base error with grailctl exit_code mapping."""
+    exit_code: int = 5
+
+
+class S3ConfigError(S3EpochError):
+    exit_code = 2
+
+
+class S3AuthError(S3EpochError):
+    exit_code = 3
+
+
+class EpochConflictError(S3EpochError):
+    exit_code = 4
+
+
+class S3RemoteTimeoutError(S3EpochError):
+    exit_code = 5
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def parse_s3_url(s3_url: str) -> Tuple[str, str]:
+    """Parse 's3://bucket/optional/prefix' -> (bucket, prefix_without_leading_or_trailing_slash)."""
+    if not s3_url or not s3_url.startswith("s3://"):
+        raise S3ConfigError(f"Invalid s3_url (must start with s3://): {s3_url!r}")
+    rest = s3_url[5:].strip("/")
+    if not rest:
+        raise S3ConfigError(f"Missing bucket in s3_url: {s3_url!r}")
+    parts = rest.split("/", 1)
+    bucket = parts[0]
+    prefix = parts[1].strip("/") if len(parts) > 1 else ""
+    return bucket, prefix
+
+
+def _hmac_sha256(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+class CapTracker:
+    """Thread-safe shared request and byte cap tracker across multiple S3Client instances."""
+
+    def __init__(self, max_requests: Optional[int] = None, max_bytes: Optional[int] = None) -> None:
+        self.max_requests = max_requests
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self.request_count = 0
+        self.bytes_transferred = 0
+
+    def reserve(self, body_len: int) -> None:
+        with self._lock:
+            if self.max_requests is not None and self.request_count >= self.max_requests:
+                raise S3RemoteTimeoutError(f"S3 request cap exceeded ({self.max_requests})")
+            if self.max_bytes is not None and (self.bytes_transferred + body_len) > self.max_bytes:
+                raise S3RemoteTimeoutError(f"S3 byte cap exceeded ({self.max_bytes})")
+            self.request_count += 1
+            self.bytes_transferred += body_len
+
+    def add_response_bytes(self, n: int) -> None:
+        with self._lock:
+            self.bytes_transferred += n
+
+
+class S3Client:
+    """Minimal path-style SigV4 S3 client with optional request/byte caps."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        bucket: str,
+        access_key: str,
+        secret_key: str,
+        region: str = "auto",
+        timeout: float = 20.0,
+        max_requests: Optional[int] = None,
+        max_bytes: Optional[int] = None,
+        cap_tracker: Optional[CapTracker] = None,
+        usage_registry_dir: Optional[str] = None,
+        usage_dataset: Optional[str] = None,
+        max_get_attempts: int = 3,
+    ) -> None:
+        if not endpoint:
+            raise S3ConfigError("S3 endpoint is required for S3Client")
+        if not access_key or not secret_key:
+            raise S3AuthError("Missing S3 access_key or secret_key")
+        self.endpoint = endpoint.rstrip("/")
+        self.bucket = bucket
+        self.access_key = access_key
+        self.secret_key = secret_key
+        self.region = region or "auto"
+        self.timeout = timeout
+        self.cap_tracker = cap_tracker or CapTracker(max_requests=max_requests, max_bytes=max_bytes)
+        self.max_requests = self.cap_tracker.max_requests
+        self.max_bytes = self.cap_tracker.max_bytes
+        self.usage_registry_dir = usage_registry_dir
+        self.usage_dataset = usage_dataset
+        self.max_get_attempts = max(1, int(max_get_attempts))
+
+    @property
+    def request_count(self) -> int:
+        return self.cap_tracker.request_count
+
+    @property
+    def bytes_transferred(self) -> int:
+        return self.cap_tracker.bytes_transferred
+
+    def request(
+        self,
+        method: str,
+        key: str = "",
+        body: bytes = b"",
+        query: Optional[Dict[str, str]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        timeout_override: Optional[float] = None,
+        max_attempts_override: Optional[int] = None,
+    ) -> Tuple[int, Optional[str], bytes]:
+        self.cap_tracker.reserve(len(body))
+
+        u = urlsplit(self.endpoint)
+        host = u.netloc
+        path = f"/{self.bucket}" + (f"/{key.lstrip('/')}" if key else "")
+        canon_uri = quote(u.path.rstrip("/") + path, safe="/-_.~")
+
+        qitems = sorted((query or {}).items())
+        canon_query = "&".join(
+            f"{quote(str(k), safe='-_.~')}={quote(str(v), safe='-_.~')}" for k, v in qitems
+        )
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        amzdate = now.strftime("%Y%m%dT%H%M%SZ")
+        datestamp = now.strftime("%Y%m%d")
+        payload_hash = hashlib.sha256(body).hexdigest()
+
+        headers: Dict[str, str] = {
+            "host": host,
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": amzdate,
+        }
+        for k, v in (extra_headers or {}).items():
+            headers[k.lower()] = v
+
+        signed = ";".join(sorted(headers))
+        canon_headers = "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
+        creq = "\n".join([method, canon_uri, canon_query, canon_headers, signed, payload_hash])
+        scope = f"{datestamp}/{self.region}/s3/aws4_request"
+        sts = "\n".join([
+            "AWS4-HMAC-SHA256",
+            amzdate,
+            scope,
+            hashlib.sha256(creq.encode("utf-8")).hexdigest(),
+        ])
+        k_date = _hmac_sha256(("AWS4" + self.secret_key).encode("utf-8"), datestamp)
+        k_region = _hmac_sha256(k_date, self.region)
+        k_service = _hmac_sha256(k_region, "s3")
+        k_signing = _hmac_sha256(k_service, "aws4_request")
+        sig = hmac.new(k_signing, sts.encode("utf-8"), hashlib.sha256).hexdigest()
+        headers["authorization"] = (
+            f"AWS4-HMAC-SHA256 Credential={self.access_key}/{scope}, "
+            f"SignedHeaders={signed}, Signature={sig}"
+        )
+
+        url = self.endpoint + path + (f"?{canon_query}" if canon_query else "")
+        req = urllib.request.Request(
+            url,
+            data=body if method in ("PUT", "POST") else None,
+            method=method,
+            headers=headers,
+        )
+        if r2_usage is not None and self.usage_registry_dir and self.usage_dataset:
+            r2_cls, sub_op = r2_usage.classify_http_op(method, key=key, query=query)
+            deltas = {r2_cls: 1}
+            if sub_op in ("put", "list", "multipart"):
+                deltas[sub_op] = 1
+            try:
+                r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas)
+            except Exception:
+                pass
+        req_timeout = self.timeout if timeout_override is None else max(0.2, float(timeout_override))
+        if max_attempts_override is not None:
+            max_attempts = max(1, int(max_attempts_override))
+        else:
+            max_attempts = self.max_get_attempts if method in ("GET", "HEAD") else 1
+        last_err: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            try:
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                    data = resp.read()
+                    self.cap_tracker.add_response_bytes(len(data))
+                    return resp.status, resp.headers.get("ETag"), data
+            except urllib.error.HTTPError as e:
+                try:
+                    err_body = e.read()[:512]
+                except Exception:
+                    err_body = b""
+                if e.code in (500, 502, 503, 504) and attempt + 1 < max_attempts:
+                    time.sleep(0.25 * (3 ** attempt))
+                    continue
+                return e.code, e.headers.get("ETag"), err_body
+            except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
+                last_err = e
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.25 * (3 ** attempt))
+                    continue
+                raise S3RemoteTimeoutError(f"S3 network/timeout error on {method} {path}: {e}") from e
+        raise S3RemoteTimeoutError(f"S3 network/timeout error on {method} {path}: {last_err}")
+
+    def check_bucket_access(self, prefix: Optional[str] = None) -> bool:
+        """Verify bucket exists and credentials can list (ListObjectsV2 max-keys=1, optionally scoped to prefix)."""
+        q: Dict[str, str] = {"list-type": "2", "max-keys": "1"}
+        if prefix:
+            q["prefix"] = prefix.strip("/") + "/"
+        st, _, body = self.request("GET", "", query=q)
+        if 200 <= st < 300:
+            return True
+        if st in (401, 403):
+            raise S3AuthError(f"S3 access denied (HTTP {st}) on bucket '{self.bucket}'")
+        if st == 404:
+            raise S3AuthError(f"S3 bucket '{self.bucket}' not found (HTTP 404)")
+        raise S3RemoteTimeoutError(f"S3 bucket check failed (HTTP {st}): {body.decode(errors='replace')[:200]}")
+
+    def list_keys(self, prefix: str, max_keys: int = 100) -> List[str]:
+        """List object keys under prefix via ListObjectsV2."""
+        q = {"list-type": "2", "prefix": prefix.lstrip("/"), "max-keys": str(max_keys)}
+        st, _, body = self.request("GET", "", query=q)
+        if not (200 <= st < 300):
+            raise S3RemoteTimeoutError(f"S3 list_keys failed (HTTP {st}): {body.decode(errors='replace')[:200]}")
+        keys: List[str] = []
+        try:
+            root = ET.fromstring(body)
+            for elem in root.iter():
+                if elem.tag.endswith("Key") and elem.text:
+                    keys.append(elem.text)
+        except Exception as e:
+            raise S3RemoteTimeoutError(f"Failed to parse ListObjectsV2 XML: {e}") from e
+        return keys
+
+
+_RESERVED_OWNER_FIELDS = frozenset({
+    "schema_version", "dataset", "epoch", "owner", "prev_owner",
+    "generation", "promote_id", "promoted_at", "flushed_at", "flush_id",
+})
+
+
+class EpochStore:
+    """Cross-host writer epoch & ownership record stored in S3 outside ZeroFS prefixes."""
+
+    def __init__(self, client: S3Client, base_prefix: str = "") -> None:
+        self.client = client
+        self.last_replaced_rec: Optional[Dict[str, Any]] = None
+        self.base_prefix = base_prefix.strip("/")
+
+    def compat_probe_key(self, token: str) -> str:
+        sub = f"_grail_meta/_compat_probe_{token}"
+        return f"{self.base_prefix}/{sub}" if self.base_prefix else sub
+
+    def verify_cas_support(self) -> Dict[str, Any]:
+        """Verify S3 provider honors both If-None-Match: * and If-Match: <etag> (fail-closed).
+        Used as an orchestrator gate before enabling ZEROFS_SKIP_COMPAT_CHECK=1.
+        """
+        token = uuid.uuid4().hex
+        key = self.compat_probe_key(token)
+        try:
+            st1, etag1, body1 = self.client.request(
+                "PUT", key, body=b"grail-cas-v1",
+                extra_headers={"If-None-Match": "*", "Content-Type": "application/octet-stream"},
+            )
+            if st1 not in (200, 201) or not etag1:
+                raise S3ConfigError(f"CAS probe Create failed: status={st1} etag={etag1!r} body={body1[:120]!r}")
+
+            st2, _, body2 = self.client.request(
+                "PUT", key, body=b"grail-cas-dup",
+                extra_headers={"If-None-Match": "*", "Content-Type": "application/octet-stream"},
+            )
+            if st2 not in (304, 412):
+                raise S3ConfigError(f"CAS probe If-None-Match did not reject overwrite: status={st2} body={body2[:120]!r}")
+
+            st3, etag2, body3 = self.client.request(
+                "PUT", key, body=b"grail-cas-v2",
+                extra_headers={"If-Match": etag1, "Content-Type": "application/octet-stream"},
+            )
+            if st3 not in (200, 201):
+                raise S3ConfigError(f"CAS probe If-Match valid update failed: status={st3} body={body3[:120]!r}")
+
+            st4, _, body4 = self.client.request(
+                "PUT", key, body=b"grail-cas-stale",
+                extra_headers={"If-Match": etag1, "Content-Type": "application/octet-stream"},
+            )
+            if st4 != 412:
+                raise S3ConfigError(f"CAS probe If-Match stale update not rejected: status={st4} body={body4[:120]!r}")
+
+            return {"ok": True, "endpoint": self.client.endpoint.rstrip("/"), "bucket": self.client.bucket, "verified_at": _now_iso()}
+        finally:
+            try:
+                self.client.request("DELETE", key)
+            except Exception:
+                pass
+
+    def owner_key(self, dataset: str) -> str:
+        ds = dataset.strip("/")
+        if self.base_prefix:
+            return f"{self.base_prefix}/_grail_meta/{ds}/owner.json"
+        return f"_grail_meta/{ds}/owner.json"
+
+    def usage_prefix(self, month: str) -> str:
+        if self.base_prefix:
+            return f"{self.base_prefix}/_grail_meta/_usage/{month}/"
+        return f"_grail_meta/_usage/{month}/"
+
+    def usage_key(self, month: str, host_id: str) -> str:
+        safe_host = "".join(c if c.isalnum() or c in "._-" else "_" for c in host_id)
+        return f"{self.usage_prefix(month)}{safe_host}.json"
+
+    def get_owner(
+        self,
+        dataset: str,
+        timeout_override: Optional[float] = None,
+        max_attempts_override: Optional[int] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        key = self.owner_key(dataset)
+        if timeout_override is not None or max_attempts_override is not None:
+            st, etag, body = self.client.request(
+                "GET",
+                key,
+                timeout_override=timeout_override,
+                max_attempts_override=max_attempts_override,
+            )
+        else:
+            st, etag, body = self.client.request("GET", key)
+        if st == 404:
+            return None, None
+        if st in (401, 403):
+            raise S3AuthError(f"S3 access denied (HTTP {st}) reading owner record for '{dataset}'")
+        if not (200 <= st < 300):
+            raise S3RemoteTimeoutError(f"S3 GET owner failed (HTTP {st}): {body.decode(errors='replace')[:200]}")
+        try:
+            rec = json.loads(body.decode("utf-8"))
+        except Exception as e:
+            raise S3RemoteTimeoutError(f"Corrupted owner record JSON for '{dataset}': {e}") from e
+        etag_clean = (etag or "").strip('"') if etag else None
+        return rec, etag_clean
+
+    def _disambiguate_put_timeout(
+        self,
+        dataset: str,
+        id_field: str,
+        my_id: str,
+        prev_epoch: int,
+        orig_err: S3RemoteTimeoutError,
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """After an ambiguous timeout on conditional PUT, read back owner.json once to see if our write landed."""
+        try:
+            cur2, etag2 = self.get_owner(dataset)
+        except S3EpochError:
+            raise orig_err
+        if cur2 is not None:
+            if cur2.get(id_field) == my_id:
+                return cur2, etag2
+            if int(cur2.get("epoch", 0)) > prev_epoch:
+                raise EpochConflictError(
+                    f"Concurrent promote conflict resolved after timeout: S3 epoch is now {cur2.get('epoch')} "
+                    f"(owner={cur2.get('owner')})"
+                ) from orig_err
+        raise orig_err
+
+    def promote_epoch(
+        self,
+        dataset: str,
+        host_id: str,
+        expect_epoch: Optional[int] = None,
+        promote_id: Optional[str] = None,
+        extra_fields: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """Atomically advance writer epoch in S3 using If-None-Match: * or If-Match: <etag>.
+        Uses a unique promote_id so ambiguous S3 timeouts on conditional PUT are disambiguated safely.
+        """
+        cur, etag = self.get_owner(dataset)
+        key = self.owner_key(dataset)
+        pid = promote_id or uuid.uuid4().hex
+
+        if cur is None:
+            if expect_epoch is not None and expect_epoch != 0:
+                raise EpochConflictError(
+                    f"Epoch mismatch for '{dataset}': expected {expect_epoch}, actual 0 (unowned)"
+                )
+            new_rec = {
+                "schema_version": 1,
+                "dataset": dataset,
+                "epoch": 1,
+                "owner": host_id,
+                "generation": 1,
+                "promote_id": pid,
+                "promoted_at": _now_iso(),
+                "flushed_at": None,
+                "prev_owner": None,
+            }
+            if extra_fields:
+                for _k, _v in extra_fields.items():
+                    if _k not in _RESERVED_OWNER_FIELDS:
+                        new_rec[_k] = _v
+            payload = json.dumps(new_rec, indent=2).encode("utf-8")
+            st, new_etag, body = 0, None, b""
+            for attempt in range(3):
+                try:
+                    st, new_etag, body = self.client.request(
+                        "PUT",
+                        key,
+                        body=payload,
+                        extra_headers={"If-None-Match": "*", "Content-Type": "application/json"},
+                    )
+                    if st in (500, 502, 503, 504) and attempt < 2:
+                        time.sleep(0.3 * (attempt + 1))
+                        continue
+                    break
+                except S3RemoteTimeoutError as e:
+                    try:
+                        c2, e2 = self.get_owner(dataset)
+                    except S3EpochError:
+                        if attempt < 2:
+                            time.sleep(0.3 * (attempt + 1))
+                            continue
+                        raise e
+                    if c2 is not None:
+                        if c2.get("promote_id") == pid:
+                            return c2, e2
+                        raise EpochConflictError(
+                            f"Concurrent promote conflict resolved after timeout: S3 epoch is now {c2.get('epoch')} (owner={c2.get('owner')})"
+                        ) from e
+                    if attempt < 2:
+                        time.sleep(0.3 * (attempt + 1))
+                        continue
+                    raise e
+
+            if st in (409, 412):
+                # Check if our own promote_id landed (e.g. caller retried with same promote_id)
+                if pid:
+                    try:
+                        c2, e2 = self.get_owner(dataset)
+                        if c2 and c2.get("promote_id") == pid:
+                            return c2, e2
+                    except S3EpochError:
+                        pass
+                raise EpochConflictError(
+                    f"Concurrent promote conflict (HTTP {st}) creating epoch 1 for '{dataset}'"
+                )
+            if st in (401, 403):
+                raise S3AuthError(f"S3 access denied (HTTP {st}) writing owner record for '{dataset}'")
+            if not (200 <= st < 300):
+                raise S3RemoteTimeoutError(
+                    f"S3 PUT owner failed (HTTP {st}): {body.decode(errors='replace')[:200]}"
+                )
+            return new_rec, (new_etag or "").strip('"') if new_etag else None
+
+        cur_epoch = int(cur.get("epoch", 0))
+        if expect_epoch is not None and expect_epoch != cur_epoch:
+            if promote_id and cur.get("promote_id") == pid:
+                return cur, etag
+            raise EpochConflictError(
+                f"Epoch mismatch for '{dataset}': expected {expect_epoch}, actual {cur_epoch} "
+                f"(owner={cur.get('owner')})"
+            )
+        if not etag:
+            raise S3RemoteTimeoutError(f"Missing ETag on existing owner record for '{dataset}'")
+
+        new_rec = {
+            "schema_version": 1,
+            "dataset": dataset,
+            "epoch": cur_epoch + 1,
+            "owner": host_id,
+            "generation": int(cur.get("generation", 0)) + 1,
+            "promote_id": pid,
+            "promoted_at": _now_iso(),
+            "flushed_at": cur.get("flushed_at"),
+            "prev_owner": cur.get("owner"),
+        }
+        # Preserve existing verified pw_salt/pw_verifier unless explicitly overridden
+        for _vk in ("pw_salt", "pw_verifier"):
+            if _vk in cur and _vk not in new_rec:
+                new_rec[_vk] = cur[_vk]
+        if extra_fields:
+            for _k, _v in extra_fields.items():
+                if _k not in _RESERVED_OWNER_FIELDS:
+                    new_rec[_k] = _v
+        payload = json.dumps(new_rec, indent=2).encode("utf-8")
+        st, new_etag, body = 0, None, b""
+        for attempt in range(3):
+            try:
+                st, new_etag, body = self.client.request(
+                    "PUT",
+                    key,
+                    body=payload,
+                    extra_headers={"If-Match": f'"{etag}"', "Content-Type": "application/json"},
+                )
+                if st in (500, 502, 503, 504) and attempt < 2:
+                    time.sleep(0.3 * (attempt + 1))
+                    continue
+                break
+            except S3RemoteTimeoutError as e:
+                try:
+                    c2, e2 = self.get_owner(dataset)
+                except S3EpochError:
+                    if attempt < 2:
+                        time.sleep(0.3 * (attempt + 1))
+                        continue
+                    raise e
+                if c2 is not None:
+                    if c2.get("promote_id") == pid:
+                        # PUT landed but the response was lost. Remember the replaced record
+                        # so a later handover can tell whether the local predecessor was deposed.
+                        self.last_replaced_rec = cur
+                        return c2, e2
+                    if int(c2.get("epoch", 0)) > cur_epoch:
+                        raise EpochConflictError(
+                            f"Concurrent promote conflict resolved after timeout: S3 epoch is now {c2.get('epoch')} (owner={c2.get('owner')})"
+                        ) from e
+                if attempt < 2:
+                    time.sleep(0.3 * (attempt + 1))
+                    continue
+                raise e
+
+        if st in (409, 412):
+            if pid:
+                try:
+                    c2, e2 = self.get_owner(dataset)
+                    if c2 and c2.get("promote_id") == pid:
+                        return c2, e2
+                except S3EpochError:
+                    pass
+            raise EpochConflictError(
+                f"Concurrent promote conflict (HTTP {st}) advancing epoch {cur_epoch} -> {cur_epoch + 1} "
+                f"for '{dataset}'"
+            )
+        if st in (401, 403):
+            raise S3AuthError(f"S3 access denied (HTTP {st}) updating owner record for '{dataset}'")
+        if not (200 <= st < 300):
+            raise S3RemoteTimeoutError(
+                f"S3 PUT owner failed (HTTP {st}): {body.decode(errors='replace')[:200]}"
+            )
+        self.last_replaced_rec = cur
+        return new_rec, (new_etag or "").strip('"') if new_etag else None
+
+    def update_password_verifier(
+        self,
+        dataset: str,
+        host_id: str,
+        epoch: int,
+        pw_salt: str,
+        pw_verifier: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Persist verified pw_salt/pw_verifier via If-Match ONLY after ZeroFS opened the volume."""
+        cur, etag = self.get_owner(dataset)
+        if not cur or not etag:
+            return None
+        if cur.get("owner") != host_id or int(cur.get("epoch", 0)) != int(epoch):
+            return None
+        if cur.get("pw_salt") == pw_salt and cur.get("pw_verifier") == pw_verifier:
+            return cur
+        updated = dict(cur)
+        updated["pw_salt"] = pw_salt
+        updated["pw_verifier"] = pw_verifier
+        body = json.dumps(updated, indent=2).encode("utf-8")
+        st, _hdrs, _rb = self.client.request(
+            "PUT",
+            self.owner_key(dataset),
+            body=body,
+            extra_headers={"Content-Type": "application/json", "If-Match": f'"{etag}"'},
+        )
+        if 200 <= st < 300:
+            return updated
+        return None
+
+    def rollback_epoch(
+        self,
+        dataset: str,
+        expected_etag: Optional[str],
+        prev_rec: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Best-effort CAS rollback of owner.json ONLY when promote failed BEFORE ZeroFS RW ever started.
+        Never overwrites if another host already advanced the epoch (If-Match fails cleanly).
+        """
+        if not expected_etag or prev_rec is None:
+            return False
+        try:
+            payload = json.dumps(prev_rec, indent=2).encode("utf-8")
+            st, _, _ = self.client.request(
+                "PUT",
+                self.owner_key(dataset),
+                body=payload,
+                extra_headers={"If-Match": f'"{expected_etag}"', "Content-Type": "application/json"},
+            )
+            return 200 <= st < 300
+        except S3EpochError:
+            return False
+
+    def record_flush(
+        self,
+        dataset: str,
+        host_id: str,
+        epoch: int,
+    ) -> Dict[str, Any]:
+        """Confirm ownership matches (host_id, epoch) and advance generation/flushed_at via If-Match."""
+        cur, etag = self.get_owner(dataset)
+        if cur is None:
+            raise EpochConflictError(f"Dataset '{dataset}' has no owner record in S3")
+        cur_epoch = int(cur.get("epoch", 0))
+        cur_owner = cur.get("owner")
+        if cur_epoch != epoch or cur_owner != host_id:
+            raise EpochConflictError(
+                f"Stale writer for '{dataset}': local (host={host_id}, epoch={epoch}), "
+                f"S3 authoritative (host={cur_owner}, epoch={cur_epoch})"
+            )
+        if not etag:
+            raise S3RemoteTimeoutError(f"Missing ETag on owner record for '{dataset}'")
+
+        fid = uuid.uuid4().hex
+        new_rec = dict(cur)
+        new_rec["generation"] = int(cur.get("generation", 0)) + 1
+        new_rec["flush_id"] = fid
+        new_rec["flushed_at"] = _now_iso()
+        payload = json.dumps(new_rec, indent=2).encode("utf-8")
+        st, body = 0, b""
+        for attempt in range(3):
+            try:
+                st, _, body = self.client.request(
+                    "PUT",
+                    self.owner_key(dataset),
+                    body=payload,
+                    extra_headers={"If-Match": f'"{etag}"', "Content-Type": "application/json"},
+                )
+                if st in (500, 502, 503, 504) and attempt < 2:
+                    time.sleep(0.3 * (attempt + 1))
+                    continue
+                break
+            except S3RemoteTimeoutError as e:
+                try:
+                    c2, _ = self.get_owner(dataset)
+                except S3EpochError:
+                    if attempt < 2:
+                        time.sleep(0.3 * (attempt + 1))
+                        continue
+                    raise e
+                if c2 is not None:
+                    if c2.get("flush_id") == fid:
+                        return c2
+                    if int(c2.get("epoch", 0)) != cur_epoch or c2.get("owner") != host_id:
+                        raise EpochConflictError(
+                            f"Writer fenced during flush timeout recovery for '{dataset}' at epoch {epoch}"
+                        ) from e
+                if attempt < 2:
+                    time.sleep(0.3 * (attempt + 1))
+                    continue
+                raise e
+
+        if st in (409, 412):
+            try:
+                c3, _ = self.get_owner(dataset)
+            except S3EpochError:
+                c3 = None
+            if c3 is not None and c3.get("flush_id") == fid:
+                return c3
+            raise EpochConflictError(
+                f"Writer fenced during flush (HTTP {st}) for '{dataset}' at epoch {epoch}"
+            )
+        if st in (401, 403):
+            raise S3AuthError(f"S3 access denied (HTTP {st}) recording flush for '{dataset}'")
+        if not (200 <= st < 300):
+            raise S3RemoteTimeoutError(
+                f"S3 PUT flush failed (HTTP {st}): {body.decode(errors='replace')[:200]}"
+            )
+        return new_rec
+
+    def publish_host_usage(self, month: str, host_id: str, usage_payload: Dict[str, Any]) -> bool:
+        """Publish this host's monthly usage snapshot to S3 (1 Class A PUT)."""
+        doc = {
+            "schema_version": 1,
+            "month": month,
+            "host_id": host_id,
+            "updated_at": _now_iso(),
+            "total": usage_payload.get("total", {}),
+            "by_volume": usage_payload.get("by_volume", {}),
+        }
+        payload = json.dumps(doc, indent=2).encode("utf-8")
+        st, _, _ = self.client.request(
+            "PUT",
+            self.usage_key(month, host_id),
+            body=payload,
+            extra_headers={"Content-Type": "application/json"},
+        )
+        return 200 <= st < 300
+
+    def aggregate_month_usage(self, month: str) -> Dict[str, Any]:
+        """Aggregate monthly usage across all hosts that published snapshots to S3."""
+        keys = self.client.list_keys(self.usage_prefix(month), max_keys=100)
+        fleet_total = {"class_a": 0, "put": 0, "list": 0, "multipart": 0, "class_b": 0, "delete": 0}
+        by_host: Dict[str, Any] = {}
+        for k in keys:
+            if not k.endswith(".json"):
+                continue
+            st, _, body = self.client.request("GET", k)
+            if not (200 <= st < 300):
+                continue
+            try:
+                doc = json.loads(body.decode("utf-8"))
+                hid = doc.get("host_id") or k.rsplit("/", 1)[-1].removesuffix(".json")
+                htot = doc.get("total") or {}
+                by_host[hid] = {"updated_at": doc.get("updated_at"), "total": htot}
+                for ck in fleet_total:
+                    fleet_total[ck] += int(htot.get(ck, 0))
+            except Exception:
+                continue
+        return {
+            "month": month,
+            "scope": "fleet_s3_aggregated",
+            "hosts_reporting": len(by_host),
+            "fleet_total": fleet_total,
+            "by_host": by_host,
+        }

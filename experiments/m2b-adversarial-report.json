@@ -1,0 +1,79 @@
+{
+  "timestamp_utc": "2026-12-31T12:40:54Z",
+  "total_elapsed_s": 32.23,
+  "mem_available_mib": 6587.52,
+  "results": {
+    "ADV-1_wrong_password_preserves_live_owner": {
+      "status": "PASS",
+      "bad_rc": 3,
+      "owner_after": "adv1_a",
+      "epoch_after": 1
+    },
+    "ADV-2_crash_between_cas_and_start_recovers": {
+      "status": "PASS",
+      "reconcile_action": "restarted"
+    },
+    "ADV-3_slow_promoter_no_fence": {
+      "status": "PASS",
+      "slow_a_rc": 4,
+      "slow_a_reason": "fenced_before_spawn",
+      "host_b_flush_epoch": 2
+    },
+    "ADV-4_ambiguous_put_timeout_disambiguation": {
+      "status": "PASS",
+      "epoch": 1,
+      "flush_gen": 2
+    },
+    "ADV-5_stale_idle_host_fenced_by_reconcile": {
+      "status": "PASS",
+      "reconcile_rc": 4,
+      "stale_unmounted": true
+    },
+    "ADV-6_watchdog_sigkill_respawn_and_metering": {
+      "status": "PASS",
+      "old_wd": 2182876,
+      "new_wd": 2182883,
+      "ops_after_respawn": 5
+    },
+    "ADV-7_busy_mount_budget_stop_survives": {
+      "status": "PASS",
+      "budget_unmount_busy": true,
+      "flushed_cleanly": true
+    },
+    "ADV-8_bot_ws_ownership_guard": {
+      "status": "PASS",
+      "direct_bot_ws_rc": 4
+    },
+    "ADV-9_drill_caps_and_prefix_confinement": {
+      "status": "PASS",
+      "cap_enforced_at": 3,
+      "unsafe_prefix_rc": 2
+    },
+    "ADV-10_r2_config_json_no_hardcoded_account": {
+      "status": "PASS",
+      "preflight_ok": true,
+      "r2_ok": true
+    },
+    "ADV-11_safe_idle_auto_unmount": {
+      "status": "PASS",
+      "stayed_mounted_when_cwd_busy": true,
+      "auto_unmounted_when_idle": true
+    },
+    "ADV-12_s3_fleet_usage_aggregation": {
+      "status": "PASS",
+      "hosts": 2,
+      "fleet_class_a": 350
+    },
+    "ADV-13_er1_bundle_and_pinned_vector": {
+      "status": "PASS",
+      "vector_ok": true,
+      "child_env_clean": true,
+      "wrapper_compat": true
+    },
+    "ADV-14_b3_tls_eof_safe_put_retry": {
+      "status": "PASS",
+      "put_attempts": 2,
+      "epoch": 1
+    }
+  }
+}

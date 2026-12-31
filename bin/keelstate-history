@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""keelstate-history — Point-in-Time Recovery (PITR) CLI for Keelstate.
+
+Usage:
+  keelstate-history list     <dataset> [--tier hot|warm|cold] [--since <dur|RFC3339>] [--limit N] [--verify] [--json]
+  keelstate-history show     <dataset> --at <time|txg|root> [--files] [--diff-prev] [--verify-chunks] [--json]
+  keelstate-history snapshot <dataset> --source <dir> [--tier hot|warm|cold] [--full] [--force] [--json]
+  keelstate-history restore  <dataset> --at <time|txg|root> (--to <dir> | --promote --target <dir> | --verify-only) [--dry-run] [--json]
+  keelstate-history prune    <dataset> [--keep-hot 24h] [--keep-daily 14] [--keep-weekly 4] [--grace 3600] [--at <sel>] [--dry-run] [--json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+from typing import Any, Dict, Optional
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for p in (
+    os.path.join(_HERE, "..", "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import bot_ws_lib
+import s3_epoch
+import pitr_lib
+
+
+def _resolve_store(args: argparse.Namespace) -> pitr_lib.PitrStore:
+    cfg: Dict[str, Any] = {}
+    if args.config:
+        with open(args.config, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+
+    r2 = cfg.get("r2", {}) if isinstance(cfg.get("r2"), dict) else {}
+    endpoint = args.endpoint or os.environ.get("BOT_WS_S3_ENDPOINT") or r2.get("endpoint") or cfg.get("s3_endpoint")
+    bucket = args.bucket or os.environ.get("BOT_WS_S3_BUCKET") or r2.get("bucket") or cfg.get("bucket")
+    prefix = args.prefix if args.prefix is not None else (
+        os.environ.get("BOT_WS_S3_PREFIX") or r2.get("prefix") or cfg.get("prefix") or "keelstate/v1"
+    )
+    region = args.region or os.environ.get("BOT_WS_REGION") or r2.get("region") or cfg.get("region") or "auto"
+    host_id = args.host_id or cfg.get("host_id") or socket.gethostname()
+    registry_dir = getattr(args, "registry_dir", None) or os.environ.get("GRAIL_REGISTRY_DIR") or cfg.get("registry_dir")
+
+    bundle = os.environ.get("GRAIL_BUNDLE")
+    if bundle:
+        ak, sk, mk = bot_ws_lib.parse_grail_bundle(bundle)
+    else:
+        ak = os.environ.get("BOT_WS_ACCESS_KEY", "")
+        sk = os.environ.get("BOT_WS_SECRET_KEY", "")
+        mk = os.environ.get("GRAIL_MASTER_KEY", "")
+
+    if not (endpoint and bucket and ak and sk and mk):
+        raise pitr_lib.PitrError(
+            "Missing R2/key config. Supply --config or --endpoint/--bucket and GRAIL_BUNDLE (access key, secret key and master key)."
+        )
+
+    client = s3_epoch.S3Client(
+        endpoint,
+        bucket,
+        ak,
+        sk,
+        region=region,
+        usage_registry_dir=registry_dir,
+        usage_dataset=args.dataset if registry_dir else None,
+    )
+    metered = pitr_lib.MeteredS3(client)
+    epoch_store = s3_epoch.EpochStore(client, base_prefix=prefix) if not args.no_epoch_check else None
+    return pitr_lib.PitrStore(
+        s3=metered,
+        base_prefix=prefix,
+        dataset=args.dataset,
+        master_key=mk,
+        host_id=host_id,
+        epoch_store=epoch_store,
+    )
+
+
+def _print_result(obj: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(obj, indent=2, sort_keys=True))
+        return
+    if "entries" in obj:
+        entries = obj["entries"]
+        print(f"Dataset: {obj['dataset']}  Head TXG: {obj.get('head_txg')}  Entries: {len(entries)}")
+        print(f"{'TXG':>5}  {'EPOCH':>5}  {'TIMESTAMP':20}  {'TIER':5}  {'FILES':>5}  {'BYTES':>10}  {'DELTA':>9}  MERKLE_ROOT")
+        for e in entries:
+            cr = e.get("cas_root") or {}
+            print(
+                f"{e['txg']:>5}  {e['epoch']:>5}  {e['timestamp']:20}  {e.get('tier',''):5}  "
+                f"{e['file_count']:>5}  {e['total_bytes']:>10}  {cr.get('delta_bytes',0):>9}  {e['merkle_root'][:16]}"
+            )
+    else:
+        print(json.dumps(obj, indent=2, sort_keys=True))
+
+
+def main(argv: Optional[list] = None) -> int:
+    # Support optional leading "history" subcommand so both keelstate-history list and keelstate history list work
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "history":
+        raw_argv = raw_argv[1:]
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", help="Path to Keelstate JSON config")
+    common.add_argument("--endpoint", help="R2/S3 endpoint URL")
+    common.add_argument("--bucket", help="R2/S3 bucket name")
+    common.add_argument("--prefix", default=None, help="R2/S3 key prefix (default: keelstate/v1)")
+    common.add_argument("--region", help="R2/S3 region (default: auto)")
+    common.add_argument("--host-id", help="Host identifier for epoch/uberblock metadata")
+    common.add_argument("--registry-dir", help="Optional Grail registry_dir for R2 usage ledger metering")
+    common.add_argument("--expected-epoch", type=int, default=None, help="Expected epoch for fencing")
+    common.add_argument("--no-epoch-check", action="store_true", help="Skip owner.json epoch check (standalone/canary)")
+    common.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p = argparse.ArgumentParser(prog="keelstate history", description="Keelstate Point-in-Time Recovery (PITR)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", parents=[common], help="List snapshot Uberblocks (1 Class B GET)")
+    p_list.add_argument("dataset")
+    p_list.add_argument("--tier", choices=["hot", "warm", "cold"])
+    p_list.add_argument("--since")
+    p_list.add_argument("--limit", type=int)
+    p_list.add_argument("--verify", action="store_true", default=True)
+
+    p_show = sub.add_parser("show", parents=[common], help="Show Uberblock details")
+    p_show.add_argument("dataset")
+    p_show.add_argument("--at", required=True, help="Selector: txg:<N>, root:<hex>, RFC3339, or -30m/-6h/-3d")
+    p_show.add_argument("--files", action="store_true")
+    p_show.add_argument("--diff-prev", action="store_true")
+    p_show.add_argument("--verify-chunks", action="store_true")
+
+    p_snap = sub.add_parser("snapshot", parents=[common], help="Take an encrypted CoW snapshot")
+    p_snap.add_argument("dataset")
+    p_snap.add_argument("--source", required=True, help="Local workspace directory to snapshot")
+    p_snap.add_argument("--tier", default="hot", choices=["hot", "warm", "cold"])
+    p_snap.add_argument("--full", action="store_true", help="Start a new generation base pack")
+    p_snap.add_argument("--force", action="store_true", help="Write snapshot even if merkle_root unchanged")
+
+    p_rest = sub.add_parser("restore", parents=[common], help="Restore workspace to a point in time")
+    p_rest.add_argument("dataset")
+    p_rest.add_argument("--at", required=True)
+    p_rest.add_argument("--to", dest="to_dir", help="Extract verified snapshot into new directory")
+    p_rest.add_argument("--promote", action="store_true", help="Swap into --target and commit forward TXG (disabled in v1)")
+    p_rest.add_argument("--experimental-promote", action="store_true", help="Allow --promote only together with KEELSTATE_EXPERIMENTAL_PROMOTE=1")
+    p_rest.add_argument("--target", dest="target_dir", help="Live directory to replace when --promote is set")
+    p_rest.add_argument("--verify-only", action="store_true")
+    p_rest.add_argument("--dry-run", action="store_true")
+
+    p_prune = sub.add_parser("prune", parents=[common], help="GFS retention prune + fail-closed pack GC")
+    p_prune.add_argument("dataset")
+    p_prune.add_argument("--keep-hot", default="24h")
+    p_prune.add_argument("--keep-daily", type=int, default=14)
+    p_prune.add_argument("--keep-weekly", type=int, default=4)
+    p_prune.add_argument("--grace", type=float, default=3600.0)
+    p_prune.add_argument("--unsafe-grace", action="store_true", help="Allow --grace below 600 s (only when no writer can be running)")
+    p_prune.add_argument("--at", default=None, help="Optional pinned snapshot selector to keep")
+    p_prune.add_argument("--dry-run", action="store_true")
+
+    args = p.parse_args(raw_argv)
+    if args.cmd == "restore" and args.promote and not (
+        args.experimental_promote and os.environ.get("KEELSTATE_EXPERIMENTAL_PROMOTE") == "1"
+    ):
+        print("in-place promote disabled in v1; restore into a new path and swap manually after unmount", file=sys.stderr)
+        return 2
+    try:
+        store = _resolve_store(args)
+        if args.cmd == "list":
+            res = store.list_history(tier=args.tier, since=args.since, limit=args.limit, verify=args.verify)
+        elif args.cmd == "show":
+            res = store.show_snapshot(
+                args.at, include_files=args.files, diff_prev=args.diff_prev, verify_chunks=args.verify_chunks
+            )
+        elif args.cmd == "snapshot":
+            cfg_reg = None
+            if getattr(args, "config", None):
+                try:
+                    with open(args.config) as cf:
+                        cfg_reg = json.load(cf).get("registry_dir")
+                except Exception:
+                    cfg_reg = None
+            reg = getattr(args, "registry_dir", None) or os.environ.get("GRAIL_REGISTRY_DIR") or cfg_reg
+            if reg:
+                st_path = os.path.join(reg, "workspaces", args.dataset, "state.json")
+                try:
+                    st_mnt = json.load(open(st_path)).get("mnt")
+                except Exception:
+                    st_mnt = None
+                if st_mnt and os.path.realpath(args.source) == os.path.realpath(st_mnt):
+                    try:
+                        import bot_ws_lib as _bwl
+                        mounted = _bwl.is_fuse_mounted(st_mnt)
+                    except Exception:
+                        mounted = os.path.ismount(st_mnt)
+                    if not mounted:
+                        print(
+                            f"error: PITR snapshot source {args.source} is the mountpoint of {args.dataset}, but it is not mounted; refusing to snapshot the empty underlying directory",
+                            file=sys.stderr,
+                        )
+                        return 2
+            res = store.snapshot(
+                args.source, tier=args.tier, full=args.full, force=args.force, expected_epoch=args.expected_epoch
+            )
+        elif args.cmd == "restore":
+            res = store.restore(
+                args.at,
+                to_dir=args.to_dir,
+                promote=args.promote,
+                target_dir=args.target_dir,
+                verify_only=args.verify_only,
+                dry_run=args.dry_run,
+                expected_epoch=args.expected_epoch,
+            )
+        elif args.cmd == "prune":
+            res = store.prune(
+                keep_hot=args.keep_hot,
+                keep_daily=args.keep_daily,
+                keep_weekly=args.keep_weekly,
+                grace_secs=args.grace,
+                unsafe_grace=bool(getattr(args, "unsafe_grace", False)),
+                pin_selector=args.at,
+                dry_run=args.dry_run,
+                expected_epoch=args.expected_epoch,
+            )
+        else:
+            raise pitr_lib.PitrError(f"Unknown command: {args.cmd}")
+        _print_result(res, args.json)
+        return 0
+    except pitr_lib.PitrError as e:
+        if getattr(args, "json", False):
+            print(json.dumps({"error": str(e), "exit_code": e.exit_code}))
+        else:
+            print(f"error: {e}", file=sys.stderr)
+        return e.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

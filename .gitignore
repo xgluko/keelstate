@@ -1,0 +1,40 @@
+# Binaries (rebuildable; zerofs sha256 recorded in bin/zerofs-pgo-multiplatform.tar.gz.sha256)
+bin/zerofs
+bin/wan-s3-proxy
+*.tar.gz
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Experiment scratch
+experiments/overlay-probe/
+experiments/s3cas/rclone-data/
+experiments/s3cas/rclone.pid
+experiments/s3cas/*.log
+
+# Runtime state, caches, sockets
+state/
+*-state/
+bot-ws-state/
+cache/
+**/cache/
+*.sock
+*.pid
+state.json
+zerofs.toml
+
+# Secrets
+.env
+.env.*
+*.secret
+*.secrets
+secrets/
+*.key
+*.pem
+pp-*.json
+bin/zerofs-patched
+artifacts/
+
+# Demo capture
+demo/*.typescript

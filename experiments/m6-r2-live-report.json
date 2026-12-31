@@ -1,0 +1,414 @@
+{
+  "prefix": "grail/drill-m6-1798664788-c0bf32",
+  "bucket": "<CANARY_BUCKET>",
+  "phases": {
+    "1a_new_volume_create_review3": {
+      "rc": 0,
+      "epoch": 1,
+      "verifier": "right",
+      "promote_s": 8.13,
+      "err": null,
+      "ops": {
+        "A": 288,
+        "B": 60,
+        "PUT": 25,
+        "PUT_owner": 3,
+        "PUT_manifest": 6,
+        "seg_LIST": 256,
+        "errors": 0
+      },
+      "wall_s": 10.6
+    },
+    "1b_new_volume_wrong_then_right": {
+      "wrong_rc": 3,
+      "wrong_reason": "invalid_password",
+      "verifier_after_wrong": "right",
+      "epoch_after_wrong": 1,
+      "right_rc": 0,
+      "right_reason": null,
+      "data": "newvol-v1",
+      "verifier_after_right": "right",
+      "ops": {
+        "A": 26,
+        "B": 77,
+        "PUT": 19,
+        "PUT_owner": 1,
+        "PUT_manifest": 5,
+        "seg_LIST": 0,
+        "errors": 0
+      },
+      "wall_s": 9.9
+    },
+    "1c_reuse_if_owner": {
+      "reuse_right_rc": 0,
+      "reused": true,
+      "reuse_wrong_rc": 3,
+      "reuse_wrong_reason": "invalid_password",
+      "reuse_wrong_reused": null,
+      "ops": {
+        "A": 0,
+        "B": 4,
+        "PUT": 0,
+        "PUT_owner": 0,
+        "PUT_manifest": 0,
+        "seg_LIST": 0,
+        "errors": 0
+      },
+      "wall_s": 1.23
+    },
+    "1d_flush_skip_owner_update": {
+      "rc": 0,
+      "owner_updated": false,
+      "reason": null,
+      "ops": {
+        "A": 0,
+        "B": 2,
+        "PUT": 0,
+        "PUT_owner": 0,
+        "PUT_manifest": 0,
+        "seg_LIST": 0,
+        "errors": 0
+      },
+      "wall_s": 0.77
+    },
+    "2a_create_with_6e4b2f5": {
+      "rc": 0,
+      "epoch": 1,
+      "verifier": "no-verifier",
+      "err": null,
+      "ops": {
+        "A": 288,
+        "B": 68,
+        "PUT": 25,
+        "PUT_owner": 2,
+        "PUT_manifest": 7,
+        "seg_LIST": 256,
+        "errors": 0
+      },
+      "wall_s": 11.52
+    },
+    "2b_upgrade_wrong_password": {
+      "wrong_rc": 3,
+      "wrong_reason": "invalid_password",
+      "epoch_before": 1,
+      "epoch_after": 1,
+      "verifier_after": "no-verifier",
+      "ops": {
+        "A": 0,
+        "B": 3,
+        "PUT": 0,
+        "PUT_owner": 0,
+        "PUT_manifest": 0,
+        "seg_LIST": 0,
+        "errors": 0
+      },
+      "wall_s": 1.42
+    },
+    "2c_upgrade_6e4b2f5_to_review3": {
+      "rc": 0,
+      "epoch": 2,
+      "verifier": "right",
+      "data": "oldvol-from-6e4b2f5",
+      "promote_s": 9.16,
+      "err": null,
+      "ops": {
+        "A": 24,
+        "B": 88,
+        "PUT": 16,
+        "PUT_owner": 2,
+        "PUT_manifest": 5,
+        "seg_LIST": 0,
+        "errors": 0
+      },
+      "wall_s": 9.88
+    },
+    "2d_reuse_and_skip_flush_after_upgrade": {
+      "reuse_rc": 0,
+      "reused": true,
+      "skip_flush_rc": 0,
+      "skip_owner_updated": false,
+      "ops": {
+        "A": 0,
+        "B": 3,
+        "PUT": 0,
+        "PUT_owner": 0,
+        "PUT_manifest": 0,
+        "seg_LIST": 0,
+        "errors": 0
+      },
+      "wall_s": 0.99
+    },
+    "2e_second_cold_promote_review3_fast_verifier": {
+      "rc": 0,
+      "promote_s": 6.49,
+      "verifier": "right",
+      "ops": {
+        "A": 25,
+        "B": 67,
+        "PUT": 18,
+        "PUT_owner": 2,
+        "PUT_manifest": 5,
+        "seg_LIST": 0,
+        "errors": 0
+      },
+      "wall_s": 9.64
+    },
+    "2f_handover_back_to_6e4b2f5_and_return": {
+      "old_rc": 0,
+      "old_err": null,
+      "data": "oldvol-from-6e4b2f5",
+      "epoch": 4,
+      "verifier_after_old": "no-verifier",
+      "back_to_review3_rc": 0,
+      "back_reason": null,
+      "data2": "written-by-6e4b2f5-after-handover",
+      "ops": {
+        "A": 56,
+        "B": 200,
+        "PUT": 40,
+        "PUT_owner": 4,
+        "PUT_manifest": 13,
+        "seg_LIST": 0,
+        "errors": 0
+      },
+      "wall_s": 23.8
+    }
+  },
+  "sweep": {
+    "S1_c0_init_hold12": {
+      "promote_rc": 0,
+      "epoch": 1,
+      "promote_s": 7.22,
+      "hold_s": 12.0,
+      "killed": false,
+      "mounted_total_s": 13.52,
+      "unmount_rc": 0,
+      "unmount_s": 1.52,
+      "seg_LIST": 256,
+      "seg_first_after_ready_s": 0.47,
+      "seg_last_after_ready_s": 2.5,
+      "ops": {
+        "A": 286,
+        "B": 75,
+        "PUT": 23,
+        "PUT_owner": 2,
+        "PUT_manifest": 7,
+        "seg_LIST": 256,
+        "errors": 0
+      }
+    },
+    "S1_c1_short": {
+      "promote_rc": 0,
+      "epoch": 2,
+      "promote_s": 6.5,
+      "hold_s": 0.5,
+      "killed": false,
+      "mounted_total_s": 1.43,
+      "unmount_rc": 0,
+      "unmount_s": 0.93,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "ops": {
+        "A": 21,
+        "B": 57,
+        "PUT": 14,
+        "PUT_owner": 1,
+        "PUT_manifest": 4,
+        "seg_LIST": 0,
+        "errors": 0
+      }
+    },
+    "S2_c0_init_kill_immediately": {
+      "promote_rc": 0,
+      "epoch": 1,
+      "promote_s": 7.3,
+      "hold_s": 0.2,
+      "killed": true,
+      "mounted_total_s": 0.59,
+      "unmount_rc": 0,
+      "unmount_s": 0.09,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "ops": {
+        "A": 26,
+        "B": 54,
+        "PUT": 20,
+        "PUT_owner": 2,
+        "PUT_manifest": 5,
+        "seg_LIST": 0,
+        "errors": 0
+      }
+    },
+    "S2_c1_short": {
+      "promote_rc": 0,
+      "epoch": 2,
+      "promote_s": 6.44,
+      "hold_s": 0.5,
+      "killed": false,
+      "mounted_total_s": 3.87,
+      "unmount_rc": 0,
+      "unmount_s": 3.37,
+      "seg_LIST": 256,
+      "seg_first_after_ready_s": 0.15,
+      "seg_last_after_ready_s": 2.16,
+      "ops": {
+        "A": 279,
+        "B": 59,
+        "PUT": 16,
+        "PUT_owner": 1,
+        "PUT_manifest": 5,
+        "seg_LIST": 256,
+        "errors": 0
+      }
+    },
+    "S2_c2_short": {
+      "promote_rc": 0,
+      "epoch": 3,
+      "promote_s": 6.24,
+      "hold_s": 0.5,
+      "killed": false,
+      "mounted_total_s": 1.56,
+      "unmount_rc": 0,
+      "unmount_s": 1.06,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "ops": {
+        "A": 23,
+        "B": 62,
+        "PUT": 16,
+        "PUT_owner": 1,
+        "PUT_manifest": 4,
+        "seg_LIST": 0,
+        "errors": 0
+      }
+    },
+    "S2_c3_short": {
+      "promote_rc": 0,
+      "epoch": 4,
+      "promote_s": 6.72,
+      "hold_s": 0.5,
+      "killed": false,
+      "mounted_total_s": 1.47,
+      "unmount_rc": 0,
+      "unmount_s": 0.97,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "ops": {
+        "A": 22,
+        "B": 62,
+        "PUT": 15,
+        "PUT_owner": 1,
+        "PUT_manifest": 4,
+        "seg_LIST": 0,
+        "errors": 0
+      }
+    },
+    "S2_c4_hold12": {
+      "promote_rc": 0,
+      "epoch": 5,
+      "promote_s": 6.18,
+      "hold_s": 12.0,
+      "killed": false,
+      "mounted_total_s": 13.27,
+      "unmount_rc": 0,
+      "unmount_s": 1.27,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "ops": {
+        "A": 29,
+        "B": 108,
+        "PUT": 22,
+        "PUT_owner": 1,
+        "PUT_manifest": 7,
+        "seg_LIST": 0,
+        "errors": 0
+      }
+    },
+    "S2_c5_short_after_hold": {
+      "promote_rc": 0,
+      "epoch": 6,
+      "promote_s": 7.01,
+      "hold_s": 0.5,
+      "killed": false,
+      "mounted_total_s": 1.48,
+      "unmount_rc": 0,
+      "unmount_s": 0.98,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "ops": {
+        "A": 21,
+        "B": 57,
+        "PUT": 14,
+        "PUT_owner": 1,
+        "PUT_manifest": 4,
+        "seg_LIST": 0,
+        "errors": 0
+      }
+    },
+    "S3_c0_init_normal_unmount": {
+      "promote_rc": 0,
+      "epoch": 1,
+      "promote_s": 7.89,
+      "hold_s": 0.0,
+      "killed": false,
+      "mounted_total_s": 3.53,
+      "unmount_rc": 0,
+      "unmount_s": 3.53,
+      "seg_LIST": 257,
+      "seg_first_after_ready_s": 0.1,
+      "seg_last_after_ready_s": 2.17,
+      "ops": {
+        "A": 287,
+        "B": 64,
+        "PUT": 23,
+        "PUT_owner": 2,
+        "PUT_manifest": 7,
+        "seg_LIST": 257,
+        "errors": 1
+      }
+    },
+    "S3_c1_short": {
+      "promote_rc": 0,
+      "epoch": 2,
+      "promote_s": 6.33,
+      "hold_s": 0.5,
+      "killed": false,
+      "mounted_total_s": 1.47,
+      "unmount_rc": 0,
+      "unmount_s": 0.97,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "ops": {
+        "A": 21,
+        "B": 57,
+        "PUT": 14,
+        "PUT_owner": 1,
+        "PUT_manifest": 4,
+        "seg_LIST": 0,
+        "errors": 0
+      }
+    }
+  },
+  "total": {
+    "A": 1725,
+    "B": 1239
+  },
+  "segment_LIST_latency_s": {
+    "n": 1281,
+    "min": 0.04,
+    "median": 0.077,
+    "p95": 0.145
+  },
+  "cleanup": {
+    "deleted": 215,
+    "remaining": 0
+  },
+  "timestamp_utc": "2026-12-30T21:09:47Z"
+}

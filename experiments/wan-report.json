@@ -1,0 +1,267 @@
+{
+  "timestamp": "2026-12-31T15:46:55+0300",
+  "workdir": "/tmp/zfs-s3-wan-l_gol0mz",
+  "mem_available_start_gib": 6.16,
+  "results": {
+    "R17": {
+      "status": "PASS",
+      "dataset_mib": 128.0,
+      "seed_time_s": 2.1,
+      "profiles": {
+        "local_0ms": {
+          "ok": true,
+          "rtt_ms": 0,
+          "jitter_ms": 0,
+          "handover_cli_ready_s": 0.255,
+          "total_ready_plus_read_s": 0.361,
+          "first_read_ms": 3.02,
+          "s3_requests": 72,
+          "s3_get_count": 51,
+          "s3_head_count": 9,
+          "s3_put_count": 11,
+          "bytes_out": 36425,
+          "bytes_out_mib": 0.0347,
+          "bytes_in": 5428,
+          "pct_of_dataset": 0.0271,
+          "status_codes": {
+            "200": 24,
+            "206": 5,
+            "404": 41,
+            "412": 2
+          }
+        },
+        "us_20ms": {
+          "ok": true,
+          "rtt_ms": 20,
+          "jitter_ms": 3,
+          "handover_cli_ready_s": 1.007,
+          "total_ready_plus_read_s": 1.176,
+          "first_read_ms": 45.02,
+          "s3_requests": 79,
+          "s3_get_count": 56,
+          "s3_head_count": 9,
+          "s3_put_count": 13,
+          "bytes_out": 40800,
+          "bytes_out_mib": 0.0389,
+          "bytes_in": 6504,
+          "pct_of_dataset": 0.0304,
+          "status_codes": {
+            "200": 26,
+            "206": 6,
+            "404": 45,
+            "412": 2
+          }
+        },
+        "eu_60ms": {
+          "ok": true,
+          "rtt_ms": 60,
+          "jitter_ms": 8,
+          "handover_cli_ready_s": 2.413,
+          "total_ready_plus_read_s": 2.708,
+          "first_read_ms": 135.19,
+          "s3_requests": 74,
+          "s3_get_count": 52,
+          "s3_head_count": 9,
+          "s3_put_count": 12,
+          "bytes_out": 43370,
+          "bytes_out_mib": 0.0414,
+          "bytes_in": 7246,
+          "pct_of_dataset": 0.0323,
+          "status_codes": {
+            "200": 23,
+            "206": 7,
+            "404": 42,
+            "412": 2
+          }
+        },
+        "ru_us_150ms": {
+          "ok": true,
+          "rtt_ms": 150,
+          "jitter_ms": 20,
+          "handover_cli_ready_s": 5.618,
+          "total_ready_plus_read_s": 6.171,
+          "first_read_ms": 304.53,
+          "s3_requests": 73,
+          "s3_get_count": 51,
+          "s3_head_count": 9,
+          "s3_put_count": 12,
+          "bytes_out": 48061,
+          "bytes_out_mib": 0.0458,
+          "bytes_in": 7790,
+          "pct_of_dataset": 0.0358,
+          "status_codes": {
+            "200": 23,
+            "206": 8,
+            "404": 40,
+            "412": 2
+          }
+        }
+      }
+    },
+    "R18": {
+      "status": "PASS",
+      "profiles": {
+        "local_0ms": {
+          "ok": true,
+          "rtt_ms": 0,
+          "fsync_10x": {
+            "n": 10,
+            "min_ms": 4.75,
+            "p50_ms": 5.53,
+            "p95_ms": 7.32,
+            "max_ms": 8.35,
+            "avg_ms": 5.72,
+            "s3_put_count": 40,
+            "s3_requests": 70
+          },
+          "git_commit_3x": {
+            "n": 3,
+            "min_ms": 83.91,
+            "p50_ms": 84.97,
+            "p95_ms": 85.87,
+            "max_ms": 85.97,
+            "avg_ms": 84.95,
+            "s3_put_count": 96,
+            "s3_requests": 184,
+            "git_fsck_ok": true
+          },
+          "sqlite_wal_10x": {
+            "n": 10,
+            "min_ms": 5.97,
+            "p50_ms": 6.36,
+            "p95_ms": 6.9,
+            "max_ms": 7.03,
+            "avg_ms": 6.4,
+            "s3_put_count": 40,
+            "s3_requests": 80,
+            "errors": 0,
+            "integrity_check": "ok",
+            "row_count": 10
+          }
+        },
+        "us_20ms": {
+          "ok": true,
+          "rtt_ms": 20,
+          "fsync_10x": {
+            "n": 10,
+            "min_ms": 104.32,
+            "p50_ms": 109.67,
+            "p95_ms": 114.51,
+            "max_ms": 114.96,
+            "avg_ms": 109.99,
+            "s3_put_count": 40,
+            "s3_requests": 326
+          },
+          "git_commit_3x": {
+            "n": 3,
+            "min_ms": 982.45,
+            "p50_ms": 1035.56,
+            "p95_ms": 1060.29,
+            "max_ms": 1063.03,
+            "avg_ms": 1027.01,
+            "s3_put_count": 96,
+            "s3_requests": 184,
+            "git_fsck_ok": true
+          },
+          "sqlite_wal_10x": {
+            "n": 10,
+            "min_ms": 126.65,
+            "p50_ms": 133.81,
+            "p95_ms": 150.63,
+            "max_ms": 161.62,
+            "avg_ms": 135.91,
+            "s3_put_count": 41,
+            "s3_requests": 185,
+            "errors": 0,
+            "integrity_check": "ok",
+            "row_count": 10
+          }
+        },
+        "eu_60ms": {
+          "ok": true,
+          "rtt_ms": 60,
+          "fsync_10x": {
+            "n": 10,
+            "min_ms": 288.35,
+            "p50_ms": 307.74,
+            "p95_ms": 330.66,
+            "max_ms": 334.76,
+            "avg_ms": 309.42,
+            "s3_put_count": 40,
+            "s3_requests": 336
+          },
+          "git_commit_3x": {
+            "n": 3,
+            "min_ms": 2748.46,
+            "p50_ms": 2949.41,
+            "p95_ms": 3176.17,
+            "max_ms": 3201.37,
+            "avg_ms": 2966.42,
+            "s3_put_count": 110,
+            "s3_requests": 418,
+            "git_fsck_ok": true
+          },
+          "sqlite_wal_10x": {
+            "n": 10,
+            "min_ms": 351.32,
+            "p50_ms": 374.99,
+            "p95_ms": 489.2,
+            "max_ms": 574.28,
+            "avg_ms": 391.1,
+            "s3_put_count": 47,
+            "s3_requests": 135,
+            "errors": 0,
+            "integrity_check": "ok",
+            "row_count": 10
+          }
+        },
+        "ru_us_150ms": {
+          "ok": true,
+          "rtt_ms": 150,
+          "fsync_10x": {
+            "n": 10,
+            "min_ms": 577.7,
+            "p50_ms": 784.84,
+            "p95_ms": 1121.54,
+            "max_ms": 1358.05,
+            "avg_ms": 812.43,
+            "s3_put_count": 45,
+            "s3_requests": 361
+          },
+          "git_commit_3x": {
+            "n": 3,
+            "min_ms": 7210.92,
+            "p50_ms": 7482.07,
+            "p95_ms": 7694.25,
+            "max_ms": 7717.82,
+            "avg_ms": 7470.27,
+            "s3_put_count": 126,
+            "s3_requests": 411,
+            "git_fsck_ok": true
+          },
+          "sqlite_wal_10x": {
+            "n": 10,
+            "min_ms": 617.85,
+            "p50_ms": 910.54,
+            "p95_ms": 1273.16,
+            "max_ms": 1535.01,
+            "avg_ms": 942.25,
+            "s3_put_count": 54,
+            "s3_requests": 254,
+            "errors": 0,
+            "integrity_check": "ok",
+            "row_count": 10
+          }
+        }
+      }
+    }
+  },
+  "fatal_error": "bot-ws checkpoint create ws-r19-eu_60ms c0 --json failed (rc=2):\nSTDOUT: \nSTDERR: {\"ok\": false, \"error\": \"Persistent checkpoint creation is disabled by default in v1 (pauses ZeroFS GC). Pass --allow-persistent-checkpoint to override.\"}\n",
+  "traceback": "Traceback (most recent call last):\n  File \"./experiments/test_wan_profiles.py\", line 548, in main\n    run_bot_ws([\"checkpoint\", \"create\", ws_name, \"c0\", \"--json\"], env_a)\n  File \"./experiments/test_wan_profiles.py\", line 106, in run_bot_ws\n    raise RuntimeError(\nRuntimeError: bot-ws checkpoint create ws-r19-eu_60ms c0 --json failed (rc=2):\nSTDOUT: \nSTDERR: {\"ok\": false, \"error\": \"Persistent checkpoint creation is disabled by default in v1 (pauses ZeroFS GC). Pass --allow-persistent-checkpoint to override.\"}\n\n",
+  "teardown": {
+    "workdir_removed": true,
+    "leftover_mounts": 0,
+    "mem_available_end_gib": 6.43,
+    "total_elapsed_s": 104.8
+  }
+}

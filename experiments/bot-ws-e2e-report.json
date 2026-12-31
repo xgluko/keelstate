@@ -1,0 +1,50 @@
+{
+  "timestamp_utc": "2026-12-31T12:35:48Z",
+  "total_elapsed_s": 8.29,
+  "results": {
+    "R13": {
+      "status": "PASS",
+      "handover_time_to_ready_s": 0.256,
+      "watchdog_auto_cleaned_mnt_a": true,
+      "bot_a_final_status": "fenced",
+      "watchdog_cleanup_s": 0.2,
+      "git_fsck_rc": 0,
+      "sqlite_integrity": "ok",
+      "sqlite_rows": 100,
+      "binary_sha_match": true
+    },
+    "R14": {
+      "status": "PASS",
+      "branch_a_create_s": 0.264,
+      "branch_b_create_s": 0.01,
+      "sync_b_files": 5,
+      "sync_b_whiteouts": 1,
+      "restore_b_s": 0.569,
+      "whiteout_deletion_survived": true
+    },
+    "R15": {
+      "status": "PASS",
+      "dry_merge_rc": 1,
+      "detected_conflict_types": [
+        "binary_conflict",
+        "content_conflict",
+        "modify_delete",
+        "rename_modify_conflict"
+      ],
+      "unresolved_publish_rejected_rc": 2,
+      "resolved_publish_rc": 0,
+      "post_merge_checkpoint": "post-merge-20261231-153545",
+      "bot_c_handover_s": 0.307,
+      "all_resolutions_survived_sigkill": true
+    },
+    "R16": {
+      "status": "PASS",
+      "bot_c_status_rss_mib": 111.47,
+      "doctor_all_ok": true,
+      "leftover_mounts": [],
+      "leftover_procs": [],
+      "workdir_removed": true,
+      "mem_available_gib": 6.7
+    }
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "tests": {
+    "F8-01_stale_read_cutoff": {
+      "pass": true,
+      "last_ok_s": 1.611,
+      "first_fail_s": 1.712,
+      "err": "[Errno 2] No such file or directory: '/tmp/grail-m8-f8-yzozz66c/mnt-f1a/ds-f8-stale/a.txt'"
+    },
+    "F8-02_35s_outage_no_kill_and_recover": {
+      "pass": true,
+      "first_fail_s": 2.927,
+      "outage_secs": 35,
+      "srv_alive_during_outage": true,
+      "recovered_remount": true
+    },
+    "F8-03_bidirectional_flush_rc4": {
+      "pass": true
+    },
+    "F8-04_takeover_hook": {
+      "pass": true,
+      "normal_hook": {
+        "ran": true,
+        "rc": 0,
+        "timed_out": false,
+        "duration_ms": 51,
+        "ran_at": "2026-12-31T15:44:35+0300",
+        "error": null,
+        "output_excerpt": "hook-ok-stopped-agent\n"
+      },
+      "timeout_hook": {
+        "ran": true,
+        "rc": -15,
+        "timed_out": true,
+        "duration_ms": 2005,
+        "ran_at": "2026-12-31T15:44:38+0300",
+        "error": null,
+        "output_excerpt": ""
+      }
+    },
+    "F8-05_unmount_live_fenced_sigkill": {
+      "pass": true
+    },
+    "F8-06_promote_cas_fail_restarts_watchdog": {
+      "pass": true
+    },
+    "F8-07_unmount_flush_fail_rc5": {
+      "pass": true
+    }
+  }
+}

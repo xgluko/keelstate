@@ -1,0 +1,26 @@
+{
+  "ok": true,
+  "timestamp_utc": "2026-12-31T12:42:42Z",
+  "stats": {
+    "tmp_rename": {
+      "rounds": 15,
+      "mounted_ok": 15,
+      "baseline_intact": 15,
+      "sqlite_ok": 15,
+      "sqlite_corrupt": 0,
+      "partial_states": {
+        "gen=v0,extra=0,db=ok": 15
+      }
+    },
+    "in_place": {
+      "rounds": 15,
+      "mounted_ok": 15,
+      "baseline_intact": 15,
+      "sqlite_ok": 15,
+      "sqlite_corrupt": 0,
+      "partial_states": {
+        "gen=v0,extra=0,db=ok": 15
+      }
+    }
+  }
+}

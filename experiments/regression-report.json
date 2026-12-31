@@ -1,0 +1,196 @@
+{
+  "timestamp_utc": "2026-12-31T12:53:43Z",
+  "total_elapsed_s": 397.93,
+  "zerofs_version": "2.3.7",
+  "s3_backend": "rclone serve s3 v1.76.0 (loopback)",
+  "results": {
+    "R0": {
+      "status": "PASS",
+      "probe": {
+        "create_bucket": "409",
+        "put_if_none_match_star_new": "200",
+        "put_if_none_match_star_existing": "412",
+        "get_after": "(200, b'v1')",
+        "put_if_match_correct_etag": "200",
+        "put_if_match_wrong_etag": "412",
+        "final_content": "b'v3'",
+        "race8_trial0": "{'success_2xx': 1, 'codes': [200, 412, 412, 412, 412, 412, 412, 412]}",
+        "race8_trial1": "{'success_2xx': 1, 'codes': [200, 412, 412, 412, 412, 412, 412, 412]}",
+        "race8_trial2": "{'success_2xx': 1, 'codes': [200, 412, 412, 412, 412, 412, 412, 412]}"
+      },
+      "rc": 0
+    },
+    "R1": {
+      "status": "PASS",
+      "sha256_match": true,
+      "sha256": "bf274faf14fa40d3",
+      "bytes": 524288
+    },
+    "R2": {
+      "status": "PASS",
+      "iterations": 50,
+      "sqlite_journal_mode": "wal",
+      "barriers_ok": 50,
+      "git_fsck_ok": 50,
+      "sqlite_wal_ok": 50,
+      "elapsed_s": 269.2
+    },
+    "R3": {
+      "status": "PASS",
+      "flush_30s": {
+        "written_files": 37,
+        "max_survived_seq": 29,
+        "rpo_loss_s": 8.01,
+        "limit_s": 31.5,
+        "s3_puts_during_window": 4,
+        "s3_puts_per_min": 6.5,
+        "pass": true
+      },
+      "flush_10s": {
+        "written_files": 17,
+        "max_survived_seq": 9,
+        "rpo_loss_s": 8.01,
+        "limit_s": 11.5,
+        "s3_puts_during_window": 4,
+        "s3_puts_per_min": 14.1,
+        "pass": true
+      },
+      "flush_5s": {
+        "written_files": 12,
+        "max_survived_seq": 9,
+        "rpo_loss_s": 3.01,
+        "limit_s": 6.5,
+        "s3_puts_during_window": 8,
+        "s3_puts_per_min": 40.0,
+        "pass": true
+      }
+    },
+    "R4": {
+      "status": "PASS",
+      "b_saw_initial": true,
+      "a_srv_exit_code_after_fencing": null,
+      "a_write_probe": "FENCED_BLOCKED_UNTIL_UNMOUNT (srv_exit=1): FENCED_ERR: OSError: [Errno 107] Transport endpoint is not connected",
+      "stale_file_appeared_in_s3": false,
+      "shared_txt_after": "from-A-initial",
+      "bot_b_txt_after": "from-B-owner"
+    },
+    "R5": {
+      "status": "PASS",
+      "dataset_mib": 1024.0,
+      "s3_backing_mib": 1036.2,
+      "s3_objects": 87,
+      "populate_s": 10.18,
+      "time_to_ready_s": 0.359,
+      "bytes_fetched_before_first_read": 209519,
+      "fetched_mib": 0.2,
+      "fetched_pct_of_dataset": 0.0195,
+      "get_requests": 71
+    },
+    "R6": {
+      "status": "PASS",
+      "unshare_rootless_overlay_rc": 0,
+      "unshare_stderr": "",
+      "fuse_upperdir_supported": false,
+      "fuse_upperdir_note": "Kernel rejects FUSE as OverlayFS upperdir (rc=32) & ZeroFS returns ENOTSUP on setxattr; using local ext4 upper + ZeroFS branch delta sync",
+      "base_checkpoint_intact": true
+    },
+    "R7": {
+      "status": "PASS",
+      "branch_a_create_s": 0.364,
+      "branch_b_create_s": 0.314,
+      "isolation_ok": true
+    },
+    "R8": {
+      "status": "PASS",
+      "exported_files": 5,
+      "exported_whiteouts": [
+        "docs/moddel.txt"
+      ],
+      "recovered_created_file": true,
+      "recovered_whiteout_deletion": true,
+      "recovered_modified_file": true
+    },
+    "R9": {
+      "status": "PASS",
+      "auto_merged_text": [
+        "docs/shared.txt"
+      ],
+      "applied_from_a": [
+        "docs/only_a.txt"
+      ],
+      "applied_from_b": [
+        "docs/only_b.txt"
+      ],
+      "detected_conflict_types": [
+        "binary_conflict",
+        "content_conflict",
+        "modify_delete",
+        "rename_modify_conflict"
+      ],
+      "conflict_count": 4,
+      "head_survived_sigkill": true
+    },
+    "R10": {
+      "status": "WARN",
+      "initial_16m_mib": 16.34,
+      "after_0cp_overwrites_mib": 48.73,
+      "after_1cp_overwrites_mib": 81.1,
+      "after_3cp_overwrites_mib": 113.38,
+      "after_delete_3cp_25s_mib": 113.42,
+      "reclaimed_mib": -0.04,
+      "reclaim_detected_s": null,
+      "objects_peak": 47,
+      "objects_after": 67
+    },
+    "R11": {
+      "status": "PASS",
+      "max_single_zerofs_proc_rss_mib": 578.8,
+      "peak_total_suite_rss_mib": 724.4,
+      "concurrent_4mounts_plus_rclone": {
+        "main": 74.6,
+        "c0": 71.9,
+        "br_a": 73.2,
+        "br_b": 73.6,
+        "rclone": 118.0,
+        "total_4mounts_plus_rclone_mib": 411.3
+      },
+      "min_mem_available_gib": 5.99,
+      "peaks_by_role_mib": {
+        "zerofs-srv-r1": 99.9,
+        "zerofs-mnt-r1": 12.6,
+        "zerofs-srv-r2": 120.7,
+        "zerofs-mnt-r2": 13.2,
+        "zerofs-srv-r3_30": 96.6,
+        "zerofs-mnt-r3_30": 11.1,
+        "zerofs-srv-r3_10": 95.8,
+        "zerofs-mnt-r3_10": 11.1,
+        "zerofs-srv-r3_5": 95.9,
+        "zerofs-mnt-r3_5": 11.1,
+        "zerofs-srv-r4_a": 96.6,
+        "zerofs-mnt-r4_a": 11.2,
+        "zerofs-srv-r4_b": 95.2,
+        "zerofs-mnt-r4_b": 11.0,
+        "zerofs-srv-r4_c": 94.8,
+        "zerofs-mnt-r4_c": 11.0,
+        "zerofs-srv-r5": 578.8,
+        "zerofs-mnt-r5": 51.7,
+        "zerofs-srv-main": 98.4,
+        "zerofs-mnt-main": 11.3,
+        "zerofs-srv-c0": 92.1,
+        "zerofs-mnt-c0": 11.6,
+        "zerofs-srv-br_a": 95.4,
+        "zerofs-mnt-br_a": 10.2,
+        "zerofs-srv-br_b": 98.1,
+        "zerofs-mnt-br_b": 11.7,
+        "zerofs-srv-r10": 249.3,
+        "zerofs-mnt-r10": 43.1
+      }
+    },
+    "R12": {
+      "status": "PASS",
+      "leftover_mounts": [],
+      "leftover_procs": [],
+      "workdir_removed": true
+    }
+  }
+}

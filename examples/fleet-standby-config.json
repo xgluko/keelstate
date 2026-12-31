@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "host_id": "standby",
+  "mount_root": "/mnt/keelstate",
+  "r2": {
+    "endpoint": "https://<ACCOUNT_ID>.r2.cloudflarestorage.com",
+    "bucket": "<BUCKET>",
+    "prefix": "keelstate/v1",
+    "region": "auto"
+  },
+  "admission": { "max_mounts": 4 },
+  "budget": { "class_a_warn": 700000, "class_a_hard_limit": 950000 }
+}

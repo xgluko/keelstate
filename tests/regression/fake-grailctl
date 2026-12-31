@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Fake grailctl for offline black-box tests. Logs argv, returns canned JSON. Never touches network."""
+import json, os, sys
+log = os.environ.get("FAKE_LOG", "/tmp/fake-grailctl.log")
+args = sys.argv[1:]
+with open(log, "a") as f:
+    f.write(json.dumps(args) + "\n")
+cmd = args[0] if args else ""
+ctl = os.environ.get("FAKE_CTL", "")
+state = {}
+if ctl and os.path.exists(ctl):
+    state = json.load(open(ctl))
+host = os.environ.get("GRAIL_HOST_ID", "host-a")
+if cmd == "status":
+    if state.get("status_fail"):
+        print(json.dumps({"ok": False, "r2_ok": False, "error": "simulated"}))
+        sys.exit(5)
+    print(json.dumps({"ok": True, "r2_ok": True, "r2_owner": state.get("owner", host),
+                      "r2_epoch": state.get("epoch", 3), "mounted": state.get("mounted", False),
+                      "fenced": False}))
+    sys.exit(0)
+if cmd == "promote":
+    if "--expect-epoch" in args:
+        exp = int(args[args.index("--expect-epoch") + 1])
+        if exp != int(state.get("epoch", 3)):
+            print(json.dumps({"ok": False, "error": "epoch_conflict"}))
+            sys.exit(4)
+    print(json.dumps({"ok": True, "epoch": int(state.get("epoch", 3)), "mount_path": "x"}))
+    sys.exit(0)
+if cmd == "flush":
+    if state.get("flush_fail"):
+        print(json.dumps({"ok": False, "error": "flush_failed"}))
+        sys.exit(5)
+    print(json.dumps({"ok": True, "flushed": True}))
+    sys.exit(0)
+if cmd == "unmount":
+    print(json.dumps({"ok": True, "unmounted": True, "flushed": state.get("unmount_flushed", True)}))
+    sys.exit(0)
+if cmd == "cadence":
+    mode = state.get("cadence", "missing")
+    if mode == "missing":
+        print(json.dumps({"ok": False, "error": "unknown command cadence"}))
+        sys.exit(2)
+    if mode == "pause":
+        print(json.dumps({"ok": True, "cadence": {"admitted": False, "tier": "paused_hard_limit",
+                                                   "reason": "hard_limit_reached", "effective_interval_secs": None}}))
+        sys.exit(7)
+    if mode == "garbage":
+        print("not json")
+        sys.exit(0)
+    print(json.dumps({"ok": True, "cadence": {"admitted": True, "tier": state.get("cadence_tier", "normal"),
+                                               "effective_interval_secs": state.get("cadence_interval", 30),
+                                               "effective_debounce_secs": state.get("cadence_debounce", 10),
+                                               "effective_max_dirty_age_secs": state.get("cadence_max_dirty", 30)}}))
+    sys.exit(0)
+if cmd == "usage":
+    if state.get("usage_fail"):
+        print(json.dumps({"ok": False}))
+        sys.exit(5)
+    print(json.dumps({"ok": True, "fleet": {"fleet_total": {"class_a": state.get("class_a", 10)}}}))
+    sys.exit(0)
+print(json.dumps({"ok": True}))

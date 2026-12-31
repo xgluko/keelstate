@@ -1,0 +1,66 @@
+{
+  "prefix": "grail/drill-m6s-1798665130-10d563",
+  "cycles": {
+    "c0_init_kill_immediately": {
+      "promote_rc": 0,
+      "epoch": 1,
+      "killed": true,
+      "mounted_s": 0.67,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "cum_A": 24
+    },
+    "c1_kill_mid_sweep": {
+      "promote_rc": 0,
+      "epoch": 2,
+      "killed": true,
+      "mounted_s": 2.39,
+      "seg_LIST": 94,
+      "seg_first_after_ready_s": 0.9,
+      "seg_last_after_ready_s": 1.7,
+      "cum_A": 140
+    },
+    "c2_short_graceful": {
+      "promote_rc": 0,
+      "epoch": 3,
+      "killed": false,
+      "mounted_s": 3.88,
+      "seg_LIST": 256,
+      "seg_first_after_ready_s": 0.23,
+      "seg_last_after_ready_s": 2.24,
+      "cum_A": 419
+    },
+    "c3_short_graceful": {
+      "promote_rc": 0,
+      "epoch": 4,
+      "killed": false,
+      "mounted_s": 1.67,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "cum_A": 442
+    },
+    "c4_short_graceful": {
+      "promote_rc": 0,
+      "epoch": 5,
+      "killed": false,
+      "mounted_s": 1.87,
+      "seg_LIST": 0,
+      "seg_first_after_ready_s": null,
+      "seg_last_after_ready_s": null,
+      "cum_A": 464
+    }
+  },
+  "cleanup": {
+    "deleted": 51,
+    "remaining": 0
+  },
+  "total_A": 464,
+  "seg_LIST_latency_s": {
+    "n": 350,
+    "median": 0.079,
+    "p95": 0.15
+  },
+  "timestamp_utc": "2026-12-30T21:13:04Z"
+}

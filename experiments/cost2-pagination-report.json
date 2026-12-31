@@ -1,0 +1,16 @@
+{
+  "n_segments": 1250,
+  "exact_set_match": true,
+  "stock": {
+    "seen": 1250,
+    "seg_list_calls": 256,
+    "continuation_tokens": 0,
+    "total_lists": 263
+  },
+  "patched": {
+    "seen": 1250,
+    "seg_list_calls": 2,
+    "continuation_tokens": 1,
+    "total_lists": 8
+  }
+}

@@ -1,0 +1,209 @@
+# Keelstate cost-tuning patch for ZeroFS v2.3.7
+# Modified version of ZeroFS (https://github.com/Barre/ZeroFS), which is licensed under the
+# GNU Affero General Public License v3.0. This patch and any ZeroFS build that includes it
+# are licensed under AGPL-3.0 (see LICENSE.AGPL-3.0 in this directory).
+# Modified on 31 December 2026: adds opt-in environment knobs for segment sweep, GC and polling
+# intervals, and an optional skip of the storage compatibility probe.
+#
+diff --git a/zerofs/src/cli/init.rs b/zerofs/src/cli/init.rs
+index 13e32ce..4e09acd 100644
+--- a/zerofs/src/cli/init.rs
++++ b/zerofs/src/cli/init.rs
+@@ -168,8 +168,15 @@ impl StartupContext {
+         );
+ 
+         if !db_mode.is_read_only() {
+-            crate::storage_compatibility::check_if_match_support(&object_store, &actual_db_path)
++            if std::env::var("ZEROFS_SKIP_COMPAT_CHECK").ok().as_deref() == Some("1") {
++                info!("Skipping storage compatibility probe (ZEROFS_SKIP_COMPAT_CHECK=1)");
++            } else {
++                crate::storage_compatibility::check_if_match_support(
++                    &object_store,
++                    &actual_db_path,
++                )
+                 .await?;
++            }
+         }
+ 
+         crate::cli::password::validate_password(password.expose_secret())
+diff --git a/zerofs/src/cli/server.rs b/zerofs/src/cli/server.rs
+index 7510a19..f5a4037 100644
+--- a/zerofs/src/cli/server.rs
++++ b/zerofs/src/cli/server.rs
+@@ -583,6 +583,20 @@ pub async fn build_slatedb(
+     // size-triggered flushes effectively disabled, only FlushCoordinator makes
+     // new metadata durable. It uploads SSTs and the segment concurrently, then
+     // allows the manifest PUT after the segment PUT succeeds.
++    let env_secs = |name: &str, default: u64, min: u64, max: u64| -> Option<std::time::Duration> {
++        std::env::var(name)
++            .ok()
++            .and_then(|v| v.parse::<u64>().ok())
++            .map(|secs| std::time::Duration::from_secs(secs.clamp(min, max)))
++            .or_else(|| Some(std::time::Duration::from_secs(default)))
++    };
++    let manifest_poll_interval = if replication.is_some() {
++        std::time::Duration::from_secs(5)
++    } else {
++        env_secs("ZEROFS_MANIFEST_POLL_SECS", 5, 5, 60).unwrap()
++    };
++    let slatedb_gc_interval = env_secs("ZEROFS_SLATEDB_GC_INTERVAL_SECS", 1800, 300, 86400).unwrap();
++
+     let settings = slatedb::config::Settings {
+         wal_enabled: false,
+         l0_max_ssts,
+@@ -595,7 +609,7 @@ pub async fn build_slatedb(
+         compactor_options: None,
+         flush_interval: None,
+         // Independent of HA authority checks.
+-        manifest_poll_interval: std::time::Duration::from_secs(5),
++        manifest_poll_interval,
+         max_unflushed_bytes: COORDINATED_MAX_UNFLUSHED_BYTES,
+         compression_codec: None, // Disable compression as we handle it in encryption layer
+         l0_flush_parallelism: 16,
+@@ -605,17 +619,17 @@ pub async fn build_slatedb(
+             // The compactor pins removed SSTs behind a 15-minute checkpoint.
+             // More frequent metadata GC would repeat scans while they are pinned.
+             manifest_options: Some(GarbageCollectorDirectoryOptions {
+-                interval: Some(Duration::from_mins(30)),
++                interval: Some(slatedb_gc_interval),
+                 min_age: Duration::from_mins(1),
+                 dry_run: false,
+             }),
+             compacted_options: Some(GarbageCollectorDirectoryOptions {
+-                interval: Some(Duration::from_mins(30)),
++                interval: Some(slatedb_gc_interval),
+                 min_age: Duration::from_mins(1),
+                 dry_run: false,
+             }),
+             compactions_options: Some(GarbageCollectorDirectoryOptions {
+-                interval: Some(Duration::from_mins(30)),
++                interval: Some(slatedb_gc_interval),
+                 min_age: Duration::from_mins(1),
+                 dry_run: false,
+             }),
+@@ -699,20 +713,32 @@ pub async fn build_slatedb(
+                         ..Default::default()
+                     }
+                     .into();
+-                let worker = Some(slatedb::config::CompactionWorkerOptions {
++                let compactor_poll_secs = std::env::var("ZEROFS_COMPACTOR_POLL_SECS")
++                    .ok()
++                    .and_then(|v| v.parse::<u64>().ok())
++                    .map(|v| v.clamp(5, 60));
++                let compactor_poll = std::time::Duration::from_secs(compactor_poll_secs.unwrap_or(5));
++                let compactor_commit = std::time::Duration::from_secs(
++                    compactor_poll_secs.map(|v| v.min(30)).unwrap_or(5),
++                );
++                let mut worker_opts = slatedb::config::CompactionWorkerOptions {
+                     max_concurrent_compactions,
+                     max_sst_size: 256 * 1024 * 1024,
+                     max_fetch_tasks: 2,
+                     bytes_to_fetch: 8 * 1024 * 1024,
+                     max_subcompactions: 2,
+                     ..Default::default()
+-                });
++                };
++                if let Some(secs) = compactor_poll_secs {
++                    worker_opts.compactions_poll_interval = std::time::Duration::from_secs(secs);
++                }
++                let worker = Some(worker_opts);
+                 let compactor = CompactorBuilder::new(db_path, compactor_object_store)
+                     .with_runtime(maintenance_runtime.clone())
+                     .with_filter_policies(crate::fs::filter_policy::filter_policies())
+                     .with_options(slatedb::config::CompactorOptions {
+-                        poll_interval: std::time::Duration::from_secs(5),
+-                        commit_compacted_interval: std::time::Duration::from_secs(5),
++                        poll_interval: compactor_poll,
++                        commit_compacted_interval: compactor_commit,
+                         max_concurrent_compactions,
+                         enable_trivial_move: true,
+                         scheduler_options,
+diff --git a/zerofs/src/fs/store/extent/reclaim/driver.rs b/zerofs/src/fs/store/extent/reclaim/driver.rs
+index c86774b..11bd768 100644
+--- a/zerofs/src/fs/store/extent/reclaim/driver.rs
++++ b/zerofs/src/fs/store/extent/reclaim/driver.rs
+@@ -19,6 +19,27 @@ const INFLIGHT_FLOOR_SECS: u64 = 60;
+ const CHECKPOINT_GRACE: Duration = Duration::from_secs(30);
+ /// Monotonic cadence of the slow orphan sweep, the only segment namespace LIST.
+ const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
++const MIN_ORPHAN_SWEEP_INTERVAL_SECS: u64 = 3600;
++const MAX_ORPHAN_SWEEP_INTERVAL_SECS: u64 = 30 * 24 * 60 * 60;
++
++fn configured_orphan_sweep_interval() -> Duration {
++    match std::env::var("ZEROFS_ORPHAN_SWEEP_INTERVAL_SECS")
++        .ok()
++        .and_then(|v| v.parse::<u64>().ok())
++    {
++        Some(secs) => Duration::from_secs(
++            secs.clamp(MIN_ORPHAN_SWEEP_INTERVAL_SECS, MAX_ORPHAN_SWEEP_INTERVAL_SECS),
++        ),
++        None => ORPHAN_SWEEP_INTERVAL,
++    }
++}
++
++fn defer_startup_reclaim() -> bool {
++    std::env::var("ZEROFS_DEFER_STARTUP_RECLAIM")
++        .ok()
++        .as_deref()
++        == Some("1")
++}
+ /// Backoff after a failed scan or while a persistent checkpoint blocks work.
+ const RECLAIM_RETRY_DELAY: Duration = Duration::from_secs(60);
+ 
+@@ -91,7 +112,7 @@ async fn run_cycle(
+ }
+ 
+ async fn initial_orphan_deadline(store: &ExtentStore) -> Instant {
+-    let delay = match cycle::orphan_sweep_startup_delay(store, ORPHAN_SWEEP_INTERVAL).await {
++    let delay = match cycle::orphan_sweep_startup_delay(store, configured_orphan_sweep_interval()).await {
+         Ok(delay) => delay,
+         Err(error) => {
+             // The record is a scheduling hint. A failed read cannot establish
+@@ -129,7 +150,7 @@ async fn run_orphan_sweep(store: &ExtentStore, shutdown: &CancellationToken) ->
+                 .segment_reclaim_stats()
+                 .record_orphans_reclaimed(sweep.deleted() as u64);
+             match sweep {
+-                cycle::OrphanSweep::Completed { .. } => Instant::now() + ORPHAN_SWEEP_INTERVAL,
++                cycle::OrphanSweep::Completed { .. } => Instant::now() + configured_orphan_sweep_interval(),
+                 cycle::OrphanSweep::Interrupted { .. } => Instant::now(),
+             }
+         }
+@@ -161,7 +182,11 @@ pub(crate) fn start_reclaimer(
+             _ = shutdown.cancelled() => return,
+             deadline = initial_orphan_deadline(&store) => deadline,
+         };
+-        let mut scan_not_before = Instant::now();
++        let mut scan_not_before = if defer_startup_reclaim() {
++            Instant::now() + activity_delay
++        } else {
++            Instant::now()
++        };
+         let mut activity_due = Some(scan_not_before);
+ 
+         loop {
+diff --git a/zerofs/src/segment_store.rs b/zerofs/src/segment_store.rs
+index 0c0128c..e1145e7 100644
+--- a/zerofs/src/segment_store.rs
++++ b/zerofs/src/segment_store.rs
+@@ -287,7 +287,20 @@ impl SegmentStore {
+     pub fn list_segments_stream(&self) -> impl futures::Stream<Item = Result<Segid>> + '_ {
+         // Pages are sequential within each shard, but shards interleave;
+         // consumers must not assume key order.
+-        futures::stream::iter((0..=0xffu8).map(|shard| Path::from(format!("segments/{shard:02x}"))))
++        // Opt-in single-prefix listing for small/medium volumes (1 LIST per 1000
++        // segments instead of 256 per-shard LISTs). Stock 256-shard fan-out is default.
++        let prefixes: Vec<Path> = if std::env::var("ZEROFS_ORPHAN_SWEEP_SINGLE_LIST")
++            .ok()
++            .as_deref()
++            == Some("1")
++        {
++            vec![Path::from("segments")]
++        } else {
++            (0..=0xffu8)
++                .map(|shard| Path::from(format!("segments/{shard:02x}")))
++                .collect()
++        };
++        futures::stream::iter(prefixes)
+             .map(move |prefix| self.object_store.list(Some(&prefix)))
+             .flatten_unordered(LIST_SHARD_CONCURRENCY)
+             .filter_map(|meta| {

@@ -1,0 +1,175 @@
+{
+  "bucket": "<CANARY_BUCKET>",
+  "prefix": "grail/drill-cost2-1798673969-b77b71",
+  "class_a_cap": 3000,
+  "before_f46765f_stock": {
+    "first_init": {
+      "class_a": 289,
+      "put": 25,
+      "list": 263,
+      "class_b": 78,
+      "get": 69,
+      "head": 9,
+      "delete": 0
+    },
+    "idle_65s": {
+      "class_a": 10,
+      "put": 9,
+      "list": 1,
+      "class_b": 136,
+      "get": 136,
+      "head": 0,
+      "delete": 0
+    },
+    "warm_12s_cycles": [
+      {
+        "class_a": 8,
+        "put": 8,
+        "list": 0,
+        "class_b": 24,
+        "get": 24,
+        "head": 0,
+        "delete": 0
+      },
+      {
+        "class_a": 13,
+        "put": 12,
+        "list": 1,
+        "class_b": 32,
+        "get": 32,
+        "head": 0,
+        "delete": 0
+      },
+      {
+        "class_a": 14,
+        "put": 13,
+        "list": 1,
+        "class_b": 54,
+        "get": 54,
+        "head": 0,
+        "delete": 0
+      }
+    ],
+    "cold_cycles": [
+      {
+        "class_a": 50,
+        "put": 26,
+        "list": 6,
+        "class_b": 93,
+        "get": 82,
+        "head": 11,
+        "delete": 0
+      },
+      {
+        "class_a": 26,
+        "put": 18,
+        "list": 7,
+        "class_b": 72,
+        "get": 63,
+        "head": 9,
+        "delete": 0
+      },
+      {
+        "class_a": 28,
+        "put": 19,
+        "list": 7,
+        "class_b": 73,
+        "get": 64,
+        "head": 9,
+        "delete": 0
+      }
+    ]
+  },
+  "after_cost2_patched": {
+    "first_init": {
+      "class_a": 27,
+      "put": 21,
+      "list": 6,
+      "class_b": 56,
+      "get": 47,
+      "head": 9,
+      "delete": 2
+    },
+    "idle_65s": {
+      "class_a": 0,
+      "put": 0,
+      "list": 0,
+      "class_b": 16,
+      "get": 16,
+      "head": 0,
+      "delete": 0
+    },
+    "warm_12s_cycles": [
+      {
+        "class_a": 4,
+        "put": 4,
+        "list": 0,
+        "class_b": 11,
+        "get": 11,
+        "head": 0,
+        "delete": 0
+      },
+      {
+        "class_a": 4,
+        "put": 4,
+        "list": 0,
+        "class_b": 5,
+        "get": 5,
+        "head": 0,
+        "delete": 0
+      },
+      {
+        "class_a": 6,
+        "put": 6,
+        "list": 0,
+        "class_b": 13,
+        "get": 13,
+        "head": 0,
+        "delete": 0
+      }
+    ],
+    "cold_cycles": [
+      {
+        "class_a": 30,
+        "put": 17,
+        "list": 5,
+        "class_b": 69,
+        "get": 60,
+        "head": 9,
+        "delete": 0
+      },
+      {
+        "class_a": 19,
+        "put": 14,
+        "list": 5,
+        "class_b": 67,
+        "get": 58,
+        "head": 9,
+        "delete": 0
+      },
+      {
+        "class_a": 19,
+        "put": 14,
+        "list": 5,
+        "class_b": 70,
+        "get": 61,
+        "head": 9,
+        "delete": 0
+      }
+    ]
+  },
+  "compat_and_fencing": {
+    "two_way_patched_to_f467_stock_and_back": "PASS",
+    "live_r2_active_fencing_rc4": "PASS"
+  },
+  "total_proxy_counts": {
+    "class_a": 625,
+    "put": 263,
+    "list": 326,
+    "post": 36,
+    "class_b": 1120,
+    "get": 1019,
+    "head": 101,
+    "delete": 2
+  }
+}

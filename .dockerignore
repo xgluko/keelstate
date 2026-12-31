@@ -1,0 +1,5 @@
+bin/zerofs
+bin/zerofs-patched
+**/__pycache__
+demo/*.typescript
+.git

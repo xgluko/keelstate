@@ -1,0 +1,122 @@
+{
+  "bucket": "<CANARY_BUCKET>",
+  "prefix": "grail/drill-cheap-sync-20261230-224457",
+  "timestamp_utc": "2026-12-30T19:44:57Z",
+  "cycles": {
+    "before_6e4b2f5_cold": {
+      "promote": {
+        "class_a": 23,
+        "class_b": 84,
+        "s": 8.05
+      },
+      "writes": {
+        "class_a": 47,
+        "class_b": 112,
+        "s": 6.04
+      },
+      "flush": {
+        "class_a": 7,
+        "class_b": 10,
+        "s": 1.12
+      },
+      "unmount": {
+        "class_a": 0,
+        "class_b": 1,
+        "s": 2.14
+      },
+      "total": {
+        "class_a": 77,
+        "class_b": 207,
+        "s": 17.35
+      }
+    },
+    "after_cheap_sync_cold_default": {
+      "promote": {
+        "class_a": 19,
+        "class_b": 53,
+        "s": 14.01
+      },
+      "writes": {
+        "class_a": 0,
+        "class_b": 7,
+        "s": 0.4
+      },
+      "flush": {
+        "class_a": 5,
+        "class_b": 5,
+        "s": 1.35
+      },
+      "unmount": {
+        "class_a": 0,
+        "class_b": 0,
+        "s": 1.12
+      },
+      "total": {
+        "class_a": 24,
+        "class_b": 65,
+        "s": 16.88
+      }
+    },
+    "after_cheap_sync_cold_minimal": {
+      "promote": {
+        "class_a": 19,
+        "class_b": 53,
+        "s": 5.89
+      },
+      "writes": {
+        "class_a": 4,
+        "class_b": 7,
+        "s": 0.6
+      },
+      "flush": {
+        "class_a": 4,
+        "class_b": 4,
+        "s": 0.96
+      },
+      "unmount": {
+        "class_a": 0,
+        "class_b": 0,
+        "s": 0.94
+      },
+      "total": {
+        "class_a": 27,
+        "class_b": 64,
+        "s": 8.39
+      }
+    },
+    "after_cheap_sync_warm": {
+      "promote_reuse_s": 0.26,
+      "writes_s": 0.72,
+      "flush_s": 1.08,
+      "total": {
+        "class_a": 6,
+        "class_b": 17,
+        "s": 2.06
+      }
+    }
+  },
+  "xver_old_to_new": {
+    "ok": true,
+    "epoch": 3,
+    "s": 7.91
+  },
+  "xver_new_to_old": {
+    "ok": true,
+    "epoch": 7,
+    "s": 8.63
+  },
+  "total_bench_usage": {
+    "old_host": {
+      "class_a": 677,
+      "class_b": 387
+    },
+    "new_host": {
+      "class_a": 99,
+      "class_b": 290
+    }
+  },
+  "cleanup": {
+    "listed": 100,
+    "deleted": 100
+  }
+}

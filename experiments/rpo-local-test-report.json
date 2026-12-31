@@ -1,0 +1,70 @@
+{
+  "ok": true,
+  "tests": {
+    "RPO-01": {
+      "status": "PASS",
+      "ms": 0.1,
+      "detail": "default=30s, target=500k A / 5M B, clamping ok"
+    },
+    "RPO-02": {
+      "status": "PASS",
+      "ms": 0.2,
+      "detail": "intervals: 30 -> 60 -> 300 -> 3600 -> paused"
+    },
+    "RPO-03": {
+      "status": "PASS",
+      "ms": 0.0,
+      "detail": "day5 used=200k proj=1240000 -> auto-paced to 75s (admitted=True)"
+    },
+    "RPO-04": {
+      "status": "PASS",
+      "ms": 0.1,
+      "detail": "Class B 6M -> 60s; 9.6M -> paused"
+    },
+    "RPO-05": {
+      "status": "PASS",
+      "ms": 231.2,
+      "detail": "rc=0 (int=30s), hard_limit rc=7"
+    },
+    "RPO-06": {
+      "status": "PASS",
+      "ms": 0.0,
+      "detail": "min safe interval: 3x8h=27s, 5x4h=22s"
+    },
+    "SQL-01": {
+      "status": "PASS",
+      "ms": 117.7,
+      "detail": "disabled by default (rc=2 sqlite_lane_disabled)"
+    },
+    "SQL-02+03": {
+      "status": "PASS",
+      "ms": 1392.4,
+      "detail": "5x wal_delta=1 PUT each, noop=0 PUT, AES-GCM verified, restored 6/6 rows"
+    },
+    "SQL-04": {
+      "status": "PASS",
+      "ms": 5651.0,
+      "detail": "SIGKILL local_seq=28 restored_seq=24 RPO=0.805s integrity=ok"
+    },
+    "SQL-05": {
+      "status": "PASS",
+      "ms": 433.6,
+      "detail": "gen 1 -> gen 2 rollover + full restore ok"
+    },
+    "SQL-06": {
+      "status": "PASS",
+      "ms": 270.4,
+      "detail": "fenced old writer rc=4 after host-b takeover"
+    },
+    "SQL-07": {
+      "status": "PASS",
+      "ms": 3.0,
+      "detail": "ignored torn tail safely (committed frames stayed 3)"
+    },
+    "SQL-08": {
+      "status": "PASS",
+      "ms": 559.0,
+      "detail": "deduplicated overlapping WAL retry segments -> 3/3 rows integrity=ok"
+    }
+  }
+}

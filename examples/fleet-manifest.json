@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "datasets": [
+    {
+      "dataset_id": "agent-a",
+      "kind": "agent",
+      "sources": [
+        { "path": "/srv/agents/agent-a/workspace", "dest_rel": "workspace" },
+        { "path": "/srv/agents/agent-a/memory", "dest_rel": "memory" }
+      ],
+      "sqlite_dbs": [
+        { "source": "/srv/agents/agent-a/state/memory.db", "dest_rel": "state/memory.db", "backup_method": "sqlite3_online_backup" }
+      ]
+    },
+    {
+      "dataset_id": "shared-notes",
+      "kind": "shared",
+      "sources": [
+        { "path": "/srv/agents/shared", "dest_rel": "shared" }
+      ],
+      "sqlite_dbs": []
+    }
+  ]
+}

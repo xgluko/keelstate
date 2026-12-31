@@ -1,0 +1,154 @@
+{
+  "timestamp_utc": "2026-12-30T20:42:15Z",
+  "bucket": "<CANARY_BUCKET>",
+  "drill_prefix": "grail/drill-m5-1798663125-61d096",
+  "first_init": {
+    "proxy_a": 288,
+    "proxy_b": 66,
+    "ledger_a": 558,
+    "ledger_b": 79,
+    "err_a": 270
+  },
+  "cold_8": {
+    "n": 8,
+    "proxy_class_a": {
+      "min": 29,
+      "median": 38.0,
+      "p95": 43.9,
+      "max": 46
+    },
+    "proxy_class_b": {
+      "min": 68,
+      "median": 86.5,
+      "p95": 115.1,
+      "max": 126
+    },
+    "ledger_class_a": {
+      "min": 34,
+      "median": 34.0,
+      "p95": 36.3,
+      "max": 37
+    },
+    "ledger_class_b": {
+      "min": 112,
+      "median": 113.0,
+      "p95": 136.1,
+      "max": 147
+    },
+    "err_class_a": {
+      "min": -12,
+      "median": -2.5,
+      "p95": 4.2,
+      "max": 6
+    },
+    "err_class_b": {
+      "min": 17,
+      "median": 26.5,
+      "p95": 40.4,
+      "max": 45
+    },
+    "sum_proxy_a": 299,
+    "sum_ledger_a": 277,
+    "sum_err_a": -22,
+    "undercount_count_a": 6
+  },
+  "warm_10": {
+    "n": 10,
+    "proxy_class_a": {
+      "min": 4,
+      "median": 4.5,
+      "p95": 8.6,
+      "max": 10
+    },
+    "proxy_class_b": {
+      "min": 5,
+      "median": 13.0,
+      "p95": 42.3,
+      "max": 63
+    },
+    "ledger_class_a": {
+      "min": 4,
+      "median": 4.5,
+      "p95": 8.6,
+      "max": 10
+    },
+    "ledger_class_b": {
+      "min": 5,
+      "median": 9.0,
+      "p95": 44.0,
+      "max": 62
+    },
+    "err_class_a": {
+      "min": 0,
+      "median": 0.0,
+      "p95": 0.5,
+      "max": 1
+    },
+    "err_class_b": {
+      "min": -4,
+      "median": -0.5,
+      "p95": 4.5,
+      "max": 5
+    },
+    "sum_proxy_a": 53,
+    "sum_ledger_a": 54,
+    "sum_err_a": 1,
+    "undercount_count_a": 0
+  },
+  "r2_crash_4": [
+    {
+      "round": 0,
+      "mode": "tmp_rename",
+      "mounted": true,
+      "baseline_ok": true,
+      "sqlite": "ok",
+      "rows": 200,
+      "gen": "r2_v0",
+      "extra_files": 0
+    },
+    {
+      "round": 1,
+      "mode": "tmp_rename",
+      "mounted": true,
+      "baseline_ok": true,
+      "sqlite": "ok",
+      "rows": 200,
+      "gen": "r2_v0",
+      "extra_files": 0
+    },
+    {
+      "round": 2,
+      "mode": "in_place",
+      "mounted": true,
+      "baseline_ok": true,
+      "sqlite": "ok",
+      "rows": 200,
+      "gen": "r2_v0",
+      "extra_files": 0
+    },
+    {
+      "round": 3,
+      "mode": "in_place",
+      "mounted": true,
+      "baseline_ok": true,
+      "sqlite": "ok",
+      "rows": 200,
+      "gen": "r2_v0",
+      "extra_files": 0
+    }
+  ],
+  "total_proxy": {
+    "class_a": 982,
+    "class_b": 1855,
+    "delete": 0
+  },
+  "total_ledger": {
+    "class_a": 1169,
+    "class_b": 2244
+  },
+  "total_err_a": 187,
+  "cleanup": {
+    "deleted": 176,
+    "remaining": 0
+  }
+}

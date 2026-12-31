@@ -1,0 +1,19 @@
+Keelstate
+Copyright 2026 Evgeny Savelov
+
+Keelstate's own code is licensed under the MIT License (SPDX-License-Identifier: MIT).
+See LICENSE.
+
+Third-party software
+--------------------
+ZeroFS (https://github.com/Barre/ZeroFS), version 2.3.7, is licensed under the GNU Affero General Public License v3.0.
+Keelstate runs ZeroFS as a separate executable and communicates with it through its command line, FUSE mounts and local
+control interface. ZeroFS binaries are not distributed in this repository; scripts/install-keelstate.sh downloads the
+upstream release and verifies its SHA-256.
+
+patches/zerofs-v2.3.7-keelstate-cost-knobs.patch is a modification of ZeroFS source code and is licensed under the
+GNU Affero General Public License v3.0 (see patches/LICENSE.AGPL-3.0). It is derived from AGPL-3.0 code and cannot be
+relicensed: the MIT License in LICENSE does not apply to it. A binary built from the patched sources is a modified
+version of ZeroFS and must be distributed under AGPL-3.0, including the corresponding source.
+
+SlateDB (https://github.com/slatedb/slatedb), used internally by ZeroFS, is licensed under the Apache License 2.0.

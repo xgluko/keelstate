@@ -1,0 +1,370 @@
+{
+  "timestamp_utc": "2026-12-30T18:48:21Z",
+  "flush_secs": 10,
+  "phases": {
+    "startup_gap": {
+      "proxy_total_requests": 326,
+      "proxy_by_r2_class": {
+        "class_a": 280,
+        "class_b": 46
+      },
+      "proxy_by_method": {
+        "GET": 300,
+        "HEAD": 9,
+        "POST": 1,
+        "PUT": 16
+      },
+      "ledger_counts": {
+        "class_a": 1,
+        "put": 1,
+        "list": 0,
+        "multipart": 0,
+        "class_b": 1,
+        "delete": 0
+      },
+      "missed_class_a": 279,
+      "missed_class_b": 45
+    },
+    "settling": {
+      "timeline": [
+        {
+          "t_s": 5.0,
+          "proxy_class_a": 280,
+          "proxy_class_b": 48,
+          "proxy_delete": 0,
+          "ledger_class_a": 1,
+          "ledger_class_b": 3,
+          "ledger_delete": 0
+        },
+        {
+          "t_s": 12.0,
+          "proxy_class_a": 282,
+          "proxy_class_b": 63,
+          "proxy_delete": 0,
+          "ledger_class_a": 3,
+          "ledger_class_b": 18,
+          "ledger_delete": 0
+        },
+        {
+          "t_s": 30.0,
+          "proxy_class_a": 282,
+          "proxy_class_b": 89,
+          "proxy_delete": 0,
+          "ledger_class_a": 3,
+          "ledger_class_b": 44,
+          "ledger_delete": 0
+        },
+        {
+          "t_s": 60.0,
+          "proxy_class_a": 282,
+          "proxy_class_b": 137,
+          "proxy_delete": 0,
+          "ledger_class_a": 3,
+          "ledger_class_b": 92,
+          "ledger_delete": 0
+        },
+        {
+          "t_s": 90.0,
+          "proxy_class_a": 282,
+          "proxy_class_b": 185,
+          "proxy_delete": 0,
+          "ledger_class_a": 3,
+          "ledger_class_b": 140,
+          "ledger_delete": 0
+        },
+        {
+          "t_s": 120.0,
+          "proxy_class_a": 282,
+          "proxy_class_b": 231,
+          "proxy_delete": 0,
+          "ledger_class_a": 3,
+          "ledger_class_b": 186,
+          "ledger_delete": 0
+        }
+      ],
+      "otrace_first_40_lines": [
+        [
+          4.4,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  990\u00b5s  ERR"
+        ],
+        [
+          4.4,
+          "get    | grail/bench/ds_bench/gc/compactions.boundary  544\u00b5s  ERR"
+        ],
+        [
+          5.24,
+          "get    | grail/bench/ds_bench/manifest/00000000000000000005.manifest  911\u00b5s  ERR"
+        ],
+        [
+          5.24,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  944\u00b5s  ERR"
+        ],
+        [
+          5.24,
+          "get    | grail/bench/ds_bench/gc/compactions.boundary  469\u00b5s  ERR"
+        ],
+        [
+          5.24,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  468\u00b5s  ERR"
+        ],
+        [
+          5.24,
+          "get    | grail/bench/ds_bench/manifest/00000000000000000005.manifest  393\u00b5s  ERR"
+        ],
+        [
+          5.24,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  403\u00b5s  ERR"
+        ],
+        [
+          8.21,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  902\u00b5s  ERR"
+        ],
+        [
+          8.22,
+          "get    | grail/bench/ds_bench/gc/compactions.boundary  550\u00b5s  ERR"
+        ],
+        [
+          10.24,
+          "get    | grail/bench/ds_bench/manifest/00000000000000000005.manifest  957\u00b5s  ERR"
+        ],
+        [
+          10.24,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  949\u00b5s  ERR"
+        ],
+        [
+          10.25,
+          "get    | grail/bench/ds_bench/gc/compactions.boundary  591\u00b5s  ERR"
+        ],
+        [
+          10.25,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  668\u00b5s  ERR"
+        ],
+        [
+          10.25,
+          "get    | grail/bench/ds_bench/manifest/00000000000000000005.manifest  436\u00b5s  ERR"
+        ],
+        [
+          10.25,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  441\u00b5s  ERR"
+        ],
+        [
+          10.25,
+          "put    | grail/bench/ds_bench/compacted/01MB44GKP1Y5MVVYY0HHW238R1.sst size=591.0 B  1.5ms"
+        ],
+        [
+          10.25,
+          "put    | grail/bench/ds_bench/manifest/00000000000000000005.manifest size=738.0 B  860\u00b5s"
+        ],
+        [
+          10.25,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  446\u00b5s  ERR"
+        ],
+        [
+          14.35,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  994\u00b5s  ERR"
+        ],
+        [
+          14.35,
+          "get    | grail/bench/ds_bench/gc/compactions.boundary  515\u00b5s  ERR"
+        ],
+        [
+          15.24,
+          "get    | grail/bench/ds_bench/manifest/00000000000000000006.manifest  867\u00b5s  ERR"
+        ],
+        [
+          15.24,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  915\u00b5s  ERR"
+        ],
+        [
+          15.25,
+          "get    | grail/bench/ds_bench/gc/compactions.boundary  489\u00b5s  ERR"
+        ],
+        [
+          15.25,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  517\u00b5s  ERR"
+        ],
+        [
+          15.25,
+          "get    | grail/bench/ds_bench/manifest/00000000000000000006.manifest  517\u00b5s  ERR"
+        ],
+        [
+          15.25,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  429\u00b5s  ERR"
+        ],
+        [
+          17.19,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  952\u00b5s  ERR"
+        ],
+        [
+          17.19,
+          "get    | grail/bench/ds_bench/gc/compactions.boundary  586\u00b5s  ERR"
+        ],
+        [
+          20.25,
+          "get    | grail/bench/ds_bench/manifest/00000000000000000006.manifest  852\u00b5s  ERR"
+        ],
+        [
+          20.25,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  893\u00b5s  ERR"
+        ],
+        [
+          20.25,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  497\u00b5s  ERR"
+        ],
+        [
+          20.25,
+          "get    | grail/bench/ds_bench/gc/compactions.boundary  504\u00b5s  ERR"
+        ],
+        [
+          20.25,
+          "get    | grail/bench/ds_bench/manifest/00000000000000000006.manifest  413\u00b5s  ERR"
+        ],
+        [
+          20.25,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  361\u00b5s  ERR"
+        ],
+        [
+          23.29,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  947\u00b5s  ERR"
+        ],
+        [
+          23.29,
+          "get    | grail/bench/ds_bench/gc/compactions.boundary  698\u00b5s  ERR"
+        ],
+        [
+          25.25,
+          "get    | grail/bench/ds_bench/compactions/00000000000000000004.compactions  965\u00b5s  ERR"
+        ],
+        [
+          25.25,
+          "get    | grail/bench/ds_bench/manifest/00000000000000000006.manifest  978\u00b5s  ERR"
+        ],
+        [
+          25.25,
+          "get    | grail/bench/ds_bench/gc/manifest.boundary  455\u00b5s  ERR"
+        ]
+      ],
+      "otrace_total_lines_during_settling": 187
+    },
+    "idle_10min": {
+      "duration_s": 610.0,
+      "proxy_class_a": 0,
+      "proxy_class_b": 976,
+      "proxy_delete": 0,
+      "ledger_class_a": 0,
+      "ledger_class_b": 976,
+      "proxy_class_a_per_min": 0.0,
+      "proxy_class_b_per_min": 96.0,
+      "ledger_class_a_per_min": 0.0,
+      "samples": [
+        {
+          "t_idle_s": 60.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 98,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 98
+        },
+        {
+          "t_idle_s": 120.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 194,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 194
+        },
+        {
+          "t_idle_s": 180.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 292,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 290
+        },
+        {
+          "t_idle_s": 240.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 386,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 386
+        },
+        {
+          "t_idle_s": 300.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 478,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 478
+        },
+        {
+          "t_idle_s": 360.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 576,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 576
+        },
+        {
+          "t_idle_s": 420.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 670,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 670
+        },
+        {
+          "t_idle_s": 480.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 768,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 768
+        },
+        {
+          "t_idle_s": 540.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 866,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 866
+        },
+        {
+          "t_idle_s": 600.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 960,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 960
+        },
+        {
+          "t_idle_s": 610.0,
+          "proxy_class_a": 0,
+          "proxy_class_b": 976,
+          "proxy_delete": 0,
+          "ledger_class_a_delta": 0,
+          "ledger_class_b_delta": 976
+        }
+      ]
+    },
+    "light_workload": {
+      "duration_s": 121.1,
+      "ticks": 8,
+      "proxy_class_a": 288,
+      "proxy_class_b": 889,
+      "proxy_delete": 0,
+      "ledger_class_a": 288,
+      "ledger_class_b": 889,
+      "class_a_error_pct": 0.0,
+      "class_b_error_pct": 0.0,
+      "proxy_class_a_per_min": 142.66,
+      "proxy_class_b_per_min": 440.37
+    },
+    "watchdog_sigkill_loss": {
+      "proxy_class_a": 5,
+      "ledger_class_a": 0,
+      "lost_class_a_on_wd_sigkill": 5
+    }
+  },
+  "ok": true
+}

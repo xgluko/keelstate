@@ -1,0 +1,121 @@
+{
+  "timestamp_utc": "2026-12-30T18:17:53Z",
+  "n_mounts": 6,
+  "samples": [
+    {
+      "mounted": 1,
+      "per_mount_rss_mib": [
+        73.25
+      ],
+      "sum_rss_mib": 73.2,
+      "mem_available_mib": 11519.2
+    },
+    {
+      "mounted": 2,
+      "per_mount_rss_mib": [
+        72.93,
+        73.48
+      ],
+      "sum_rss_mib": 146.4,
+      "mem_available_mib": 11506.3
+    },
+    {
+      "mounted": 3,
+      "per_mount_rss_mib": [
+        72.93,
+        73.24,
+        73.34
+      ],
+      "sum_rss_mib": 219.5,
+      "mem_available_mib": 11438.7
+    },
+    {
+      "mounted": 4,
+      "per_mount_rss_mib": [
+        72.97,
+        73.22,
+        73.07,
+        73.01
+      ],
+      "sum_rss_mib": 292.3,
+      "mem_available_mib": 11393.9
+    },
+    {
+      "mounted": 5,
+      "per_mount_rss_mib": [
+        72.97,
+        73.25,
+        73.05,
+        72.68,
+        73.88
+      ],
+      "sum_rss_mib": 365.8,
+      "mem_available_mib": 11363.5
+    },
+    {
+      "mounted": 6,
+      "per_mount_rss_mib": [
+        72.99,
+        73.24,
+        73.09,
+        72.67,
+        73.58,
+        73.33
+      ],
+      "sum_rss_mib": 438.9,
+      "mem_available_mib": 11268.8
+    }
+  ],
+  "mem_available_before_mib": 11622.2,
+  "mount_all_s": 8.36,
+  "idle_after_5s": {
+    "per_mount_rss_mib": [
+      72.87,
+      73.3,
+      73.21,
+      72.71,
+      73.72,
+      73.06
+    ],
+    "sum_rss_mib": 438.9,
+    "mem_available_mib": 11282.6
+  },
+  "concurrent_write_64mib_each": {
+    "writer_rcs": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "peak_rss_per_mount_mib": {
+      "fleet0": 275.5,
+      "fleet1": 285.9,
+      "fleet2": 275.8,
+      "fleet3": 282.0,
+      "fleet4": 268.6,
+      "fleet5": 279.3
+    },
+    "peak_sum_rss_mib": 1667.0,
+    "min_mem_available_mib": 9979.2
+  },
+  "after_write_10s": {
+    "per_mount_rss_mib": [
+      154.55,
+      153.03,
+      153.09,
+      153.37,
+      154.86,
+      153.7
+    ],
+    "sum_rss_mib": 922.6,
+    "mem_available_mib": 10548.1
+  },
+  "leftover_mounts_before_cleanup": [],
+  "leftover_procs_before_cleanup": [
+    581013
+  ],
+  "workdir_removed": true,
+  "mem_available_after_mib": 11659.1
+}

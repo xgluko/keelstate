@@ -1,0 +1,943 @@
+#!/usr/bin/env python3
+"""Keelstate change-triggered sync daemon (v2 — Council M4 Gate #3 + Standby Epoch Guard).
+
+Key properties:
+- Full recursive os.scandir fingerprinting (no 200-file sampling cap).
+- Debounce + max_dirty_age_secs (guarantees <=5 min RPO even under continuous writes).
+- Hot mounted pool (keeps recently active volumes mounted up to idle_unmount_secs to avoid
+  ~25 Class A cold-remount overhead on every sync; LRU-evicts on pool cap or rc=7).
+- Standby epoch-move fencing: checks r2_owner and r2_epoch via read-only 'grailctl status'
+  before EVERY sync/mount; immediately pauses a dataset if another host owns it or its
+  epoch moved externally (never overwrites standby changes after failover).
+- Single-load GRAIL_BUNDLE with bounded backoff; never logs secret values.
+- Aggregate R2 budget gate: throttles/stops below 700k warn threshold (default 680k).
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import keelstate_paths as _kp  # noqa: E402
+
+DEFAULT_MANIFEST = _kp.default_manifest()
+DEFAULT_GRAILCTL = _kp.default_ctl()
+DEFAULT_MIGRATE = str(_kp.FLEET_DIR / "keelstate-migrate.py")
+# Optional Proton Pass lookup. Disabled unless both are configured; credentials normally come from the environment.
+DEFAULT_PP_BIN = os.environ.get("GRAIL_PP_BIN") or ""
+DEFAULT_BUNDLE_REF = os.environ.get("KEELSTATE_BUNDLE_REF") or ""
+
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache"}
+
+
+def load_bundle_once(pp_bin: str, bundle_ref: str, retries: int = 3) -> Dict[str, str]:
+    """Load GRAIL_BUNDLE once into child env with bounded exponential backoff. Never logs secrets."""
+    env = os.environ.copy()
+    if env.get("GRAIL_BUNDLE") or (env.get("AWS_ACCESS_KEY_ID") and env.get("AWS_SECRET_ACCESS_KEY") and (env.get("GRAIL_MASTER_KEY") or env.get("ZEROFS_PASSWORD"))):
+        return env
+    if not pp_bin or not bundle_ref:
+        raise RuntimeError("No credentials in the environment (set GRAIL_BUNDLE, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY plus ZEROFS_PASSWORD or GRAIL_MASTER_KEY); failing closed.")
+    delay = 1.0
+    last_err = "unknown"
+    for attempt in range(1, retries + 1):
+        r = subprocess.run(
+            [pp_bin, "read", bundle_ref, "--no-fallback"],
+            capture_output=True, text=True, timeout=30,
+        )
+        val = (r.stdout or "").strip()
+        if r.returncode == 0 and val.count(":") == 2 and len(val) > 40:
+            env["GRAIL_BUNDLE"] = val
+            return env
+        last_err = f"attempt={attempt} rc={r.returncode}"
+        if attempt < retries:
+            time.sleep(delay)
+            delay *= 2.0
+    raise RuntimeError(f"Failed to load credential bundle via pp ({last_err}); failing closed.")
+
+
+def _scan_dir(
+    root: Path,
+    out: List[Tuple[str, int, int]],
+    excl_dirs: set,
+    excl_exts: set,
+    excl_names: set,
+    max_file: int,
+    is_agent: bool,
+) -> None:
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if name in SKIP_DIRS:
+                        continue
+                    if not is_agent and (name in excl_dirs or name.startswith((".venv", "venv"))):
+                        continue
+                    _scan_dir(Path(entry.path), out, excl_dirs, excl_exts, excl_names, max_file, is_agent)
+                elif entry.is_file(follow_symlinks=False):
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not is_agent:
+                        lname = name.lower()
+                        ext = os.path.splitext(lname)[1]
+                        if (
+                            lname in excl_names
+                            or ext in excl_exts
+                            or lname.endswith((".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm", ".sqlite3-wal", ".sqlite3-shm", "-wal", "-shm", ".lock"))
+                            or st.st_size > max_file
+                        ):
+                            continue
+                    out.append((entry.path, st.st_size, st.st_mtime_ns))
+    except OSError:
+        return
+
+
+def dataset_fingerprint(ds: Dict[str, Any], filter_rules: Optional[Dict[str, Any]] = None) -> str:
+    """Full recursive fingerprint over all dataset sources + SQLite WAL/SHM, honoring filter_rules."""
+    fr = filter_rules or {}
+    excl_dirs = set(fr.get("excluded_dirs", []))
+    excl_exts = set(fr.get("excluded_exts", []))
+    excl_names = set(fr.get("excluded_names", []))
+    max_file = int(fr.get("max_single_file_bytes", 15 * 1024 * 1024))
+    items: List[Tuple[str, int, int]] = []
+    for src in ds.get("sources", []):
+        is_agent = isinstance(src, dict) and src.get("filter_profile") == "agent_data"
+        p = Path(src["path"] if isinstance(src, dict) else src)
+        if not p.exists():
+            continue
+        if p.is_file():
+            try:
+                st = p.stat()
+                if not is_agent:
+                    lname = p.name.lower()
+                    if lname in excl_names or p.suffix.lower() in excl_exts or st.st_size > max_file:
+                        continue
+                items.append((str(p), st.st_size, st.st_mtime_ns))
+            except OSError:
+                pass
+        elif p.is_dir():
+            _scan_dir(p, items, excl_dirs, excl_exts, excl_names, max_file, is_agent)
+    for db in ds.get("sqlite_dbs", []):
+        base = db["source"]
+        for suf in ("", "-wal"):
+            p = Path(base + suf)
+            if p.exists():
+                try:
+                    st = p.stat()
+                    items.append((str(p), st.st_size, st.st_mtime_ns))
+                except OSError:
+                    pass
+    items.sort()
+    h = hashlib.sha256()
+    for path, sz, mt in items:
+        h.update(f"{path}|{sz}|{mt}\n".encode("utf-8", errors="surrogateescape"))
+    return h.hexdigest()
+
+
+def run_json_cmd(cmd: List[str], env: Dict[str, str], timeout: int = 120) -> Tuple[int, Dict[str, Any]]:
+    try:
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, {"ok": False, "error": f"command_timeout_{timeout}s", "cmd": cmd[:3]}
+    data: Dict[str, Any] = {}
+    txt = (r.stdout or "").strip()
+    if txt:
+        try:
+            data = json.loads(txt)
+        except json.JSONDecodeError:
+            # Try last JSON object in stdout
+            idx = txt.rfind("{")
+            if idx >= 0:
+                try:
+                    data = json.loads(txt[idx:])
+                except json.JSONDecodeError:
+                    data = {"raw_stdout": txt[-300:]}
+    return r.returncode, data
+
+
+def load_state(path: Path) -> Dict[str, Any]:
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"datasets": {}, "last_budget_check": 0, "last_fleet_class_a": 0}
+
+
+def save_state(path: Path, state: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def check_standby_epoch_guard(
+    grailctl: str, cfg_path: str, ds_id: str, host_id: str, ds_state: Dict[str, Any], env: Dict[str, str]
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Read-only S3 status check before sync/mount. Returns (safe_to_sync, reason, status_json)."""
+    rc, st = run_json_cmd([grailctl, "status", "--config", cfg_path, "--dataset", ds_id, "--json"], env=env, timeout=30)
+    if rc != 0 or not st.get("r2_ok"):
+        return False, f"status_check_failed_rc={rc}", dict(st, _transient=True)
+
+    r2_owner = st.get("r2_owner")
+    r2_epoch = st.get("r2_epoch")
+    known_epoch = ds_state.get("known_epoch")
+
+    if r2_owner and r2_owner != host_id:
+        return False, f"standby_took_over:owner={r2_owner},epoch={r2_epoch}", st
+    if known_epoch is not None and r2_epoch is not None and r2_epoch > known_epoch:
+        return False, f"epoch_moved_externally:known={known_epoch},r2={r2_epoch}", st
+    if st.get("fenced"):
+        return False, f"local_mount_fenced:epoch={r2_epoch}", st
+    return True, "ok", st
+
+
+LEDGER_GLOBS = _kp.ledger_globs()
+
+
+def _month() -> str:
+    return time.strftime("%Y-%m", time.gmtime())
+
+
+def local_ledgers_usage() -> Tuple[int, int, Dict[str, Tuple[int, int]]]:
+    """Sum Class A and Class B across all local Keelstate usage ledgers on this box (prod + canary registries)."""
+    import glob
+    total = 0
+    total_b = 0
+    per: Dict[str, Tuple[int, int]] = {}
+    seen = set()
+    for g in LEDGER_GLOBS:
+        for p in glob.glob(g):
+            rp = os.path.realpath(p)
+            if rp in seen:
+                continue
+            seen.add(rp)
+            try:
+                d = json.loads(Path(p).read_text(encoding="utf-8"))
+                t = d.get("months", {}).get(_month(), {}).get("total", {})
+                v = int(t.get("class_a", 0))
+                vb = int(t.get("class_b", 0))
+            except Exception:
+                continue
+            per[rp] = (v, vb)
+            total += v
+            total_b += vb
+    return total, total_b, per
+
+
+def _tier_for(used: int, soft: int, hard: int) -> int:
+    if used < soft * 0.75:
+        return 0
+    if used < soft:
+        return 1
+    if used < hard * 0.85:
+        return 2
+    if used < hard:
+        return 3
+    return 4
+
+
+TIER_NAMES = ["normal", "slow_15m", "backoff_30m", "backoff_60m", "paused_hard_limit"]
+TIER_INTERVALS = [0, 900, 1800, 3600]
+
+
+# Priority-lane cadence comes from `keelstate cadence --priority` (0 S3 operations).
+PRIORITY_FALLBACK_INTERVAL_SECS = 90
+PRIORITY_FALLBACK_DEBOUNCE_SECS = 30
+PRIORITY_FALLBACK_MAX_DIRTY_AGE_SECS = 90
+
+
+def parse_cadence_result(rc: int, data: Any) -> Dict[str, Any]:
+    """Interpret `keelstate cadence --priority --json`.
+
+    Returns {"status": "ok" | "paused" | "unavailable", ...}.
+    rc=7 (or admitted=false) means the budget guard pauses syncs. Anything that is not a
+    usable answer (command missing, crash, unparsable output, missing interval) is
+    "unavailable", and the caller falls back to the fixed 90 s priority interval.
+    """
+    cad = data.get("cadence") if isinstance(data, dict) else None
+    if rc == 7 or (isinstance(cad, dict) and cad.get("admitted") is False):
+        return {"status": "paused", "rc": rc,
+                "reason": (cad or {}).get("reason") if isinstance(cad, dict) else None}
+    if rc != 0 or not isinstance(cad, dict):
+        return {"status": "unavailable", "rc": rc, "reason": f"cadence_rc={rc}"}
+
+    def _pos_int(v: Any) -> Optional[int]:
+        if isinstance(v, bool) or v is None:
+            return None
+        try:
+            n = int(float(v))
+        except (TypeError, ValueError):
+            return None
+        return n if n > 0 else None
+
+    interval = _pos_int(cad.get("effective_interval_secs"))
+    if interval is None:
+        return {"status": "unavailable", "rc": rc, "reason": "cadence_missing_interval"}
+    return {
+        "status": "ok",
+        "rc": rc,
+        "interval_secs": interval,
+        "debounce_secs": _pos_int(cad.get("effective_debounce_secs")),
+        "max_dirty_age_secs": _pos_int(cad.get("effective_max_dirty_age_secs")),
+        "tier": cad.get("tier"),
+    }
+
+
+def fallback_priority_cadence(reason: str) -> Dict[str, Any]:
+    return {
+        "status": "fallback",
+        "reason": reason,
+        "interval_secs": PRIORITY_FALLBACK_INTERVAL_SECS,
+        "debounce_secs": PRIORITY_FALLBACK_DEBOUNCE_SECS,
+        "max_dirty_age_secs": PRIORITY_FALLBACK_MAX_DIRTY_AGE_SECS,
+    }
+
+
+def budget_policy(used: int, base_interval: int, soft: int, hard: int,
+                  used_b: int = 0, soft_b: int = 7000000, hard_b: int = 9500000) -> Tuple[Optional[int], str]:
+    """Budget-aware cadence driven by the worse of Class A and Class B usage.
+    Returns (min_interval_secs or None to pause syncs, tier)."""
+    tier = max(_tier_for(used, soft, hard), _tier_for(used_b, soft_b, hard_b))
+    if tier == 4:
+        return None, TIER_NAMES[4]
+    return max(base_interval, TIER_INTERVALS[tier]), TIER_NAMES[tier]
+
+
+def log_event(log_path: Optional[Path], event: Dict[str, Any]) -> None:
+    if not log_path:
+        return
+    event = dict(event)
+    event["ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _note_failure(ds_st: Dict[str, Any], now: float) -> None:
+    """Exponential backoff after promote/export failure (prevents retry storms)."""
+    f = int(ds_st.get("failures", 0)) + 1
+    ds_st["failures"] = f
+    ds_st["last_attempt_ts"] = now
+    ds_st["next_retry_ts"] = now + min(1800, 60 * (2 ** min(5, f - 1)))
+
+
+def acquire_singleton(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Keelstate change-triggered sync daemon")
+    ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    ap.add_argument("--config", default=_kp.default_config(), help="keelstate config JSON path")
+    ap.add_argument("--target-root", default=None, help="Mount root (default: mount_root from the config)")
+    ap.add_argument("--state-file", default=_kp.default_state_file(), help="Persistent watcher state JSON")
+    ap.add_argument("--grailctl", default=DEFAULT_GRAILCTL)
+    ap.add_argument("--migrate-script", default=DEFAULT_MIGRATE)
+    ap.add_argument("--pp-bin", default=DEFAULT_PP_BIN)
+    ap.add_argument("--bundle-ref", default=DEFAULT_BUNDLE_REF)
+    ap.add_argument("--dataset", action="append", default=[], help="Restrict to specific dataset_id(s)")
+    ap.add_argument("--debounce-secs", type=int, default=90)
+    ap.add_argument("--max-dirty-age-secs", type=int, default=300, help="Guarantees flush within this many seconds of first change")
+    ap.add_argument("--min-sync-interval-secs", type=int, default=300)
+    ap.add_argument("--idle-unmount-secs", type=int, default=1800)
+    ap.add_argument("--max-hot-mounts", type=int, default=6)
+    ap.add_argument("--poll-secs", type=int, default=15)
+    ap.add_argument("--abort-class-a", type=int, default=680000, help="Soft budget: above this, cadence backs off (does not freeze)")
+    ap.add_argument("--hard-class-a", type=int, default=950000, help="Hard budget: pause syncs above this")
+    ap.add_argument("--soft-class-b", type=int, default=7000000, help="Class B soft budget (free tier 10M/month)")
+    ap.add_argument("--hard-class-b", type=int, default=9500000, help="Class B hard budget: pause syncs above this")
+    ap.add_argument("--soft-storage-bytes", type=int, default=8000000000, help="R2 storage soft budget (default 8.0 GB of 10 GB free tier)")
+    ap.add_argument("--hard-storage-bytes", type=int, default=9500000000, help="R2 storage hard budget: pause syncs above this (default 9.5 GB)")
+    ap.add_argument("--scrub-interval-secs", type=int, default=86400, help="Periodic cheap hash scrub interval per dataset (default 24h; 0=off)")
+    ap.add_argument("--scrub-hash-max", type=int, default=50, help="Max unchanged files to SHA-256 scrub per daily scrub (0=off)")
+    ap.add_argument("--priority-dataset", action="append", default=[], help="Dataset ID(s) eligible for faster priority-lane sync when warm & budget normal")
+    ap.add_argument("--priority-interval-secs", type=int, default=None, help="Fixed min sync interval for warm priority datasets in normal budget tier (default: taken from `keelstate cadence --priority`, 30 s with the budget guard; 90 s if cadence is unavailable)")
+    ap.add_argument("--priority-debounce-secs", type=int, default=None, help="Debounce window for warm priority datasets in normal budget tier (default: from cadence, else 30)")
+    ap.add_argument("--priority-max-dirty-age-secs", type=int, default=None, help="Max dirty age for warm priority datasets in normal budget tier (default: from cadence, else 90)")
+    ap.add_argument("--no-priority-cadence", action="store_true", help="Do not ask `keelstate cadence --priority`; use the fixed priority interval (90 s unless --priority-interval-secs is set)")
+    ap.add_argument("--aggregate-interval-secs", type=int, default=3600, help="How often to publish/aggregate fleet usage via S3")
+    ap.add_argument("--promote-profile", choices=["default", "mirror"], default="default", help="mirror = cheap-sync copy profile (engine >= 6676b30)")
+    ap.add_argument("--cheap-flags", action="store_true", help="Use --reuse-if-owner and flush --skip-owner-update (engine >= 6676b30)")
+    ap.add_argument("--log-file", default=None, help="JSONL event log (default: <state-file dir>/watch-sync-events.jsonl)")
+    ap.add_argument("--lock-file", default=None, help="Singleton lock (default: <state-file>.lock)")
+    ap.add_argument("--mode", choices=["once", "watch"], default="once")
+    ap.add_argument("--resume-dataset", action="append", default=[], help="Clear paused_standby_took_over for dataset_id")
+    args = ap.parse_args()
+    if not args.target_root:
+        try:
+            args.target_root = json.loads(Path(args.config).read_text()).get("mount_root")
+        except Exception:
+            args.target_root = None
+        if not args.target_root:
+            ap.error("--target-root is required unless mount_root is set in the config")
+
+
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    host_id = os.environ.get("GRAIL_HOST_ID") or cfg.get("host_id") or os.uname().nodename
+    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    filter_rules = manifest.get("filter_rules", {})
+    datasets = [d for d in manifest["datasets"] if not d.get("retired")]
+    if args.dataset:
+        wanted = set(args.dataset)
+        datasets = [d for d in manifest["datasets"] if d["dataset_id"] in wanted and not d.get("retired")]
+    priority_ids = set(args.priority_dataset or []) | {d["dataset_id"] for d in datasets if d.get("priority")}
+    manifest_storage_bytes = sum(int(d.get("total_size_bytes") or 0) for d in manifest["datasets"] if not d.get("retired"))
+
+    state_path = Path(args.state_file)
+    lock_path = Path(args.lock_file) if args.lock_file else state_path.with_suffix(state_path.suffix + ".lock")
+    lock_fd = acquire_singleton(lock_path)
+    if lock_fd is None:
+        print(json.dumps({"ok": False, "error": "another keelstate-watch-sync instance holds the lock", "lock": str(lock_path)}))
+        return 9
+    log_path = Path(args.log_file) if args.log_file else state_path.parent / "watch-sync-events.jsonl"
+
+    env = load_bundle_once(args.pp_bin, args.bundle_ref)
+    state = load_state(state_path)
+    log_event(log_path, {"event": "start", "pid": os.getpid(), "mode": args.mode})
+
+    for ds_id in args.resume_dataset:
+        if ds_id in state["datasets"]:
+            state["datasets"][ds_id].pop("paused_reason", None)
+            # Operator explicitly resumes after failback: accept the current epoch on next check.
+            state["datasets"][ds_id]["resume_accept_epoch"] = True
+            state["datasets"][ds_id].pop("next_retry_ts", None)
+
+    def priority_cadence() -> Dict[str, Any]:
+        """Priority-lane interval from `keelstate cadence --priority`, with fallback to 90 s."""
+        if args.no_priority_cadence or args.priority_interval_secs is not None:
+            res = fallback_priority_cadence("fixed_by_flag")
+            res["status"] = "fixed"
+        elif not priority_ids:
+            res = fallback_priority_cadence("no_priority_datasets")
+        else:
+            cmd = [args.grailctl, "cadence", "--priority", "--config", args.config, "--json"]
+            ua = state.get("budget_used_class_a")
+            ub = state.get("budget_used_class_b")
+            if isinstance(ua, (int, float)) and isinstance(ub, (int, float)) and not state.get("budget_usage_error"):
+                cmd += ["--fleet-class-a", str(int(ua)), "--fleet-class-b", str(int(ub))]
+            try:
+                rc, data = run_json_cmd(cmd, env=env, timeout=30)
+                res = parse_cadence_result(rc, data)
+            except Exception as ex:  # never let cadence break the sync loop
+                res = {"status": "unavailable", "reason": f"cadence_error={type(ex).__name__}"}
+            if res["status"] == "unavailable":
+                fb = fallback_priority_cadence(res.get("reason") or "cadence_unavailable")
+                res = fb
+            elif res["status"] == "ok":
+                if res.get("debounce_secs") is None:
+                    res["debounce_secs"] = PRIORITY_FALLBACK_DEBOUNCE_SECS
+                if res.get("max_dirty_age_secs") is None:
+                    res["max_dirty_age_secs"] = PRIORITY_FALLBACK_MAX_DIRTY_AGE_SECS
+        if args.priority_interval_secs is not None:
+            res["interval_secs"] = args.priority_interval_secs
+        if args.priority_debounce_secs is not None:
+            res["debounce_secs"] = args.priority_debounce_secs
+        if args.priority_max_dirty_age_secs is not None:
+            res["max_dirty_age_secs"] = args.priority_max_dirty_age_secs
+        prev = state.get("priority_cadence") or {}
+        if (prev.get("status"), prev.get("interval_secs")) != (res.get("status"), res.get("interval_secs")):
+            log_event(log_path, {"event": "priority_cadence", "status": res.get("status"),
+                                 "interval_secs": res.get("interval_secs"), "reason": res.get("reason"),
+                                 "tier": res.get("tier")})
+        state["priority_cadence"] = res
+        return res
+
+    def check_budget_ok(now: float) -> Tuple[bool, int]:
+        """Account-scope budget: prod fleet aggregate (all hosts, this prefix) + other local
+        Keelstate ledgers on this host (canary registries). Rolls over cleanly on UTC month boundary."""
+        cur_month = _month()
+        if state.get("budget_month") != cur_month:
+            # Clean UTC monthly rollover: clear prior month's fleet totals and force immediate re-aggregate.
+            state["budget_month"] = cur_month
+            state["fleet_class_a"] = 0
+            state["fleet_class_b"] = 0
+            state["fleet_local_class_a_at_check"] = 0
+            state["fleet_local_class_b_at_check"] = 0
+            state["last_aggregate_check"] = 0
+            state["last_aggregate_attempt"] = 0
+            log_event(log_path, {"event": "budget_month_rollover", "month": cur_month})
+        last_agg_try = float(state.get("last_aggregate_attempt") or state.get("last_aggregate_check") or 0)
+        agg_backoff = 300 if state.get("budget_usage_error") else args.aggregate_interval_secs
+        if (now - last_agg_try) >= agg_backoff or not state.get("last_aggregate_attempt"):
+            state["last_aggregate_attempt"] = now
+            rc, u = run_json_cmd([args.grailctl, "usage", "--config", args.config, "--aggregate", "--json"], env=env, timeout=60)
+            if rc != 0:
+                reason = str(u.get("reason") or u.get("error") or "")
+                state["budget_usage_error"] = f"usage_aggregate_failed_rc={rc}:{reason[:80]}"
+                if rc == 5 and "corrupt_usage_ledger" in reason:
+                    state["budget_corrupt_ledger"] = True
+            else:
+                state.pop("budget_corrupt_ledger", None)
+                state.pop("budget_usage_error", None)
+                ft = (u.get("fleet") or {}).get("fleet_total", {})
+                lt = (u.get("local") or {}).get("total", {})
+                state["fleet_class_a"] = int(ft.get("class_a") or lt.get("class_a") or 0)
+                state["fleet_class_b"] = int(ft.get("class_b") or lt.get("class_b") or 0)
+                state["fleet_local_class_a_at_check"] = int(lt.get("class_a") or 0)
+                state["fleet_local_class_b_at_check"] = int(lt.get("class_b") or 0)
+                state["last_aggregate_check"] = now
+        # Between hourly aggregates, track this host's own growth from the local ledger (no S3 ops).
+        ledgers_a, ledgers_b, per = local_ledgers_usage()
+        prod_ledger_path = os.path.realpath(os.path.join(cfg.get("registry_dir", ""), "r2_usage.json"))
+        prod_a, prod_b = next((v for k, v in per.items() if k == prod_ledger_path), (0, 0))
+        other_a = max(0, ledgers_a - prod_a)
+        other_b = max(0, ledgers_b - prod_b)
+        growth_a = max(0, prod_a - int(state.get("fleet_local_class_a_at_check", prod_a)))
+        growth_b = max(0, prod_b - int(state.get("fleet_local_class_b_at_check", prod_b)))
+        used = int(state.get("fleet_class_a", 0)) + growth_a + other_a
+        used_b = int(state.get("fleet_class_b", 0)) + growth_b + other_b
+        # Account-wide Cloudflare reconciliation floor:
+        # - Ops (Class A/B) reset monthly at UTC rollover; same-month floor is strictly monotonic.
+        # - Storage (10 GB free tier) NEVER resets monthly; retained across UTC month boundaries.
+        cf_floor_a = 0
+        cf_floor_b = 0
+        used_storage = max(manifest_storage_bytes, int(state.get("cf_last_valid_storage_bytes") or 0))
+        prev_fl = state.get("cf_last_valid_floor") or {}
+        if prev_fl.get("month") == cur_month:
+            cf_floor_a = int(prev_fl.get("a") or 0)
+            cf_floor_b = int(prev_fl.get("b") or 0)
+        cf_rec_p = state_path.parent / "cf-reconcile.json"
+        if cf_rec_p.exists():
+            try:
+                cf_rec = json.loads(cf_rec_p.read_text(encoding="utf-8"))
+                if cf_rec.get("ok", True):
+                    rec_stor = int(cf_rec.get("effective_storage_bytes") or cf_rec.get("cf_storage_bytes") or 0)
+                    if rec_stor > 0:
+                        state["cf_last_valid_storage_bytes"] = rec_stor
+                        used_storage = max(manifest_storage_bytes, rec_stor)
+                    if cf_rec.get("month") == cur_month:
+                        cf_growth_a = max(0, ledgers_a - int(cf_rec.get("local_ledgers_class_a_at_reconcile", ledgers_a)))
+                        cf_growth_b = max(0, ledgers_b - int(cf_rec.get("local_ledgers_class_b_at_reconcile", ledgers_b)))
+                        cf_floor_a = max(cf_floor_a, int(cf_rec.get("cf_account_class_a", 0)) + cf_growth_a)
+                        cf_floor_b = max(cf_floor_b, int(cf_rec.get("cf_account_class_b", 0)) + cf_growth_b)
+                        state["cf_last_valid_floor"] = {
+                            "month": cur_month, "a": cf_floor_a, "b": cf_floor_b, "storage_bytes": used_storage,
+                            "reconciled_ts": cf_rec.get("reconciled_ts"),
+                        }
+            except Exception:
+                pass
+        used = max(used, cf_floor_a)
+        used_b = max(used_b, cf_floor_b)
+        state["budget_used_storage_bytes"] = used_storage
+        state["budget_storage_limit_bytes"] = 10_000_000_000
+        # ZeroFS orphan sweep: ~256 Class A LIST per volume per day if the volume is
+        # mounted across a sweep or remounted after an interrupted sweep.
+        # Reserve the rest of this month so the cadence backs off before the sweep bill lands.
+        import calendar, datetime as _dt
+        today = _dt.datetime.now(_dt.timezone.utc).date()
+        days_left = calendar.monthrange(today.year, today.month)[1] - today.day + 1
+        gc_reserve = len(datasets) * 256 * days_left
+        used = used + gc_reserve
+        state["budget_gc_reserve_class_a"] = gc_reserve
+        state["last_budget_check"] = now
+        state["budget_used_class_a"] = used
+        state["budget_used_class_b"] = used_b
+        state["budget_breakdown"] = {"prod_fleet_a": state.get("fleet_class_a"), "prod_fleet_b": state.get("fleet_class_b"),
+                                     "local_growth_a": growth_a, "local_growth_b": growth_b,
+                                     "other_local_a": other_a, "other_local_b": other_b,
+                                     "gc_reserve_a": gc_reserve}
+        save_state(state_path, state)
+        interval, tier = budget_policy(used, args.min_sync_interval_secs, args.abort_class_a, args.hard_class_a,
+                                       used_b, args.soft_class_b, args.hard_class_b)
+        if state.get("budget_corrupt_ledger"):
+            state["budget_tier"] = "corrupt_usage_ledger"
+            state["budget_effective_interval_secs"] = None
+            return False, int(state.get("budget_used_class_a") or 0)
+        if state.get("budget_usage_error") and not state.get("fleet_class_a") and not state.get("last_aggregate_check"):
+            # Fail closed: no successful usage reading yet, do not assume budget is free.
+            state["budget_tier"] = "usage_unknown"
+            state["budget_effective_interval_secs"] = None
+            return False, used
+        if used_storage >= args.hard_storage_bytes:
+            state["budget_tier"] = "paused_storage_hard_limit"
+            state["budget_effective_interval_secs"] = None
+            return False, used
+        if used_storage >= args.soft_storage_bytes and interval is not None:
+            interval = max(interval, 1800)
+            if tier == "normal":
+                tier = "storage_soft_backoff"
+        state["budget_tier"] = tier
+        state["budget_effective_interval_secs"] = interval
+        save_state(state_path, state)
+        return interval is not None, used
+
+    def _recent_sync_count(ds_id: str, now_ts: float, window_s: float = 3600.0) -> int:
+        hist = state["datasets"].get(ds_id, {}).get("recent_sync_ts") or []
+        return sum(1 for t in hist if (now_ts - float(t)) <= window_s)
+
+    def _evict_key(ds_id: str, now_ts: float) -> Tuple[int, int, float]:
+        # Priority-aware LFU-weighted LRU: keep warm priority datasets & hot bots ahead of cold one-off syncs.
+        is_prio = 1 if ds_id in priority_ids else 0
+        return (is_prio, _recent_sync_count(ds_id, now_ts, 3600.0), float(state["datasets"].get(ds_id, {}).get("last_sync_ts", 0.0)))
+
+    def active_mounts_map() -> Dict[str, float]:
+        return {k: max(float(v.get("last_sync_ts") or 0.0), float(v.get("last_mount_ts") or 0.0)) for k, v in state["datasets"].items() if v.get("mounted")}
+
+    def adaptive_min_interval(ds: Dict[str, Any], base_eff: int, now_ts: float) -> int:
+        # Count distinct active datasets in last 30 min; when > max_hot_mounts, stretch interval smoothly
+        # so 3+ active bots degrade gracefully instead of thrashing cold mounts every 5 min.
+        active_30m = sum(1 for k in state["datasets"] if _recent_sync_count(k, now_ts, 1800.0) > 0)
+        eff = base_eff
+        if active_30m > args.max_hot_mounts and args.max_hot_mounts > 0:
+            eff = max(base_eff, min(1800, int(base_eff * active_30m / args.max_hot_mounts)))
+        # Large datasets (>=10k files, e.g. a dataset with 50k files) get a 900s floor to avoid heavy cold cycles.
+        if int(ds.get("total_files") or 0) >= 10000:
+            eff = max(eff, 900)
+        return eff
+
+    def unmount_ds(ds_id: str) -> bool:
+        # Never pass --force: a failed flush must leave the volume mounted so data is not dropped.
+        urc, ujson = run_json_cmd([args.grailctl, "unmount", "--config", args.config, "--dataset", ds_id, "--json"], env=env, timeout=60)
+        reason = str(ujson.get("reason") or ujson.get("error") or "")
+        if urc == 5 and "unmount_flush_failed" in reason:
+            log_event(log_path, {"event": "unmount_flush_failed", "dataset": ds_id, "rc": urc, "retry": True})
+            state["datasets"].setdefault(ds_id, {})["unmount_flush_unconfirmed"] = True
+            state["datasets"].setdefault(ds_id, {})["mounted"] = True
+            return False
+        if urc != 0 or ujson.get("flushed") is False:
+            log_event(log_path, {"event": "unmount_flush_unconfirmed", "dataset": ds_id, "rc": urc, "flushed": ujson.get("flushed"), "reason": reason[:120]})
+            state["datasets"].setdefault(ds_id, {})["unmount_flush_unconfirmed"] = True
+            if urc != 0:
+                # Unmount did not complete; keep it counted as mounted and retry later.
+                state["datasets"].setdefault(ds_id, {})["mounted"] = True
+                return False
+        else:
+            state["datasets"].setdefault(ds_id, {}).pop("unmount_flush_unconfirmed", None)
+        state["datasets"].setdefault(ds_id, {})["mounted"] = False
+        return True
+
+    def sync_one(ds: Dict[str, Any], now: float) -> Dict[str, Any]:
+        ds_id = ds["dataset_id"]
+        ds_st = state["datasets"].setdefault(ds_id, {})
+        if ds_st.get("paused_reason"):
+            return {"dataset_id": ds_id, "action": "skipped_paused", "reason": ds_st["paused_reason"]}
+        if now < float(ds_st.get("next_retry_ts", 0) or 0):
+            return {"dataset_id": ds_id, "action": "backoff", "next_retry_ts": ds_st.get("next_retry_ts")}
+
+        # Standby epoch-move guard BEFORE any mount or write
+        safe, reason, st_json = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+        if not safe and ds_st.get("resume_accept_epoch") and (reason.startswith("epoch_moved_externally") or (reason.startswith("standby_took_over") and st_json.get("r2_owner") == host_id)):
+            safe = True
+        if ds_st.get("resume_accept_epoch") and safe and st_json.get("r2_owner") in (None, host_id):
+            ds_st["known_epoch"] = st_json.get("r2_epoch")
+            ds_st.pop("resume_accept_epoch", None)
+        if not safe:
+            if st_json.get("_transient"):
+                f = int(ds_st.get("failures", 0)) + 1
+                ds_st["failures"] = f
+                ds_st["next_retry_ts"] = now + min(1800, 60 * (2 ** min(5, f - 1)))
+                ds_st["last_transient_error"] = reason
+                save_state(state_path, state)
+                log_event(log_path, {"event": "transient_status_error", "dataset": ds_id, "reason": reason, "retry_in_s": ds_st["next_retry_ts"] - now})
+                return {"dataset_id": ds_id, "action": "skipped_transient", "reason": reason}
+            ds_st["paused_reason"] = reason
+            ds_st["paused_at"] = int(now)
+            ds_st["mounted"] = False
+            save_state(state_path, state)
+            return {"dataset_id": ds_id, "action": "paused_epoch_guard", "reason": reason}
+
+        # Promote only if not currently mounted locally
+        if not st_json.get("mounted"):
+            hot = active_mounts_map()
+            blocked_lru = set()
+            while len(hot) >= args.max_hot_mounts:
+                candidates = {k: v for k, v in hot.items() if k not in blocked_lru}
+                if not candidates:
+                    _note_failure(ds_st, time.time())
+                    save_state(state_path, state)
+                    log_event(log_path, {"event": "hot_mount_eviction_blocked", "dataset": ds_id, "stuck_mounts": sorted(blocked_lru)})
+                    return {"dataset_id": ds_id, "action": "deferred_hot_mount_full", "stuck_mounts": sorted(blocked_lru)}
+                lru = min(candidates, key=lambda k: _evict_key(k, now))
+                if unmount_ds(lru):
+                    hot.pop(lru, None)
+                else:
+                    blocked_lru.add(lru)
+            # Close the TOCTOU window: only promote if the epoch is still the one we checked.
+            exp = st_json.get("r2_epoch")
+            if exp is None:
+                # New dataset with no owner.json: engine creates epoch 1 when expect-epoch is 0.
+                exp = 0
+            exp_args = ["--expect-epoch", str(int(exp))]
+            if args.promote_profile != "default":
+                exp_args += ["--profile", args.promote_profile]
+            if args.cheap_flags:
+                exp_args += ["--reuse-if-owner"]
+            prc, pjson = run_json_cmd([args.grailctl, "promote", "--config", args.config, "--dataset", ds_id, *exp_args, "--json"], env=env, timeout=120)
+            if prc == 7 and hot:
+                lru = min(hot, key=lambda k: _evict_key(k, now))
+                unmount_ds(lru)
+                prc, pjson = run_json_cmd([args.grailctl, "promote", "--config", args.config, "--dataset", ds_id, *exp_args, "--json"], env=env, timeout=120)
+            if prc == 4:
+                ds_st["paused_reason"] = f"epoch_moved_during_promote:expected={exp}"
+                ds_st["paused_at"] = int(now)
+                ds_st["mounted"] = False
+                save_state(state_path, state)
+                log_event(log_path, {"event": "paused_epoch_guard", "dataset": ds_id, "reason": ds_st["paused_reason"]})
+                return {"dataset_id": ds_id, "action": "paused_epoch_guard", "reason": ds_st["paused_reason"]}
+            if prc != 0:
+                reason = str(pjson.get("reason") or pjson.get("error") or "")
+                _note_failure(ds_st, now)
+                ds_st["mounted"] = False
+                save_state(state_path, state)
+                event = "promote_failed"
+                if prc == 5 and ("owner_check_failed" in reason or "ro_password_check_failed" in reason):
+                    event = "promote_transient_retry"
+                log_event(log_path, {"event": event, "dataset": ds_id, "rc": prc, "reason": reason[:160]})
+                return {"dataset_id": ds_id, "action": event, "rc": prc, "error": reason[:160]}
+            ds_st["known_epoch"] = pjson.get("epoch")
+            ds_st["mounted"] = True
+            ds_st["last_mount_ts"] = now
+        else:
+            if st_json.get("r2_epoch") is not None:
+                ds_st["known_epoch"] = st_json.get("r2_epoch")
+            ds_st["mounted"] = True
+
+        # Fingerprint BEFORE export: changes made during export stay dirty for the next cycle.
+        fp_before = dataset_fingerprint(ds, filter_rules)
+
+        # Periodic cheap hash scrub (0 extra mounts; checks up to --scrub-hash-max unchanged files once per --scrub-interval-secs)
+        scrub_args: List[str] = []
+        did_scrub = False
+        if args.scrub_interval_secs > 0 and args.scrub_hash_max > 0:
+            last_scrub = float(ds_st.get("last_scrub_ts") or 0.0)
+            if (now - last_scrub) >= args.scrub_interval_secs:
+                scrub_args = ["--scrub-hash-max", str(args.scrub_hash_max)]
+                did_scrub = True
+
+        # Incremental export + single flush after pointer
+        flush_cmd = f"{args.grailctl} flush --config {args.config} --dataset {{dataset}} --json" + (" --skip-owner-update" if args.cheap_flags else "")
+        erc, ejson = run_json_cmd([
+            sys.executable, args.migrate_script, "export",
+            "--manifest", args.manifest,
+            "--target-root", args.target_root,
+            "--dataset", ds_id,
+            "--flush-cmd", flush_cmd,
+            *scrub_args,
+        ], env=env, timeout=300)
+        if erc != 0:
+            err = str(ejson.get("error") or "")
+            # rc=6 not_mounted from a stale writer's flush means the writer was already
+            # removed after fencing. Never treat it as success; pause like rc=4.
+            stale_not_mounted = "flush_barrier_failed_rc=6" in err and "not_mounted" in err
+            if "fenced_after_flush" in err or "flush_barrier_failed_rc=4" in err or stale_not_mounted:
+                ds_st["paused_reason"] = "fenced_after_flush" if not stale_not_mounted else "fenced_after_flush:not_mounted_rc6"
+                ds_st["paused_at"] = int(now)
+                ds_st["mounted"] = False
+                save_state(state_path, state)
+                log_event(log_path, {"event": "paused_fenced_after_flush", "dataset": ds_id, "rc": erc})
+                return {"dataset_id": ds_id, "action": "paused_fenced_after_flush", "rc": erc}
+            _note_failure(ds_st, now)
+            save_state(state_path, state)
+            log_event(log_path, {"event": "export_failed", "dataset": ds_id, "rc": erc})
+            return {"dataset_id": ds_id, "action": "export_failed", "rc": erc, "error": ejson.get("error")}
+
+        ds_st["failures"] = 0
+        ds_st.pop("next_retry_ts", None)
+        ds_st["last_sync_ts"] = now
+        hist = [t for t in (ds_st.get("recent_sync_ts") or []) if (now - float(t)) <= 3600.0]
+        hist.append(now)
+        ds_st["recent_sync_ts"] = hist[-30:]
+        ds_st["last_fp"] = fp_before
+        ds_st["last_sync_files_copied"] = ejson.get("files_copied", 0)
+        if did_scrub:
+            ds_st["last_scrub_ts"] = now
+            ds_st["last_scrub_ok"] = ejson.get("files_scrubbed_ok", 0)
+            ds_st["last_scrub_repaired"] = ejson.get("files_scrub_repaired", 0)
+        log_event(log_path, {"event": "synced", "dataset": ds_id, "files_copied": ejson.get("files_copied", 0), "files_skipped": ejson.get("files_unchanged_skipped", 0), "scrubbed_ok": ejson.get("files_scrubbed_ok", 0) if did_scrub else 0, "scrub_repaired": ejson.get("files_scrub_repaired", 0) if did_scrub else 0, "epoch": ds_st.get("known_epoch"), "budget_tier": state.get("budget_tier")})
+        ds_st.pop("first_dirty_ts", None)
+        ds_st.pop("last_dirty_ts", None)
+        ds_st.pop("pending_fp", None)
+        save_state(state_path, state)
+        return {
+            "dataset_id": ds_id,
+            "action": "synced",
+            "files_copied": ejson.get("files_copied", 0),
+            "files_skipped": ejson.get("files_unchanged_skipped", 0),
+            "known_epoch": ds_st.get("known_epoch"),
+        }
+
+    if args.mode == "once":
+        now = time.time()
+        ok_bud, used_a = check_budget_ok(now)
+        results = []
+        if not ok_bud:
+            print(json.dumps({"ok": False, "error": "budget_abort_threshold_reached", "fleet_class_a": used_a, "abort_class_a": args.abort_class_a}, indent=2))
+            return 7
+        pc = priority_cadence()
+        for ds in datasets:
+            ds_id = ds["dataset_id"]
+            ds_st = state["datasets"].setdefault(ds_id, {})
+            if ds_id in priority_ids and pc.get("status") == "paused":
+                results.append({"dataset_id": ds_id, "action": "skipped_priority_cadence_paused", "reason": pc.get("reason")})
+                log_event(log_path, {"event": "priority_cadence_paused", "dataset": ds_id, "reason": pc.get("reason")})
+                continue
+            fp = dataset_fingerprint(ds, filter_rules)
+            if ds_st.get("last_sync_ts") and ds_st.get("last_fp") == fp and not ds_st.get("paused_reason"):
+                # Still run read-only epoch guard when explicitly checking in once mode?
+                # If mounted locally or checking standby safety, verify epoch didn't move:
+                safe, reason, _ = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+                if not safe:
+                    ds_st["paused_reason"] = reason
+                    ds_st["mounted"] = False
+                    save_state(state_path, state)
+                    results.append({"dataset_id": ds_id, "action": "paused_epoch_guard", "reason": reason})
+                else:
+                    results.append({"dataset_id": ds_id, "action": "unchanged_precheck_skip"})
+                continue
+            results.append(sync_one(ds, now))
+        save_state(state_path, state)
+        once_ok = all(r.get("action") in ("synced", "unchanged_precheck_skip", "skipped_paused", "backoff", "skipped_priority_cadence_paused") for r in results)
+        print(json.dumps({"ok": once_ok, "mode": "once", "host_id": host_id, "fleet_class_a": used_a, "results": results}, ensure_ascii=False, indent=2))
+        return 0 if once_ok else 1
+
+    # Reconcile actual FUSE mounts on startup (covers kill -9 crash recovery)
+    def reconcile_mounts() -> None:
+        live_mounts = set()
+        target_prefix = os.path.realpath(args.target_root).rstrip("/") + "/"
+        try:
+            with open("/proc/self/mountinfo", "r", encoding="utf-8") as mf_f:
+                for line in mf_f:
+                    parts = line.strip().split(" - ")
+                    if len(parts) != 2:
+                        continue
+                    left, right = parts[0].split(), parts[1].split()
+                    if len(left) >= 5 and right and (right[0].startswith("fuse") or "zerofs" in right[0].lower()):
+                        mp = left[4].replace("\\040", " ")
+                        if mp.startswith(target_prefix):
+                            live_mounts.add(mp[len(target_prefix):].split("/", 1)[0])
+        except OSError:
+            pass
+        for ds in datasets:
+            ds_id = ds["dataset_id"]
+            ds_st = state["datasets"].setdefault(ds_id, {})
+            ds_st["mounted"] = ds_id in live_mounts
+
+    # Continuous watch mode with debounce + max_dirty_age_secs
+    reconcile_mounts()
+    for ds in datasets:
+        ds_id = ds["dataset_id"]
+        ds_st = state["datasets"].setdefault(ds_id, {})
+        if ds_st.get("last_sync_ts"):
+            ds_st.setdefault("last_fp", dataset_fingerprint(ds, filter_rules))
+    state["heartbeat_ts"] = time.time()
+    save_state(state_path, state)
+
+    resume_req_path = state_path.parent / "resume-requests.json"
+    while True:
+        now = time.time()
+        state["heartbeat_ts"] = now
+        # Process live resume requests written by keelstate-sync-daemon.sh resume <dataset>
+        if resume_req_path.exists():
+            try:
+                reqs = json.loads(resume_req_path.read_text(encoding="utf-8"))
+                resume_req_path.unlink(missing_ok=True)
+                if isinstance(reqs, list):
+                    for r_ds in reqs:
+                        if r_ds in state["datasets"]:
+                            state["datasets"][r_ds].pop("paused_reason", None)
+                            state["datasets"][r_ds]["resume_accept_epoch"] = True
+                            state["datasets"][r_ds].pop("next_retry_ts", None)
+                            state["datasets"][r_ds]["failures"] = 0
+                            log_event(log_path, {"event": "resumed_by_operator", "dataset": r_ds})
+                    save_state(state_path, state)
+            except Exception:
+                pass
+        ok_bud, used_a = check_budget_ok(now)
+        eff_interval = state.get("budget_effective_interval_secs") or args.min_sync_interval_secs
+        pc = priority_cadence()
+        if state.get("budget_tier") != state.get("budget_tier_logged"):
+            state["budget_tier_logged"] = state.get("budget_tier")
+            log_event(log_path, {"event": "budget_tier", "tier": state.get("budget_tier"), "used_class_a": used_a, "interval_secs": eff_interval})
+        if ok_bud:
+            for ds in datasets:
+                ds_id = ds["dataset_id"]
+                ds_st = state["datasets"].setdefault(ds_id, {})
+                if ds_st.get("paused_reason"):
+                    continue
+                fp = dataset_fingerprint(ds, filter_rules)
+                if fp != ds_st.get("last_fp"):
+                    if not ds_st.get("first_dirty_ts"):
+                        ds_st["first_dirty_ts"] = now
+                    # Debounce measures quiet time since the last observed change,
+                    # not since the last poll.
+                    if ds_st.get("pending_fp") != fp:
+                        ds_st["last_dirty_ts"] = now
+                        ds_st["pending_fp"] = fp
+                else:
+                    ds_st.pop("first_dirty_ts", None)
+                    ds_st.pop("last_dirty_ts", None)
+                    ds_st.pop("pending_fp", None)
+
+                first_d = ds_st.get("first_dirty_ts")
+                last_d = ds_st.get("last_dirty_ts")
+                last_sync = ds_st.get("last_sync_ts", 0.0)
+                ds_eff_interval = adaptive_min_interval(ds, eff_interval, now)
+                ds_debounce = args.debounce_secs
+                ds_max_dirty = args.max_dirty_age_secs
+                if (
+                    ds_id in priority_ids
+                    and state.get("budget_tier") == "normal"
+                    and ds_st.get("mounted")
+                    and int(ds.get("total_files") if ds.get("total_files") is not None else 999999) < 5000
+                ):
+                    if pc.get("status") == "paused":
+                        continue
+                    ds_eff_interval = min(ds_eff_interval, int(pc.get("interval_secs") or PRIORITY_FALLBACK_INTERVAL_SECS))
+                    ds_debounce = min(ds_debounce, int(pc.get("debounce_secs") or PRIORITY_FALLBACK_DEBOUNCE_SECS))
+                    ds_max_dirty = min(ds_max_dirty, int(pc.get("max_dirty_age_secs") or PRIORITY_FALLBACK_MAX_DIRTY_AGE_SECS))
+                if first_d and (now - last_sync) >= ds_eff_interval:
+                    debounced = (now - (last_d if last_d is not None else first_d)) >= ds_debounce
+                    max_aged = (now - first_d) >= ds_max_dirty
+                    if debounced or max_aged:
+                        cur_now = time.time()
+                        state["heartbeat_ts"] = cur_now
+                        save_state(state_path, state)
+                        sync_one(ds, cur_now)
+                        state["heartbeat_ts"] = time.time()
+
+        # Idle unmount to cap Class B background polls (~96 Class B/min per warm mount).
+        # Under budget pressure, unmount idle volumes sooner.
+        # Keep the configured idle window. Shortening it under budget pressure
+        # increases cold remounts, and each remount can restart a 256-LIST GC sweep.
+        idle_limit = args.idle_unmount_secs
+        now = time.time()
+        state["heartbeat_ts"] = now
+        for ds_id, last_ts in list(active_mounts_map().items()):
+            if (now - last_ts) >= idle_limit:
+                if unmount_ds(ds_id):
+                    log_event(log_path, {"event": "idle_unmount", "dataset": ds_id})
+        # Hard cap on warm mounts (covers mounts left over from an earlier run with a larger cap).
+        hot = active_mounts_map()
+        while len(hot) > args.max_hot_mounts:
+            lru = min(hot, key=lambda k: _evict_key(k, now))
+            ok_u = unmount_ds(lru)
+            hot.pop(lru, None)
+            if ok_u:
+                log_event(log_path, {"event": "hot_cap_unmount", "dataset": lru})
+        save_state(state_path, state)
+        time.sleep(args.poll_secs)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

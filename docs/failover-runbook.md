@@ -1,0 +1,90 @@
+# Failover runbook
+
+This runbook describes failover with `keelstate` alone. Commands print JSON when given `--json`. Never print credentials.
+
+## Before you start
+
+- Every host has the same bucket, prefix and dataset password, and a unique `host_id` in its config.
+- Standby hosts use the `default` sync profile.
+- Know which mode the dataset uses:
+  - **Replication mode:** agents write to local folders on the primary; the dataset in the bucket is a copy.
+  - **Direct-mount mode:** agents write to the mounted volume.
+
+## Check status
+
+```bash
+keelstate status --config keelstate.json --dataset <dataset> --json
+```
+
+Look at `r2_owner`, `r2_epoch`, `mounted` and `fenced`.
+
+## Planned failover (primary reachable)
+
+1. On the primary, stop the agent that uses `<dataset>` so it does not keep writing.
+2. On the primary, flush and unmount:
+   ```bash
+   keelstate flush   --config keelstate.json --dataset <dataset> --json
+   keelstate unmount --config keelstate.json --dataset <dataset> --json
+   ```
+3. On the standby, take over with the expected epoch (the epoch you saw in `status`):
+   ```bash
+   keelstate promote --config standby.json --dataset <dataset> --profile default --expect-epoch <epoch> --json
+   ```
+4. Verify the data: compare file checksums with the receipt written by the replication daemon, and run `PRAGMA integrity_check` on every SQLite database.
+5. Start the agent on the standby, pointing it at the reported `data_path` (direct-mount mode) or at a restored copy of it (replication mode).
+
+Reference measurement: takeover of a shared dataset on a standby host took 18.6 s including full verification of 2,143 files and 1 SQLite database; the volume was ready after 6.3 s.
+
+## Emergency failover (primary unreachable)
+
+1. Make sure the primary is really down or isolated. Fencing stops the old host from publishing writes, but it does not stop the agent process on the old host.
+2. On the standby:
+   ```bash
+   keelstate promote --config standby.json --dataset <dataset> --profile default --json
+   ```
+3. Verify as above. In replication mode, changes made on the primary after its last successful sync (usually up to a few minutes) are not in the replica.
+4. If the old primary comes back, its next `flush` is rejected (`rc=4`, or `rc=6` if its ZeroFS process was already stopped). Its replication daemon pauses that dataset instead of overwriting the standby's data.
+
+## Failback
+
+1. On the standby, stop the agent, then flush and unmount cleanly:
+   ```bash
+   keelstate flush   --config standby.json --dataset <dataset> --json
+   keelstate unmount --config standby.json --dataset <dataset> --json
+   ```
+   If unmount reports `unmount_flush_failed`, ZeroFS stays running so unflushed data is preserved. Restore storage connectivity and retry `keelstate unmount`. Do not kill ZeroFS or force-unmount FUSE, or data can be lost.
+2. On the primary, take the dataset back:
+   ```bash
+   keelstate promote --config keelstate.json --dataset <dataset> --json
+   ```
+3. In replication mode, copy the standby's changes into a separate staging directory first, review the diff against the live local folders, and only then merge. Never let the replication daemon resume before this review, or it may overwrite the standby's changes with older local files.
+4. Resume replication for the dataset.
+
+Reference measurement: failback took 3.9 s, plus 11.3 s to pull the copy back to the primary.
+
+## After a host restart or replacement
+
+```bash
+keelstate reconcile --config keelstate.json --autostart --json
+```
+
+`reconcile` remounts only datasets where the bucket still names this host as owner and the epoch matches. Datasets taken over by another host are reported, not stolen. If a replication daemon reports `epoch_moved_externally` for a dataset whose owner is still this host, check `status`; if the owner is this host, resume the dataset.
+
+A replaced machine may lose background services. Check that the replication daemon and any watcher are running after a restart; in the reference deployment the daemon stayed down for about 10 minutes after a platform replacement until it was restarted by hand.
+
+## Exit codes
+
+| Code | Meaning | What to do |
+|---|---|---|
+| 0 | Success | |
+| 2 | Invalid configuration, or sync profile mismatch | Fix the config; to change profile, unmount and promote again |
+| 3 | Missing or rejected credentials, invalid ZeroFS password, FUSE or sudo unavailable, ZeroFS missing, CAS probe failed | Fix the environment or credentials; `preflight` checks most prerequisites |
+| 4 | Fenced: another host owns the dataset, or the epoch moved | Do not retry by force. Check `status`. Treat the local copy as stale |
+| 5 | Flush failed or timed out, transient S3 or owner-check error, corrupt usage ledger | Retry transient errors with backoff. For `corrupt_usage_ledger`, inspect and repair `r2_usage.json` first. On `unmount_flush_failed`, do not kill ZeroFS or force-unmount FUSE |
+| 6 | Not mounted, missing runtime config, or mount failed | Check the mount. From a stale writer, treat `rc=6` like `rc=4` |
+| 7 | Mount limit or memory limit, or budget hard limit reached | Unmount an idle dataset or wait for the budget window |
+
+## Safety rules
+
+- Never kill ZeroFS or force-unmount FUSE after `unmount_flush_failed`; retry `keelstate unmount` once storage is reachable.
+- Never resume replication on the primary after a standby wrote to the dataset until the standby's changes have been pulled back and reviewed.

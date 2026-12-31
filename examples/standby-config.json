@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "host_id": "host-b",
+  "registry_dir": "/var/lib/keelstate/state",
+  "runtime_dir": "/dev/shm/keelstate-rt",
+  "mount_root": "/mnt/keelstate",
+  "r2": {
+    "endpoint": "https://<ACCOUNT_ID>.r2.cloudflarestorage.com",
+    "bucket": "<BUCKET>",
+    "prefix": "keelstate/v1",
+    "region": "auto"
+  }
+}

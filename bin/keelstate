@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""keelstate — Keelstate command-line interface.
+
+Thin front end for the coordinator: `keelstate <command> ...` runs `grailctl <command> ...`
+with the same arguments, JSON output and exit codes. `grailctl` remains available as a
+compatibility alias.
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TARGET = os.path.join(HERE, "grailctl")
+
+if __name__ == "__main__":
+    os.execv(sys.executable, [sys.executable, TARGET] + sys.argv[1:])

@@ -1,0 +1,29 @@
+{
+  "timestamp_utc": "2026-12-31T01:08:30Z",
+  "git_head_at_run": "95c5410",
+  "note": "Engine/binary identical to 8095d15 and 3102e9a (later commits only add tests/reports). Report reconstructed from stdout logs because the script hung in cleanup rmtree on a leftover FUSE mount and never wrote its JSON.",
+  "bucket": "<CANARY_BUCKET>",
+  "passive_idle_stale_writer_30s_poll": [
+    {
+      "run": 1,
+      "b_flushed_after_takeover_start_s": 25.42,
+      "last_stale_read_ok_s": 25.42,
+      "first_stale_read_fail_s": 26.58,
+      "srv_log_fence_s": 26.58,
+      "error": "Errno 103 Software caused connection abort"
+    },
+    {
+      "run": 2,
+      "b_promoted_s": 8.02,
+      "b_flushed_s": 9.85,
+      "last_stale_read_ok_s": 25.01,
+      "first_stale_read_fail_s": 25.51,
+      "srv_log_fence_s": 25.51,
+      "error": "Errno 103 Software caused connection abort"
+    }
+  ],
+  "active_patched_then_stock_takeover_flush_rc": 4,
+  "active_patched_then_stock_reason": "fenced",
+  "reverse_stock_then_patched_takeover": "flush rc=6 not_mounted: stock writer (5 s manifest poll) had already been unmounted by its watchdog before the flush; stale write was not served, but rc=4 was not observed in this rerun",
+  "cleanup": "both fence prefixes deleted (32 and 79 objects); canary prefix grail/drill-cost2- listed empty afterwards"
+}

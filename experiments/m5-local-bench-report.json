@@ -1,0 +1,160 @@
+{
+  "timestamp_utc": "2026-12-30T20:09:05Z",
+  "cold_20": {
+    "n": 20,
+    "proxy_class_a": {
+      "min": 29,
+      "median": 30.0,
+      "p95": 31.0,
+      "max": 31
+    },
+    "proxy_class_b": {
+      "min": 66,
+      "median": 99.5,
+      "p95": 125.2,
+      "max": 128
+    },
+    "ledger_class_a": {
+      "min": 32,
+      "median": 32.0,
+      "p95": 33.0,
+      "max": 34
+    },
+    "ledger_class_b": {
+      "min": 109,
+      "median": 111.5,
+      "p95": 118.0,
+      "max": 119
+    },
+    "err_class_a": {
+      "min": 2,
+      "median": 2.0,
+      "p95": 3.1,
+      "max": 5
+    },
+    "err_class_b": {
+      "min": -9,
+      "median": 11.5,
+      "p95": 38.4,
+      "max": 46
+    },
+    "undercount_count_a": 0
+  },
+  "warm_20": {
+    "n": 20,
+    "proxy_class_a": {
+      "min": 4,
+      "median": 4.0,
+      "p95": 7.2,
+      "max": 10
+    },
+    "proxy_class_b": {
+      "min": 5,
+      "median": 5.0,
+      "p95": 26.4,
+      "max": 53
+    },
+    "ledger_class_a": {
+      "min": 4,
+      "median": 4.0,
+      "p95": 8.1,
+      "max": 10
+    },
+    "ledger_class_b": {
+      "min": 4,
+      "median": 5.0,
+      "p95": 27.1,
+      "max": 48
+    },
+    "err_class_a": {
+      "min": -2,
+      "median": 0.0,
+      "p95": 0.2,
+      "max": 3
+    },
+    "err_class_b": {
+      "min": -7,
+      "median": 0.0,
+      "p95": 7.1,
+      "max": 9
+    },
+    "undercount_count_a": 2
+  },
+  "baseline_6e4b2f5_3": {
+    "summary": {
+      "n": 3,
+      "proxy_class_a": {
+        "min": 64,
+        "median": 64,
+        "p95": 64.9,
+        "max": 65
+      },
+      "proxy_class_b": {
+        "min": 148,
+        "median": 169,
+        "p95": 188.8,
+        "max": 191
+      },
+      "ledger_class_a": {
+        "min": 56,
+        "median": 56,
+        "p95": 56.9,
+        "max": 57
+      },
+      "ledger_class_b": {
+        "min": 116,
+        "median": 117,
+        "p95": 120.6,
+        "max": 121
+      },
+      "err_class_a": {
+        "min": -8,
+        "median": -8,
+        "p95": -8.0,
+        "max": -8
+      },
+      "err_class_b": {
+        "min": -75,
+        "median": -52,
+        "p95": -29.5,
+        "max": -27
+      },
+      "undercount_count_a": 3
+    },
+    "rows": [
+      {
+        "i": 0,
+        "proxy_a": 65,
+        "proxy_b": 148,
+        "ledger_a": 57,
+        "ledger_b": 121,
+        "err_a": -8,
+        "err_b": -27,
+        "unmount_proxy_a": 1,
+        "unmount_ledger_a": 1
+      },
+      {
+        "i": 1,
+        "proxy_a": 64,
+        "proxy_b": 169,
+        "ledger_a": 56,
+        "ledger_b": 117,
+        "err_a": -8,
+        "err_b": -52,
+        "unmount_proxy_a": 1,
+        "unmount_ledger_a": 3
+      },
+      {
+        "i": 2,
+        "proxy_a": 64,
+        "proxy_b": 191,
+        "ledger_a": 56,
+        "ledger_b": 116,
+        "err_a": -8,
+        "err_b": -75,
+        "unmount_proxy_a": 1,
+        "unmount_ledger_a": 1
+      }
+    ]
+  }
+}

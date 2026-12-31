@@ -1,0 +1,18 @@
+{
+  "stock": {
+    "mount1_seg_lists": 256,
+    "mount2_manifests_before": 8,
+    "mount2_manifests_after": 5,
+    "mount2_manifests_deleted": 3,
+    "mount2_seg_lists": 0,
+    "mount2_gc_list_count": 6
+  },
+  "patched": {
+    "mount1_seg_lists": 1,
+    "mount2_manifests_before": 8,
+    "mount2_manifests_after": 3,
+    "mount2_manifests_deleted": 5,
+    "mount2_seg_lists": 0,
+    "mount2_gc_list_count": 6
+  }
+}

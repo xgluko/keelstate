@@ -1,0 +1,2077 @@
+#!/usr/bin/env python3
+"""
+bot-ws — Workspace Manager CLI for ZFS-on-S3 (ZeroFS + hardened lifecycle + R2 metering).
+Zero external dependencies beyond Python 3.11+ stdlib.
+"""
+import argparse
+import fcntl
+import re
+import json
+import secrets
+import os
+import shutil
+import subprocess
+import sys
+import pty
+import select
+import tempfile
+import threading
+from typing import Optional
+import time
+import tomllib
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+LIB_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "lib"))
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+
+import signal
+import bot_ws_lib as lib
+import r2_usage
+import s3_epoch
+
+
+def ws_dir(cfg: dict, workspace: str) -> str:
+    return os.path.join(cfg["state_dir"], "workspaces", workspace)
+
+
+def ws_runtime_dir(cfg: dict, workspace: str) -> str:
+    return os.path.join(cfg["runtime_dir"], "workspaces", workspace)
+
+
+def cp_dir(cfg: dict, workspace: str, checkpoint: str) -> str:
+    return os.path.join(cfg["state_dir"], "checkpoints", workspace, checkpoint)
+
+
+def br_dir(cfg: dict, workspace: str, branch: str) -> str:
+    return os.path.join(cfg["state_dir"], "branches", workspace, branch)
+
+
+def experimental_branches_allowed() -> bool:
+    return os.environ.get("BOT_WS_ALLOW_EXPERIMENTAL_BRANCHES", "").strip().lower() in ("1", "true", "yes")
+
+
+def out(data: dict, as_json: bool = False) -> None:
+    if as_json:
+        print(json.dumps(data, indent=2))
+    else:
+        for k, v in data.items():
+            if isinstance(v, (dict, list)):
+                print(f"{k}: {json.dumps(v)}")
+            else:
+                print(f"{k}: {v}")
+
+
+def spawn_watchdog(state_json_path: str, log_path: str) -> int:
+    with open(log_path, "a") as wlog:
+        p = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "_watchdog", state_json_path],
+            stdout=wlog,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    return p.pid
+
+
+# ---------------- Subcommands ----------------
+
+class OwnershipBypassError(RuntimeError):
+    """Raised when direct bot-ws mount/handover targets a grailctl-managed S3 dataset."""
+
+
+def cmd_mount(args, cfg: dict, is_handover: bool = False) -> int:
+    lib.require_s3_config(cfg, workspace=args.workspace)
+    bypass = getattr(args, "unsafe_bypass_epoch", False) or (
+        os.environ.get("BOT_WS_ALLOW_DIRECT_MOUNT", "").strip().lower() in ("1", "true", "yes")
+    )
+    if not bypass and cfg.get("s3_endpoint") and cfg.get("s3_url"):
+        try:
+            bkt, base_pref = s3_epoch.parse_s3_url(cfg["s3_url"])
+            cli = s3_epoch.S3Client(
+                endpoint=cfg["s3_endpoint"],
+                bucket=bkt,
+                access_key=cfg["access_key"],
+                secret_key=cfg["secret_key"],
+                region=cfg.get("region") or "auto",
+                timeout=10.0,
+            )
+            store = s3_epoch.EpochStore(cli, base_prefix=base_pref)
+            rec, _ = store.get_owner(args.workspace)
+            if rec is not None:
+                raise OwnershipBypassError(
+                    f"Workspace '{args.workspace}' is managed by grailctl S3 ownership "
+                    f"(owner={rec.get('owner')}, epoch={rec.get('epoch')}). "
+                    f"Use 'grailctl promote' instead (or pass --unsafe-bypass-epoch to override)."
+                )
+        except OwnershipBypassError:
+            raise
+        except s3_epoch.S3EpochError:
+            # If S3 is unreachable or non-epoch bucket, let ZeroFS report the real error
+            pass
+    t0 = time.monotonic()
+    sdir = cfg["state_dir"]
+    wdir = ws_dir(cfg, args.workspace)
+    rdir = ws_runtime_dir(cfg, args.workspace)
+    os.makedirs(wdir, exist_ok=True)
+    lib.ensure_runtime_dir(cfg["runtime_dir"])
+    lib.ensure_runtime_dir(rdir)
+    state_path = os.path.join(wdir, "state.json")
+
+    guard_mode = getattr(args, "guard_mode", "none")
+    if getattr(args, "sudo_mount", False) and guard_mode == "none":
+        guard_mode = "sudo"
+    sudo_mount = (guard_mode == "sudo")
+
+    with lib.workspace_lock(sdir, args.workspace):
+        existing = lib.read_json_safe(state_path)
+        if existing and lib.pid_matches(existing.get("srv_pid"), existing.get("srv_starttime")) and not is_handover:
+            raise RuntimeError(
+                f"Workspace '{args.workspace}' is already mounted (srv_pid={existing.get('srv_pid')}, mnt={existing.get('mnt')}). "
+                f"Use 'bot-ws unmount' or 'bot-ws handover'."
+            )
+
+        public_mnt = os.path.abspath(args.mnt)
+        if guard_mode == "sudo":
+            lib.ensure_guarded_mountpoint_sudo(public_mnt)
+            actual_mnt = public_mnt
+        elif guard_mode == "rootless":
+            actual_mnt = os.path.join(rdir, "mnt")
+            lib.ensure_guarded_mountpoint_rootless(public_mnt, actual_mnt)
+        else:
+            os.makedirs(public_mnt, exist_ok=True)
+            actual_mnt = public_mnt
+
+        if is_handover:
+            cache_dir = args.cache_dir or os.path.join(rdir, f"cache-handover-{int(time.time()*1000)}-{os.getpid()}")
+            if os.path.exists(cache_dir):
+                shutil.rmtree(cache_dir, ignore_errors=True)
+        else:
+            cache_dir = args.cache_dir or os.path.join(rdir, "cache")
+        os.makedirs(cache_dir, exist_ok=True)
+
+        # Secret-bearing config & sockets use per-instance unique names (zero TOCTOU on shared runtime_dir, F-01)
+        inst_tok = secrets.token_hex(4)
+        cfg_path = os.path.join(rdir, f"c-{inst_tok}.toml")
+        sock_9p = os.path.join(rdir, f"9-{inst_tok}.sock")
+        sock_rpc = os.path.join(rdir, f"r-{inst_tok}.sock")
+        srv_log = os.path.join(wdir, "srv.log")
+        mnt_log = os.path.join(wdir, "mnt.log")
+        wd_log = os.path.join(wdir, "watchdog.log")
+        s3_url = lib.workspace_s3_url(cfg, args.workspace)
+        pw = lib.resolve_workspace_password(cfg, args.workspace)
+
+        for lp in (srv_log, mnt_log):
+            if os.path.exists(lp):
+                try:
+                    os.unlink(lp)
+                except OSError:
+                    pass
+
+        lib.write_zerofs_toml(
+            cfg_path=cfg_path,
+            cfg=cfg,
+            s3_url=s3_url,
+            cache_dir=cache_dir,
+            sock_9p=sock_9p,
+            sock_rpc=sock_rpc,
+            flush_secs=args.flush_secs,
+            mem_gb=args.mem_gb,
+            disk_gb=args.disk_gb,
+            reclaim_dead_pct=getattr(args, "reclaim_dead_pct", None),
+            password_override=pw,
+        )
+        # Atomic compatibility symlink zerofs.toml -> c-<tok>.toml (never overwrite a live legacy regular file)
+        _compat_link = os.path.join(rdir, "zerofs.toml")
+        if not (os.path.lexists(_compat_link) and not os.path.islink(_compat_link)):
+            _tmp_link = os.path.join(rdir, f".zerofs.toml.{inst_tok}")
+            try:
+                os.symlink(os.path.basename(cfg_path), _tmp_link)
+                os.replace(_tmp_link, _compat_link)
+            except OSError:
+                try:
+                    os.unlink(_tmp_link)
+                except OSError:
+                    pass
+
+        try:
+            srv_pid, mnt_pid = lib.start_zerofs_pair(
+                zerofs_bin=cfg["zerofs_bin"],
+                cfg_path=cfg_path,
+                sock_9p=sock_9p,
+                sock_rpc=sock_rpc,
+                mnt=actual_mnt,
+                srv_log=srv_log,
+                mnt_log=mnt_log,
+                access=args.access,
+                writeback=(args.writeback.lower() != "false"),
+                sudo_mount=sudo_mount,
+            )
+        except Exception:
+            if os.path.exists(cfg_path):
+                try:
+                    os.unlink(cfg_path)
+                except OSError:
+                    pass
+            raise
+
+        # Ensure a user-owned data/ subdir inside the volume (required for rootless symlink guard and git ownership)
+        data_dir = os.path.join(actual_mnt, "data")
+        if guard_mode in ("sudo", "rootless"):
+            os.makedirs(data_dir, exist_ok=True)
+
+        minfo = lib.get_mount_info(actual_mnt) or {}
+        if minfo and sock_9p and os.path.basename(sock_9p) not in str(minfo.get("source", "")):
+            # Served by another instance's socket: do not adopt or unmount the predecessor's mount.
+            lib.terminate_pid(mnt_pid, timeout=2.0, use_sudo=sudo_mount)
+            lib.terminate_pid(srv_pid, timeout=2.0)
+            raise RuntimeError(
+                f"mountpoint {actual_mnt} is served by another instance ({minfo.get('source')}), not {os.path.basename(sock_9p)}"
+            )
+        mount_id = minfo.get("mount_id")
+        srv_st = lib.read_proc_starttime(srv_pid)
+        mnt_st = lib.read_proc_starttime(mnt_pid)
+
+        state = {
+            "workspace": args.workspace,
+            "mnt": actual_mnt,
+            "public_mnt": public_mnt,
+            "data_path": data_dir if guard_mode in ("sudo", "rootless") else public_mnt,
+            "guard_mode": guard_mode,
+            "sudo_mount": sudo_mount,
+            "mount_id": mount_id,
+            "s3_url": s3_url,
+            "state_dir": sdir,
+            "runtime_dir": rdir,
+            "cache_dir": cache_dir,
+            "cfg_path": cfg_path,
+            "zerofs_bin": cfg["zerofs_bin"],
+            "sock_9p": sock_9p,
+            "sock_rpc": sock_rpc,
+            "runtime_file_inodes": {
+                p: lib.file_dev_ino(p)
+                for p in (sock_9p, sock_rpc, cfg_path)
+            },
+            "srv_log": srv_log,
+            "mnt_log": mnt_log,
+            "srv_pid": srv_pid,
+            "srv_starttime": srv_st,
+            "mnt_pid": mnt_pid,
+            "mnt_starttime": mnt_st,
+            "watchdog_pid": None,
+            "watchdog_starttime": None,
+            "status": "mounted",
+            "desired_mounted": True,
+            "handover": is_handover,
+            "flush_secs": args.flush_secs,
+            "mem_gb": args.mem_gb,
+            "disk_gb": args.disk_gb,
+            "budget_warn": getattr(args, "budget_warn", r2_usage.DEFAULT_CLASS_A_WARN),
+            "budget_hard_limit": getattr(args, "budget_hard_limit", r2_usage.DEFAULT_CLASS_A_HARD_LIMIT),
+            "budget_per_volume_limit": getattr(args, "budget_per_volume_limit", None),
+            "started_at": lib.now_iso(),
+        }
+        lib.write_json_atomic(state_path, state)
+
+        if args.watchdog:
+            wd_pid = spawn_watchdog(state_path, wd_log)
+            state["watchdog_pid"] = wd_pid
+            state["watchdog_starttime"] = lib.read_proc_starttime(wd_pid)
+            lib.write_json_atomic(state_path, state)
+
+    elapsed_s = round(time.monotonic() - t0, 3)
+    res = {
+        "ok": True,
+        "action": "handover" if is_handover else "mount",
+        "workspace": args.workspace,
+        "mnt": public_mnt,
+        "actual_mnt": actual_mnt,
+        "data_path": state["data_path"],
+        "guard_mode": guard_mode,
+        "mount_id": mount_id,
+        "srv_pid": srv_pid,
+        "mnt_pid": mnt_pid,
+        "watchdog_pid": state["watchdog_pid"],
+        "cache_dir": cache_dir,
+        "time_to_ready_s": elapsed_s,
+    }
+    out(res, as_json=args.json)
+    return 0
+
+
+def cmd_unmount(args, cfg: dict) -> int:
+    sdir = cfg["state_dir"]
+    wdir = ws_dir(cfg, args.workspace)
+    state_path = os.path.join(wdir, "state.json")
+
+    with lib.workspace_lock(sdir, args.workspace):
+        state = lib.read_json_safe(state_path)
+        if not state:
+            out({"ok": True, "workspace": args.workspace, "note": "not mounted (no state file)"}, as_json=args.json)
+            return 0
+
+        state["status"] = "unmounting"
+        state["desired_mounted"] = False
+        lib.write_json_atomic(state_path, state)
+
+        if state.get("watchdog_pid"):
+            lib.terminate_pid(state["watchdog_pid"], timeout=2.0, expected_starttime=state.get("watchdog_starttime"))
+
+        flushed = False
+        srv_alive = lib.pid_matches(state.get("srv_pid"), state.get("srv_starttime"))
+        if srv_alive and state.get("cfg_path") and os.path.exists(state["cfg_path"]):
+            try:
+                lib.zerofs_flush(cfg["zerofs_bin"], state["cfg_path"], timeout=20.0)
+                flushed = True
+            except Exception:
+                pass
+
+        mnt = state.get("mnt")
+        sudo_mount = bool(state.get("sudo_mount", False))
+        if mnt:
+            lib.unmount_fuse(mnt, use_sudo=sudo_mount, expected_mount_id=state.get("mount_id"))
+
+        lib.terminate_pid(state.get("mnt_pid"), timeout=5.0, expected_starttime=state.get("mnt_starttime"), use_sudo=sudo_mount)
+        lib.terminate_pid(state.get("srv_pid"), timeout=5.0, expected_starttime=state.get("srv_starttime"))
+
+        _inodes = state.get("runtime_file_inodes") or {}
+        for sp in (state.get("sock_9p"), state.get("sock_rpc"), state.get("cfg_path")):
+            if sp:
+                lib.unlink_if_inode_matches(sp, _inodes.get(sp), allow_if_unknown=False)
+        _cpath = state.get("cfg_path") or ""
+        if _cpath:
+            _clink = os.path.join(os.path.dirname(_cpath), "zerofs.toml")
+            lib.unlink_compat_symlink_if_ours(_clink, os.path.basename(_cpath))
+
+        state["status"] = "unmounted"
+        state["unmounted_at"] = lib.now_iso()
+        lib.write_json_atomic(state_path, state)
+
+    out({"ok": True, "workspace": args.workspace, "flushed": flushed, "mnt": state.get("public_mnt") or mnt}, as_json=args.json)
+    return 0
+
+
+def _ephemeral_cfg_for_workspace(cfg: dict, workspace: str):
+    wdir = ws_dir(cfg, workspace)
+    state = lib.read_json_safe(os.path.join(wdir, "state.json"))
+    if state and state.get("cfg_path") and os.path.exists(state["cfg_path"]):
+        return state["cfg_path"], None
+    lib.require_s3_config(cfg, workspace=workspace)
+    lib.ensure_runtime_dir(cfg["runtime_dir"])
+    td = tempfile.mkdtemp(prefix="bot-ws-cp-", dir=cfg["runtime_dir"])
+    cpath = os.path.join(td, "zerofs.toml")
+    lib.write_zerofs_toml(
+        cfg_path=cpath,
+        cfg=cfg,
+        s3_url=lib.workspace_s3_url(cfg, workspace),
+        cache_dir=os.path.join(td, "cache"),
+        sock_9p=os.path.join(td, "9p.sock"),
+        sock_rpc=os.path.join(td, "rpc.sock"),
+        password_override=lib.resolve_workspace_password(cfg, workspace),
+    )
+    return cpath, td
+
+
+def cmd_checkpoint(args, cfg: dict) -> int:
+    action = args.cp_action
+    if action == "create" and not (getattr(args, "allow_persistent_checkpoint", False) or experimental_branches_allowed()):
+        print(json.dumps({
+            "ok": False,
+            "error": "Persistent checkpoint creation is disabled by default in v1 (pauses ZeroFS GC). Pass --allow-persistent-checkpoint to override."
+        }), file=sys.stderr)
+        return 2
+
+    with lib.workspace_lock(cfg["state_dir"], args.workspace):
+        cpath, td = _ephemeral_cfg_for_workspace(cfg, args.workspace)
+        try:
+            wdir = ws_dir(cfg, args.workspace)
+            state = lib.read_json_safe(os.path.join(wdir, "state.json"))
+            if action == "create":
+                if not args.name:
+                    raise ValueError("checkpoint create requires <name>")
+                if state and lib.pid_matches(state.get("srv_pid"), state.get("srv_starttime")):
+                    lib.zerofs_flush(cfg["zerofs_bin"], cpath, timeout=30.0)
+                cmd = [cfg["zerofs_bin"], "checkpoint", "create", "-c", cpath, args.name]
+            elif action == "list":
+                cmd = [cfg["zerofs_bin"], "checkpoint", "list", "-c", cpath]
+            elif action == "delete":
+                if not args.name:
+                    raise ValueError("checkpoint delete requires <name>")
+                cmd = [cfg["zerofs_bin"], "checkpoint", "delete", "-c", cpath, args.name]
+            else:
+                raise ValueError(f"Unknown checkpoint action: {action}")
+
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                raise RuntimeError(f"zerofs checkpoint {action} failed: {r.stdout.strip()} {r.stderr.strip()}")
+            out({
+                "ok": True,
+                "action": f"checkpoint.{action}",
+                "workspace": args.workspace,
+                "name": args.name,
+                "output": r.stdout.strip(),
+            }, as_json=args.json)
+            return 0
+        finally:
+            if td:
+                shutil.rmtree(td, ignore_errors=True)
+
+
+def _ensure_ro_checkpoint_mounted(cfg: dict, workspace: str, checkpoint: str) -> str:
+    """Mount (or reuse) read-only ZeroFS checkpoint mount; returns mountpoint path."""
+    lib.require_s3_config(cfg)
+    cdir = cp_dir(cfg, workspace, checkpoint)
+    state_path = os.path.join(cdir, "state.json")
+    state = lib.read_json_safe(state_path)
+    if state and lib.pid_alive(state.get("srv_pid")) and lib.is_mounted(state.get("mnt", "")):
+        return state["mnt"]
+
+    os.makedirs(cdir, exist_ok=True)
+    mnt = os.path.join(cdir, "mnt")
+    cache_dir = os.path.join(cdir, "cache")
+    cfg_path = os.path.join(cdir, "zerofs.toml")
+    sock_9p = os.path.join(cdir, "9p.sock")
+    sock_rpc = os.path.join(cdir, "rpc.sock")
+    srv_log = os.path.join(cdir, "srv.log")
+    mnt_log = os.path.join(cdir, "mnt.log")
+
+    lib.write_zerofs_toml(
+        cfg_path=cfg_path,
+        cfg=cfg,
+        s3_url=lib.workspace_s3_url(cfg, workspace),
+        cache_dir=cache_dir,
+        sock_9p=sock_9p,
+        sock_rpc=sock_rpc,
+        flush_secs=30,
+        mem_gb=0.125,
+        disk_gb=0.5,
+    )
+    srv_pid, mnt_pid = lib.start_zerofs_pair(
+        zerofs_bin=cfg["zerofs_bin"],
+        cfg_path=cfg_path,
+        sock_9p=sock_9p,
+        sock_rpc=sock_rpc,
+        mnt=mnt,
+        srv_log=srv_log,
+        mnt_log=mnt_log,
+        read_only=True,
+        checkpoint=checkpoint,
+        access="root",
+    )
+    lib.write_json_atomic(state_path, {
+        "workspace": workspace,
+        "checkpoint": checkpoint,
+        "mnt": mnt,
+        "cfg_path": cfg_path,
+        "sock_9p": sock_9p,
+        "sock_rpc": sock_rpc,
+        "srv_pid": srv_pid,
+        "mnt_pid": mnt_pid,
+        "started_at": lib.now_iso(),
+    })
+    return mnt
+
+
+def _maybe_unmount_unused_ro_checkpoint(cfg: dict, workspace: str, checkpoint: str) -> None:
+    branches_root = os.path.join(cfg["state_dir"], "branches", workspace)
+    if os.path.exists(branches_root):
+        for bname in os.listdir(branches_root):
+            st = lib.read_json_safe(os.path.join(branches_root, bname, "state.json"))
+            if st and st.get("checkpoint") == checkpoint and st.get("status") == "mounted":
+                return  # Still in use
+
+    cdir = cp_dir(cfg, workspace, checkpoint)
+    state_path = os.path.join(cdir, "state.json")
+    st = lib.read_json_safe(state_path)
+    if not st:
+        return
+    if st.get("mnt"):
+        lib.unmount_fuse(st["mnt"])
+    lib.terminate_pid(st.get("mnt_pid"), timeout=5.0)
+    lib.terminate_pid(st.get("srv_pid"), timeout=5.0)
+    shutil.rmtree(cdir, ignore_errors=True)
+
+
+def cmd_branch_create(args, cfg: dict) -> int:
+    t0 = time.monotonic()
+    lower = _ensure_ro_checkpoint_mounted(cfg, args.workspace, args.from_checkpoint)
+    bdir = br_dir(cfg, args.workspace, args.branch)
+    upper = os.path.join(bdir, "upper")
+    work = os.path.join(bdir, "work")
+    mnt = os.path.abspath(args.mnt)
+    for d in (upper, work, mnt):
+        os.makedirs(d, exist_ok=True)
+
+    subprocess.run(
+        ["sudo", "-n", "mount", "-t", "overlay", "overlay", "-o", f"lowerdir={lower},upperdir={upper},workdir={work}", mnt],
+        check=True,
+    )
+    elapsed_s = round(time.monotonic() - t0, 3)
+    state = {
+        "workspace": args.workspace,
+        "branch": args.branch,
+        "checkpoint": args.from_checkpoint,
+        "lower": lower,
+        "upper": upper,
+        "work": work,
+        "mnt": mnt,
+        "s3_branch_url": lib.branch_s3_url(cfg, args.workspace, args.branch),
+        "status": "mounted",
+        "created_at": lib.now_iso(),
+    }
+    lib.write_json_atomic(os.path.join(bdir, "state.json"), state)
+    out({
+        "ok": True,
+        "action": "branch.create",
+        "workspace": args.workspace,
+        "branch": args.branch,
+        "from_checkpoint": args.from_checkpoint,
+        "mnt": mnt,
+        "time_s": elapsed_s,
+    }, as_json=args.json)
+    return 0
+
+
+def _with_branch_s3_mount(cfg: dict, workspace: str, branch: str, fn):
+    """Temporarily mount ZeroFS on the branch S3 prefix, run fn(mnt, cfg_path), flush and cleanly stop."""
+    lib.require_s3_config(cfg)
+    td = tempfile.mkdtemp(prefix=f"bot-ws-brsync-{branch}-")
+    mnt = os.path.join(td, "mnt")
+    cfg_path = os.path.join(td, "zerofs.toml")
+    sock_9p = os.path.join(td, "9p.sock")
+    sock_rpc = os.path.join(td, "rpc.sock")
+    srv_log = os.path.join(td, "srv.log")
+    mnt_log = os.path.join(td, "mnt.log")
+    srv_pid = None
+    mnt_pid = None
+    try:
+        lib.write_zerofs_toml(
+            cfg_path=cfg_path,
+            cfg=cfg,
+            s3_url=lib.branch_s3_url(cfg, workspace, branch),
+            cache_dir=os.path.join(td, "cache"),
+            sock_9p=sock_9p,
+            sock_rpc=sock_rpc,
+            flush_secs=10,
+            mem_gb=0.125,
+            disk_gb=0.5,
+        )
+        srv_pid, mnt_pid = lib.start_zerofs_pair(
+            zerofs_bin=cfg["zerofs_bin"],
+            cfg_path=cfg_path,
+            sock_9p=sock_9p,
+            sock_rpc=sock_rpc,
+            mnt=mnt,
+            srv_log=srv_log,
+            mnt_log=mnt_log,
+            access="root",
+        )
+        result = fn(mnt, cfg_path)
+        lib.zerofs_flush(cfg["zerofs_bin"], cfg_path, timeout=30.0)
+        return result
+    finally:
+        if mnt:
+            lib.unmount_fuse(mnt)
+        lib.terminate_pid(mnt_pid, timeout=5.0)
+        lib.terminate_pid(srv_pid, timeout=5.0)
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def cmd_branch_sync(args, cfg: dict) -> int:
+    t0 = time.monotonic()
+    bdir = br_dir(cfg, args.workspace, args.branch)
+    state_path = os.path.join(bdir, "state.json")
+    state = lib.read_json_safe(state_path)
+    if not state:
+        raise RuntimeError(f"Branch '{args.branch}' in workspace '{args.workspace}' not found locally.")
+
+    def _do_export(zfs_mnt: str, _cfg_path: str):
+        delta_dir = os.path.join(zfs_mnt, "delta")
+        return lib.export_overlay_upper(state["upper"], delta_dir)
+
+    manifest = _with_branch_s3_mount(cfg, args.workspace, args.branch, _do_export)
+    state["last_sync_at"] = lib.now_iso()
+    lib.write_json_atomic(state_path, state)
+
+    out({
+        "ok": True,
+        "action": "branch.sync",
+        "workspace": args.workspace,
+        "branch": args.branch,
+        "files_count": len(manifest["files"]),
+        "whiteouts_count": len(manifest["whiteouts"]),
+        "opaque_dirs_count": len(manifest["opaque_dirs"]),
+        "time_s": round(time.monotonic() - t0, 3),
+    }, as_json=args.json)
+    return 0
+
+
+def cmd_branch_restore(args, cfg: dict) -> int:
+    t0 = time.monotonic()
+    lower = _ensure_ro_checkpoint_mounted(cfg, args.workspace, args.from_checkpoint)
+    bdir = br_dir(cfg, args.workspace, args.branch)
+    upper = os.path.join(bdir, "upper")
+    work = os.path.join(bdir, "work")
+    mnt = os.path.abspath(args.mnt)
+
+    # Clean any leftover upper/work before restore
+    if lib.is_mounted(mnt):
+        lib.unmount_overlay(mnt)
+    subprocess.run(["sudo", "-n", "rm", "-rf", upper, work], check=True)
+    for d in (upper, work, mnt):
+        os.makedirs(d, exist_ok=True)
+
+    def _do_restore(zfs_mnt: str, _cfg_path: str):
+        delta_dir = os.path.join(zfs_mnt, "delta")
+        return lib.restore_overlay_upper(delta_dir, upper, use_sudo=True)
+
+    manifest = _with_branch_s3_mount(cfg, args.workspace, args.branch, _do_restore)
+    subprocess.run(
+        ["sudo", "-n", "mount", "-t", "overlay", "overlay", "-o", f"lowerdir={lower},upperdir={upper},workdir={work}", mnt],
+        check=True,
+    )
+
+    state = {
+        "workspace": args.workspace,
+        "branch": args.branch,
+        "checkpoint": args.from_checkpoint,
+        "lower": lower,
+        "upper": upper,
+        "work": work,
+        "mnt": mnt,
+        "s3_branch_url": lib.branch_s3_url(cfg, args.workspace, args.branch),
+        "status": "mounted",
+        "restored_at": lib.now_iso(),
+    }
+    lib.write_json_atomic(os.path.join(bdir, "state.json"), state)
+    out({
+        "ok": True,
+        "action": "branch.restore",
+        "workspace": args.workspace,
+        "branch": args.branch,
+        "from_checkpoint": args.from_checkpoint,
+        "mnt": mnt,
+        "restored_files": len(manifest["files"]),
+        "restored_whiteouts": len(manifest["whiteouts"]),
+        "time_s": round(time.monotonic() - t0, 3),
+    }, as_json=args.json)
+    return 0
+
+
+def cmd_branch_rm(args, cfg: dict) -> int:
+    bdir = br_dir(cfg, args.workspace, args.branch)
+    state = lib.read_json_safe(os.path.join(bdir, "state.json"))
+    cp_name = state.get("checkpoint") if state else None
+    if state and state.get("mnt"):
+        lib.unmount_overlay(state["mnt"])
+    if os.path.exists(bdir):
+        subprocess.run(["sudo", "-n", "rm", "-rf", bdir], check=True)
+    if cp_name:
+        _maybe_unmount_unused_ro_checkpoint(cfg, args.workspace, cp_name)
+    out({"ok": True, "action": "branch.rm", "workspace": args.workspace, "branch": args.branch}, as_json=args.json)
+    return 0
+
+
+def cmd_merge(args, cfg: dict) -> int:
+    branches = [b.strip() for b in args.branches.split(",") if b.strip()]
+    if len(branches) < 2:
+        raise ValueError("merge requires at least 2 comma-separated branches in --branches")
+
+    base_dir = _ensure_ro_checkpoint_mounted(cfg, args.workspace, args.base)
+    branch_dirs = []
+    temp_restored = []
+    stage_root = tempfile.mkdtemp(prefix="bot-ws-merge-")
+
+    try:
+        for b in branches:
+            st = lib.read_json_safe(os.path.join(br_dir(cfg, args.workspace, b), "state.json"))
+            if st and st.get("mnt") and lib.is_mounted(st["mnt"]):
+                branch_dirs.append((b, st["mnt"]))
+            else:
+                # Reconstruct from S3 delta into temporary OverlayFS
+                tmp_b = os.path.join(stage_root, f"restore_{b}")
+                up, wk, mg = os.path.join(tmp_b, "upper"), os.path.join(tmp_b, "work"), os.path.join(tmp_b, "merged")
+                for d in (up, wk, mg):
+                    os.makedirs(d, exist_ok=True)
+                _with_branch_s3_mount(cfg, args.workspace, b, lambda zm, _cp: lib.restore_overlay_upper(os.path.join(zm, "delta"), up, use_sudo=True))
+                subprocess.run(
+                    ["sudo", "-n", "mount", "-t", "overlay", "overlay", "-o", f"lowerdir={base_dir},upperdir={up},workdir={wk}", mg],
+                    check=True,
+                )
+                temp_restored.append((mg, tmp_b))
+                branch_dirs.append((b, mg))
+
+        # Iterative 3-way merge across branches
+        cur_a_dir = branch_dirs[0][1]
+        final_stage = None
+        final_res = None
+        for idx in range(1, len(branch_dirs)):
+            b_name, b_dir = branch_dirs[idx]
+            step_out = os.path.join(stage_root, f"stage_{idx}")
+            res = lib.merge_three_way(base_dir, cur_a_dir, b_dir, step_out)
+            if args.resolutions and idx == len(branch_dirs) - 1:
+                if os.path.exists(args.resolutions):
+                    with open(args.resolutions) as rf:
+                        res_data = json.load(rf)
+                else:
+                    res_data = json.loads(args.resolutions)
+                res = lib.apply_resolutions(res, res_data, base_dir, cur_a_dir, b_dir, step_out)
+            cur_a_dir = step_out
+            final_stage = step_out
+            final_res = res
+
+        published_info = None
+        if args.publish:
+            if not final_res["clean"]:
+                payload = {
+                    "ok": False,
+                    "error": "Cannot publish with unresolved conflicts",
+                    "workspace": args.workspace,
+                    "base": args.base,
+                    "branches": branches,
+                    **final_res,
+                }
+                print(json.dumps(payload, indent=2))
+                return 2
+
+            wdir = ws_dir(cfg, args.workspace)
+            wstate = lib.read_json_safe(os.path.join(wdir, "state.json"))
+            if not wstate or not lib.pid_alive(wstate.get("srv_pid")) or not lib.is_mounted(wstate.get("mnt", "")):
+                raise RuntimeError(f"Main workspace '{args.workspace}' must be mounted to --publish.")
+
+            main_mnt = wstate["mnt"]
+            sync_stats = lib.sync_tree_atomic(final_stage, main_mnt)
+            post_cp = f"post-merge-{time.strftime('%Y%m%d-%H%M%S')}"
+            meta = {
+                "workspace": args.workspace,
+                "base": args.base,
+                "branches": branches,
+                "published_at": lib.now_iso(),
+                "post_merge_checkpoint": post_cp,
+                "sync_stats": sync_stats,
+                "resolved_conflicts": final_res.get("resolved_conflicts", []),
+            }
+            lib.write_json_atomic(os.path.join(main_mnt, ".bot-ws-merge-meta.json"), meta)
+            lib.zerofs_flush(cfg["zerofs_bin"], wstate["cfg_path"], timeout=30.0)
+            r = subprocess.run(
+                [cfg["zerofs_bin"], "checkpoint", "create", "-c", wstate["cfg_path"], post_cp],
+                capture_output=True, text=True, timeout=30,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(f"Post-merge checkpoint create failed: {r.stdout} {r.stderr}")
+            published_info = {"post_merge_checkpoint": post_cp, "sync_stats": sync_stats}
+
+        payload = {
+            "ok": True,
+            "workspace": args.workspace,
+            "base": args.base,
+            "branches": branches,
+            "published": bool(args.publish),
+            "publish_info": published_info,
+            **final_res,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0 if final_res["clean"] else 1
+    finally:
+        for mg, tmp_b in temp_restored:
+            lib.unmount_overlay(mg)
+            subprocess.run(["sudo", "-n", "rm", "-rf", tmp_b], capture_output=True)
+        shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def cmd_status(args, cfg: dict) -> int:
+    sdir = cfg["state_dir"]
+    workspaces = []
+    wroot = os.path.join(sdir, "workspaces")
+    if os.path.exists(wroot):
+        for wname in sorted(os.listdir(wroot)):
+            if args.workspace and wname != args.workspace:
+                continue
+            st = lib.read_json_safe(os.path.join(wroot, wname, "state.json"))
+            if not st:
+                continue
+            srv_alive = lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime"))
+            mnt_alive = lib.pid_matches(st.get("mnt_pid"), st.get("mnt_starttime"))
+            wd_alive = lib.pid_matches(st.get("watchdog_pid"), st.get("watchdog_starttime"))
+            actual_mnt = st.get("mnt", "")
+            mounted = lib.is_fuse_mounted(actual_mnt, expected_mount_id=st.get("mount_id")) if actual_mnt else False
+            fenced = lib.check_fenced_in_log(st.get("srv_log", ""))
+            workspaces.append({
+                "workspace": wname,
+                "status": st.get("status"),
+                "mnt": st.get("public_mnt") or actual_mnt,
+                "actual_mnt": actual_mnt,
+                "mount_id": st.get("mount_id"),
+                "guard_mode": st.get("guard_mode", "none"),
+                "mounted": mounted,
+                "srv_pid": st.get("srv_pid"),
+                "srv_alive": srv_alive,
+                "mnt_pid": st.get("mnt_pid"),
+                "mnt_alive": mnt_alive,
+                "watchdog_pid": st.get("watchdog_pid"),
+                "watchdog_alive": wd_alive,
+                "fenced": fenced,
+                "rss_mib": round(
+                    lib.read_proc_rss_mib(st.get("srv_pid"), st.get("srv_starttime"))
+                    + lib.read_proc_rss_mib(st.get("mnt_pid"), st.get("mnt_starttime")),
+                    2,
+                ),
+            })
+
+    branches = []
+    broot = os.path.join(sdir, "branches")
+    if os.path.exists(broot):
+        for wname in sorted(os.listdir(broot)):
+            if args.workspace and wname != args.workspace:
+                continue
+            wpath = os.path.join(broot, wname)
+            if not os.path.isdir(wpath):
+                continue
+            for bname in sorted(os.listdir(wpath)):
+                st = lib.read_json_safe(os.path.join(wpath, bname, "state.json"))
+                if not st:
+                    continue
+                branches.append({
+                    "workspace": wname,
+                    "branch": bname,
+                    "checkpoint": st.get("checkpoint"),
+                    "mnt": st.get("mnt"),
+                    "mounted": lib.is_mounted(st.get("mnt", "")) if st.get("mnt") else False,
+                    "last_sync_at": st.get("last_sync_at"),
+                })
+
+    usage = r2_usage.get_month_usage(sdir, dataset=args.workspace)
+    payload = {"state_dir": sdir, "workspaces": workspaces, "branches": branches, "r2_usage": usage}
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_doctor(args, cfg: dict) -> int:
+    sdir = cfg["state_dir"]
+    rdir = cfg["runtime_dir"]
+    issues = []
+    fixed = []
+
+    wroot = os.path.join(sdir, "workspaces")
+    if os.path.exists(wroot):
+        for wname in sorted(os.listdir(wroot)):
+            with lib.workspace_lock(sdir, wname):
+                spath = os.path.join(wroot, wname, "state.json")
+                st = lib.read_json_safe(spath)
+                if not st:
+                    continue
+                mnt = st.get("mnt", "")
+                sudo_mount = bool(st.get("sudo_mount", False))
+                mounted = lib.is_fuse_mounted(mnt, expected_mount_id=st.get("mount_id")) if mnt else False
+                srv_alive = lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime"))
+                fenced = lib.check_fenced_in_log(st.get("srv_log", ""))
+
+                if mounted and (not srv_alive or not lib.mount_responsive(mnt)):
+                    issues.append({"kind": "stale_fuse_mount", "workspace": wname, "mnt": mnt, "fenced": fenced})
+                    if args.fix:
+                        lib.unmount_fuse(mnt, lazy_only=True, use_sudo=sudo_mount, expected_mount_id=st.get("mount_id"))
+                        lib.terminate_pid(st.get("mnt_pid"), timeout=2.0, expected_starttime=st.get("mnt_starttime"), use_sudo=sudo_mount)
+                        lib.terminate_pid(st.get("watchdog_pid"), timeout=2.0, expected_starttime=st.get("watchdog_starttime"))
+                        st["status"] = "fenced" if fenced else "cleaned"
+                        lib.write_json_atomic(spath, st)
+                        fixed.append({"kind": "stale_fuse_mount", "workspace": wname, "mnt": mnt})
+                elif (not mounted) and st.get("status") == "mounted" and (not srv_alive):
+                    issues.append({"kind": "dead_workspace_state", "workspace": wname})
+                    if args.fix:
+                        lib.terminate_pid(st.get("mnt_pid"), timeout=2.0, expected_starttime=st.get("mnt_starttime"), use_sudo=sudo_mount)
+                        lib.terminate_pid(st.get("watchdog_pid"), timeout=2.0, expected_starttime=st.get("watchdog_starttime"))
+                        st["status"] = "fenced" if fenced else "dead"
+                        lib.write_json_atomic(spath, st)
+                        fixed.append({"kind": "dead_workspace_state", "workspace": wname})
+
+    # Check /proc/mounts for any unresponsive FUSE/overlay under state_dir or runtime_dir
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mnt_path, fstype = parts[1], parts[2]
+                if sdir in mnt_path or rdir in mnt_path:
+                    if not lib.mount_responsive(mnt_path):
+                        issues.append({"kind": "unresponsive_mount", "mnt": mnt_path, "fstype": fstype})
+                        if args.fix:
+                            if fstype == "overlay":
+                                lib.unmount_overlay(mnt_path)
+                            else:
+                                lib.unmount_fuse(mnt_path, lazy_only=True)
+                            fixed.append({"kind": "unresponsive_mount", "mnt": mnt_path})
+    except OSError:
+        pass
+
+    # Check orphan zerofs processes tied to state_dir or runtime_dir
+    ps_out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    known_pids = set()
+    for sub in ("workspaces", "checkpoints"):
+        root = os.path.join(sdir, sub)
+        if os.path.exists(root):
+            for dp, _, fns in os.walk(root):
+                if "state.json" in fns:
+                    st = lib.read_json_safe(os.path.join(dp, "state.json"))
+                    if st and st.get("status", "mounted") == "mounted":
+                        for k in ("srv_pid", "mnt_pid", "watchdog_pid"):
+                            if st.get(k):
+                                known_pids.add(int(st[k]))
+
+    for line in ps_out.splitlines()[1:]:
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        pid = int(parts[0])
+        cmdline = parts[1]
+        if (sdir in cmdline or rdir in cmdline) and ("zerofs" in cmdline) and pid not in known_pids and pid != os.getpid():
+            issues.append({"kind": "orphan_zerofs_proc", "pid": pid, "cmd": cmdline[:120]})
+            if args.fix:
+                lib.terminate_pid(pid, timeout=2.0)
+                fixed.append({"kind": "orphan_zerofs_proc", "pid": pid})
+
+    payload = {
+        "ok": len(issues) == 0 or (args.fix and len(fixed) == len(issues)),
+        "state_dir": sdir,
+        "issues_found": len(issues),
+        "issues": issues,
+        "fixed_count": len(fixed),
+        "fixed": fixed,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0 if payload["ok"] else 1
+
+
+def _record_pending_otrace_op(
+    pending_lock: threading.Lock,
+    pending: dict,
+    r2_cls: str,
+    sub_op: str,
+    weight: int,
+    month: Optional[str] = None,
+) -> None:
+    """Bucket an observed otrace op into pending[utc_month] so ops straddling 00:00 UTC are never misattributed."""
+    m = month or r2_usage.current_month()
+    with pending_lock:
+        bucket = pending.setdefault(m, {})
+        bucket[r2_cls] = bucket.get(r2_cls, 0) + weight
+        if sub_op in ("put", "list", "multipart"):
+            bucket[sub_op] = bucket.get(sub_op, 0) + weight
+
+
+def _flush_pending_otrace_ops(
+    sdir: str,
+    ws: str,
+    pending_lock: threading.Lock,
+    pending: dict,
+) -> dict:
+    """Atomically drain month-bucketed pending ops and persist each UTC month to r2_usage.json."""
+    with pending_lock:
+        by_month = {m: dict(d) for m, d in pending.items() if d}
+        pending.clear()
+    merged: dict = {}
+    months_ordered = sorted(by_month.keys())
+    for idx, m in enumerate(months_ordered):
+        deltas = by_month[m]
+        try:
+            r2_usage.record_ops(sdir, ws, deltas, month=m)
+        except Exception:
+            # Re-queue unflushed months so transient errors never drop observed ops
+            with pending_lock:
+                for rem_m in months_ordered[idx:]:
+                    rem_b = pending.setdefault(rem_m, {})
+                    for k, v in by_month[rem_m].items():
+                        rem_b[k] = rem_b.get(k, 0) + v
+            raise
+        for k, v in deltas.items():
+            merged[k] = merged.get(k, 0) + v
+    return merged
+
+
+def _start_otrace_meter(zerofs_bin: str, cfg_path: str, pending_lock: threading.Lock, pending: dict, stop_evt: threading.Event):
+    """Stream exact object-store operations from ZeroFS via zerofs otrace over a PTY (unbuffered real-time lines)."""
+    try:
+        master_fd, slave_fd = pty.openpty()
+        p = subprocess.Popen(
+            [zerofs_bin, "otrace", "-c", cfg_path],
+            stdout=slave_fd,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+    except Exception:
+        return None, None
+
+    def _reader():
+        buf = ""
+        try:
+            while not stop_evt.is_set():
+                rlist, _, _ = select.select([master_fd], [], [], 0.2)
+                if not rlist:
+                    if p.poll() is not None:
+                        break
+                    continue
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    # Strip any ANSI escape codes from PTY output
+                    clean = line.replace("\r", "")
+                    parsed = r2_usage.classify_otrace_op(clean)
+                    if not parsed:
+                        continue
+                    r2_cls, sub_op = parsed
+                    w = r2_usage.otrace_op_weight(sub_op)
+                    _record_pending_otrace_op(pending_lock, pending, r2_cls, sub_op, w)
+            if buf.strip():
+                parsed = r2_usage.classify_otrace_op(buf)
+                if parsed:
+                    r2_cls, sub_op = parsed
+                    w = r2_usage.otrace_op_weight(sub_op)
+                    _record_pending_otrace_op(pending_lock, pending, r2_cls, sub_op, w)
+        finally:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    return p, t
+
+
+def _build_watchdog_epoch_store(st0: dict, sdir: str, ws: str, poll_secs: float):
+    """Build an EpochStore for watchdog S3 epoch/lease polling using secrets from tmpfs zerofs.toml."""
+    if poll_secs <= 0.0:
+        return None
+    cpath = st0.get("cfg_path", "")
+    endpoint = st0.get("s3_endpoint", "")
+    bucket = st0.get("s3_bucket", "")
+    host_id = st0.get("host_id", "")
+    local_epoch = st0.get("epoch")
+    if not (cpath and os.path.exists(cpath) and endpoint and bucket and host_id and local_epoch is not None):
+        return None
+    try:
+        with open(cpath, "rb") as f:
+            parsed = tomllib.load(f)
+        aws = parsed.get("aws") or {}
+        ak = aws.get("access_key_id") or ""
+        sk = aws.get("secret_access_key") or ""
+        region = aws.get("default_region") or st0.get("s3_region") or "auto"
+        if not (ak and sk):
+            return None
+        client = s3_epoch.S3Client(
+            endpoint=endpoint,
+            bucket=bucket,
+            access_key=ak,
+            secret_key=sk,
+            region=region,
+            timeout=min(5.0, max(2.0, poll_secs)),
+            usage_registry_dir=sdir,
+            usage_dataset=ws,
+        )
+        return s3_epoch.EpochStore(client, base_prefix=st0.get("s3_prefix", ""))
+    except Exception as e:
+        print(f"[{lib.now_iso()}] WARN watchdog_epoch_store_init_failed ws={ws}: {e}", flush=True)
+        return None
+
+
+def _boottime() -> float:
+    """Monotonic clock that advances across Linux VM/host suspend (CLOCK_BOOTTIME)."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        try:
+            return time.clock_gettime(time.CLOCK_BOOTTIME)
+        except OSError:
+            pass
+    return time.monotonic()
+
+
+def _run_takeover_hook(hook_cmd, timeout_secs: float, env_extra: dict, ws: str, term_event: threading.Event = None) -> dict:
+    """Run optional takeover hook on OLD host after fencing. Guaranteed bounded, allowlisted env, logged, no hang."""
+    t0 = _boottime()
+    ran_at = lib.now_iso()
+    # Strict env allowlist so no host/S3/API secrets can ever leak into hook
+    _ALLOW = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR")
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k in _ALLOW or k.startswith("LC_")
+    }
+    env.update({k: str(v) for k, v in env_extra.items() if v is not None})
+    if isinstance(hook_cmd, list):
+        argv = [str(x) for x in hook_cmd]
+    else:
+        argv = ["/bin/sh", "-c", str(hook_cmd)]
+    print(f"[{ran_at}] takeover_hook_start ws={ws} timeout={timeout_secs}s", flush=True)
+    proc = None
+    timed_out = False
+    rc = None
+    chunks = []
+    max_capture = 16384
+    captured_bytes = 0
+    err_msg = None
+
+    def _drain(pipe):
+        nonlocal captured_bytes
+        try:
+            while True:
+                buf = pipe.read(4096)
+                if not buf:
+                    break
+                if captured_bytes < max_capture:
+                    take = buf[: max_capture - captured_bytes]
+                    chunks.append(take)
+                    captured_bytes += len(take)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    reader_t = None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            cwd="/",
+            env=env,
+            start_new_session=True,
+        )
+        reader_t = threading.Thread(target=_drain, args=(proc.stdout,), daemon=True)
+        reader_t.start()
+        deadline = _boottime() + timeout_secs
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            if _boottime() >= deadline or (term_event is not None and term_event.is_set()):
+                timed_out = _boottime() >= deadline
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                rc = proc.returncode
+                break
+            time.sleep(0.05)
+        if reader_t is not None:
+            reader_t.join(timeout=1.0)
+    except Exception as e:
+        err_msg = str(e)
+    output = b"".join(chunks).decode("utf-8", errors="replace")
+    duration_ms = int(round((_boottime() - t0) * 1000))
+    capped = output[:4096]
+    if capped:
+        for line in capped.splitlines()[:40]:
+            print(f"[{lib.now_iso()}] takeover_hook_out ws={ws}: {line}", flush=True)
+    print(
+        f"[{lib.now_iso()}] takeover_hook_done ws={ws} rc={rc} timed_out={timed_out} duration_ms={duration_ms} err={err_msg}",
+        flush=True,
+    )
+    return {
+        "ran": True,
+        "rc": rc,
+        "timed_out": timed_out,
+        "duration_ms": duration_ms,
+        "ran_at": ran_at,
+        "error": err_msg,
+        "output_excerpt": capped[:512],
+    }
+
+
+def cmd_watchdog(state_json_path: str) -> int:
+    """Background watchdog:
+    1. Monitors ZeroFS server via (pid, starttime) and log fencing; safely cleans only matching mount_id.
+    2. Streams exact R2 Class A/B ops via zerofs otrace into persistent monthly r2_usage.json.
+    3. On hard budget breach, performs safe flush + clean unmount + stop (never cuts S3 mid-commit).
+    """
+    st0 = lib.read_json_safe(state_json_path)
+    if not st0:
+        return 0
+    sdir = st0.get("state_dir") or os.path.dirname(os.path.dirname(os.path.dirname(state_json_path)))
+    ws = st0.get("workspace", "unknown")
+    zbin = st0.get("zerofs_bin") or lib.DEFAULT_ZEROFS_BIN
+    cpath = st0.get("cfg_path", "")
+
+    pending_lock = threading.Lock()
+    pending: dict = {}
+    stop_evt = threading.Event()
+    ot_proc = None
+    ot_thread = None
+    if cpath and os.path.exists(cpath) and os.path.exists(zbin):
+        ot_proc, ot_thread = _start_otrace_meter(zbin, cpath, pending_lock, pending, stop_evt)
+
+    warn_logged_month: Optional[str] = None
+    last_flush_ts = time.monotonic()
+    last_activity_ts = time.monotonic()
+    last_data_mtime_ns = 0
+
+    fencing_poll_secs = float(st0.get("fencing_poll_secs") or 0.0)
+    lease_ttl_secs = float(st0.get("lease_ttl_secs") or 0.0)
+    local_host_id = st0.get("host_id") or ""
+    local_epoch = st0.get("epoch")
+    epoch_store = _build_watchdog_epoch_store(st0, sdir, ws, fencing_poll_secs)
+    now_init = _boottime()
+    last_loop_bt = now_init
+    last_loop_mono = time.monotonic()
+    # Dedicated lock-free sidecar for lease deadline (avoids blocking watchdog on workspace_lock during flush/promote)
+    lease_file_path = os.path.join(os.path.dirname(state_json_path), "lease.json")
+    _lease_sidecar = lib.read_json_safe(lease_file_path) or {}
+    _sidecar_same_epoch = (
+        local_epoch is not None
+        and _lease_sidecar.get("epoch") == local_epoch
+        and _lease_sidecar.get("host_id") == local_host_id
+    )
+    _is_wd_restart = (
+        (_sidecar_same_epoch and bool(_lease_sidecar.get("watchdog_started_once")))
+        or bool(st0.get("watchdog_started_once"))
+        or st0.get("status") in ("lease_expired", "remount_required")
+    )
+    # On watchdog restart, poll immediately and never grant a fresh unconfirmed TTL.
+    # On initial mount (promote_epoch just verified ownership), schedule first poll at +fencing_poll_secs.
+    next_fence_poll_ts = (now_init if _is_wd_restart else (now_init + fencing_poll_secs)) if epoch_store is not None else float("inf")
+    if epoch_store is not None and lease_ttl_secs > 0.0:
+        _persisted_lvu = (
+            _lease_sidecar.get("lease_valid_until_bt")
+            if _sidecar_same_epoch
+            else st0.get("lease_valid_until_bt")
+        )
+        if isinstance(_persisted_lvu, (int, float)) and not isinstance(_persisted_lvu, bool) and _persisted_lvu > 0:
+            lease_valid_until = min(float(_persisted_lvu), now_init + lease_ttl_secs)
+        elif _is_wd_restart:
+            lease_valid_until = now_init
+        else:
+            lease_valid_until = now_init + lease_ttl_secs
+        try:
+            lib.write_json_atomic(
+                lease_file_path,
+                {
+                    "epoch": local_epoch,
+                    "host_id": local_host_id,
+                    "watchdog_started_once": True,
+                    "lease_valid_until_bt": lease_valid_until,
+                },
+            )
+        except Exception:
+            # Fail closed if startup marker/deadline cannot be persisted: poll immediately with no unconfirmed TTL
+            lease_valid_until = now_init
+            next_fence_poll_ts = now_init
+    else:
+        lease_valid_until = float("inf")
+    surviving_remount = None  # (pid, starttime, mount_id) if remount rollback could not detach the new client
+    poll_inflight: Optional[threading.Thread] = None
+    poll_result: Dict[str, Any] = {}
+    poll_gen = 0
+    poll_thread_gen = 0
+    poll_started_bt = 0.0
+    last_poll_err_log_ts = 0.0
+    _init_mnt = st0.get("mnt")
+    _init_mid = st0.get("mount_id")
+    _init_mpid = st0.get("mnt_pid")
+    _init_mst = st0.get("mnt_starttime")
+    lease_detached = (
+        epoch_store is not None
+        and st0.get("status") in ("lease_expired", "remount_required")
+        and not bool(_init_mnt and lib.is_fuse_mounted(_init_mnt, expected_mount_id=_init_mid))
+        and not bool(_init_mpid and lib.pid_matches(_init_mpid, _init_mst))
+    )
+    fence_reason = None
+    fenced_by_owner = None
+    fenced_by_epoch = None
+    term_requested = threading.Event()
+
+    def _on_term(_signum, _frame):
+        term_requested.set()
+
+    try:
+        signal.signal(signal.SIGTERM, _on_term)
+        signal.signal(signal.SIGINT, _on_term)
+    except Exception:
+        pass
+
+    def _flush_usage(st_cur: dict) -> tuple:
+        try:
+            deltas = _flush_pending_otrace_ops(sdir, ws, pending_lock, pending)
+            ust = r2_usage.get_month_usage(
+                sdir,
+                dataset=ws,
+                warn_threshold=int(st_cur.get("budget_warn") or r2_usage.DEFAULT_CLASS_A_WARN),
+                hard_limit=int(st_cur.get("budget_hard_limit") or r2_usage.DEFAULT_CLASS_A_HARD_LIMIT),
+                per_volume_hard_limit=st_cur.get("budget_per_volume_limit"),
+            )
+            return ust, deltas
+        except r2_usage.CorruptUsageLedgerError as e:
+            print(f"[{lib.now_iso()}] ERROR corrupt_usage_ledger ws={ws}: {e}", flush=True)
+            return {"budget_state": "corrupt", "total": {"class_a": 0, "class_b": 0}}, {}
+
+    try:
+        while True:
+            st = lib.read_json_safe(state_json_path)
+            if not st:
+                return 0
+            if term_requested.is_set() or st.get("status") in ("unmounted", "budget_stopped", "idle_unmounted"):
+                _flush_usage(st)
+                return 0
+            _promoting_stale = (
+                st.get("status") == "promoting"
+                and (
+                    not st.get("promoting_pid")
+                    or not lib.pid_matches(st.get("promoting_pid"), st.get("promoting_starttime"))
+                )
+            )
+            if st.get("status") in ("unmounting", "promoting") and not _promoting_stale:
+                # Stay alive during clean unmount or same-host re-promote; never SIGKILL during handover flush!
+                # If the promoter died, the handover is abandoned: fall through and supervise/fence normally.
+                _flush_usage(st)
+                if not lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime")):
+                    return 0
+                time.sleep(0.1)
+                continue
+
+            srv_pid = st.get("srv_pid")
+            srv_st = st.get("srv_starttime")
+            mnt_pid = st.get("mnt_pid")
+            mnt_st = st.get("mnt_starttime")
+            mnt = st.get("mnt", "")
+            mid = st.get("mount_id")
+            if surviving_remount is not None:
+                mnt_pid, mnt_st, mid = surviving_remount
+            sudo_mount = bool(st.get("sudo_mount", False))
+            srv_log = st.get("srv_log", "")
+
+            srv_alive = lib.pid_matches(srv_pid, srv_st)
+            log_fenced = lib.check_fenced_in_log(srv_log)
+            fenced = log_fenced
+            if log_fenced and fence_reason is None:
+                fence_reason = "zerofs_fenced"
+
+            # Periodically persist otrace counters and evaluate R2 budget + idle auto-unmount
+            now_m = time.monotonic()
+
+            # Authoritative S3 epoch / lease poll (F-02: SIGKILL ONLY on confirmed takeover;
+            # on lease_expired / R2 outage, detach FUSE to block stale reads while keeping ZeroFS alive!)
+            now_bt = _boottime()
+            # Handle Linux VM/host suspend wake: poll immediately and enforce existing lease deadline if poll fails (no pre-poll extension)
+            now_mono = time.monotonic()
+            # Suspend is boottime advancing faster than monotonic, even if the gap is shorter than the poll interval.
+            _suspend_gap = (now_bt - last_loop_bt) - (now_mono - last_loop_mono)
+            if epoch_store is not None and (_suspend_gap > 1.0 or (now_bt - last_loop_bt) > max(2.0, fencing_poll_secs)):
+                next_fence_poll_ts = now_bt
+                # Discard any owner response that completed before suspend: ownership may have
+                # changed while we slept, so a pre-suspend "still owner" must not renew/remount.
+                poll_gen += 1
+                print(
+                    f"[{lib.now_iso()}] watchdog_resume_detected ws={ws} jump_s={round(now_bt - last_loop_bt, 2)} polling_immediately",
+                    flush=True,
+                )
+            last_loop_bt = now_bt
+            last_loop_mono = now_mono
+
+            def _detach_fuse_on_lease_expiry() -> None:
+                # Hold the workspace lock across the status check and the FUSE detach so a
+                # concurrent unmount/flush (which holds the same lock) cannot be interrupted.
+                # Try the workspace lock without blocking. If unmount/flush holds it, skip this
+                # tick (it set status=unmounting). If another lifecycle op holds it past the
+                # lease deadline, still detach unless the state says unmount/promote handover.
+                locks_dir = os.path.join(sdir, "locks")
+                os.makedirs(locks_dir, exist_ok=True)
+                safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in ws)
+                lpath = os.path.join(locks_dir, f"{safe_name}.lock")
+                fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
+                got = False
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        got = True
+                    except BlockingIOError:
+                        got = False
+                    if got:
+                        _detach_fuse_on_lease_expiry_locked()
+                    else:
+                        st_busy = lib.read_json_safe(state_json_path) or {}
+                        if st_busy.get("status") not in ("unmounting", "unmounted", "idle_unmounted", "budget_stopped", "promoting"):
+                            _detach_fuse_on_lease_expiry_locked()
+                finally:
+                    if got:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    os.close(fd)
+
+            def _detach_fuse_on_lease_expiry_locked() -> None:
+                nonlocal lease_detached
+                st_pre_le = lib.read_json_safe(state_json_path) or st
+                if (
+                    term_requested.is_set()
+                    or st_pre_le.get("status") in ("unmounting", "unmounted", "idle_unmounted", "budget_stopped", "promoting")
+                    or (local_epoch is not None and st_pre_le.get("epoch") != local_epoch)
+                ):
+                    return
+                print(
+                    f"[{lib.now_iso()}] watchdog_lease_expired_detach_fuse ws={ws} ttl={lease_ttl_secs}s (keeping zerofs alive)",
+                    flush=True,
+                )
+                try:
+                    if mnt and lib.is_fuse_mounted(mnt, expected_mount_id=mid):
+                        lib.unmount_fuse(mnt, lazy_only=True, use_sudo=sudo_mount, expected_mount_id=mid)
+                except Exception as ue:
+                    print(f"[{lib.now_iso()}] WARN lease_expired_unmount_fuse ws={ws}: {ue}", flush=True)
+                try:
+                    if mnt_pid and lib.pid_matches(mnt_pid, mnt_st):
+                        if not sudo_mount:
+                            os.killpg(int(mnt_pid), signal.SIGKILL)
+                        else:
+                            lib.terminate_pid(mnt_pid, timeout=1.0, expected_starttime=mnt_st, use_sudo=True)
+                except Exception:
+                    pass
+                still_mounted = bool(mnt and lib.is_fuse_mounted(mnt, expected_mount_id=mid))
+                still_mnt_proc = bool(mnt_pid and lib.pid_matches(mnt_pid, mnt_st))
+                if not still_mounted and not still_mnt_proc:
+                    # Caller already holds workspace_lock (nested flock would deadlock).
+                    st_le = lib.read_json_safe(state_json_path) or st
+                    if (
+                        st_le.get("status") not in ("unmounting", "unmounted", "idle_unmounted", "budget_stopped", "promoting")
+                        and (local_epoch is None or st_le.get("epoch") == local_epoch)
+                    ):
+                        st_le["status"] = "lease_expired"
+                        st_le["fenced_reason"] = "lease_expired"
+                        st_le["lease_expired_at"] = lib.now_iso()
+                        st_le["remount_required"] = True
+                        st_le["lease_detached_verified"] = True
+                        lib.write_json_atomic(state_json_path, st_le)
+                    lease_detached = True
+                else:
+                    print(
+                        f"[{lib.now_iso()}] WARN lease_expired_detach_incomplete ws={ws} mounted={still_mounted} mnt_proc={still_mnt_proc}; will retry",
+                        flush=True,
+                    )
+
+            # Enforce lease deadline independently of blocking S3 I/O (also handles post-suspend already-expired lease
+            # and retries incomplete detach on every watchdog loop tick).
+            if (
+                srv_alive
+                and not fenced
+                and epoch_store is not None
+                and lease_ttl_secs > 0.0
+                and not lease_detached
+                and now_bt >= lease_valid_until
+            ):
+                _detach_fuse_on_lease_expiry()
+
+            # Abandon a poll that stays stuck (blocked DNS or a slow-dripping body) so recovery
+            # can issue a fresh GET. The abandoned thread writes into its own dict and its
+            # generation no longer matches, so a late result is ignored.
+            if poll_inflight is not None and poll_inflight.is_alive() and (_boottime() - poll_started_bt) > 15.0:
+                print(f"[{lib.now_iso()}] WARN watchdog_owner_poll_stuck ws={ws} abandoning_after_s={round(_boottime() - poll_started_bt, 1)}", flush=True)
+                poll_gen += 1
+                poll_inflight = None
+                next_fence_poll_ts = _boottime()
+
+            # Start non-blocking owner poll in a daemon thread so the main watchdog loop enforces
+            # lease_valid_until independently of stalled DNS / slow HTTP responses!
+            if (
+                srv_alive
+                and not fenced
+                and epoch_store is not None
+                and poll_inflight is None
+                and now_bt >= next_fence_poll_ts
+            ):
+                if lease_ttl_secs > 0.0 and not lease_detached:
+                    _pt = min(5.0, max(0.5, lease_valid_until - _boottime()))
+                else:
+                    _pt = 5.0
+                poll_result = {}
+                poll_thread_gen = poll_gen
+                poll_started_bt = _boottime()
+                def _run_owner_poll(_store=epoch_store, _ws=ws, _timeout=_pt, _out=poll_result) -> None:
+                    try:
+                        rec, _ = _store.get_owner(_ws, timeout_override=_timeout, max_attempts_override=1)
+                        _out["rec"] = rec
+                        _out["err"] = None
+                    except Exception as _e:
+                        _out["rec"] = None
+                        _out["err"] = _e
+                    finally:
+                        _out["done_bt"] = _boottime()
+                poll_inflight = threading.Thread(target=_run_owner_poll, daemon=True)
+                poll_inflight.start()
+
+            if poll_inflight is not None and not poll_inflight.is_alive() and poll_thread_gen != poll_gen:
+                poll_inflight = None
+                next_fence_poll_ts = _boottime()
+                print(f"[{lib.now_iso()}] watchdog_owner_poll_discarded_stale ws={ws}", flush=True)
+            elif poll_inflight is not None and not poll_inflight.is_alive():
+                poll_inflight = None
+                next_fence_poll_ts = _boottime() + fencing_poll_secs
+                _poll_err = poll_result.get("err")
+                _poll_done_bt = float(poll_result.get("done_bt") or _boottime())
+                if _poll_err is not None:
+                    if _poll_done_bt - last_poll_err_log_ts >= 5.0:
+                        last_poll_err_log_ts = _poll_done_bt
+                        print(f"[{lib.now_iso()}] WARN watchdog_epoch_poll_error ws={ws}: {_poll_err}", flush=True)
+                    if lease_ttl_secs > 0.0 and _poll_done_bt >= lease_valid_until and not lease_detached:
+                        _detach_fuse_on_lease_expiry()
+                else:
+                    cur_rec = poll_result.get("rec")
+                    parsed_owner = lib.parse_valid_owner_record(cur_rec)
+                    rec_owner, rec_epoch = parsed_owner if parsed_owner is not None else (None, None)
+                    if (
+                        parsed_owner is not None
+                        and local_epoch is not None
+                        and rec_epoch == int(local_epoch)
+                        and rec_owner == local_host_id
+                    ):
+                        # Only renew lease if response arrived before expiry OR after we already detached (recovery)
+                        if lease_ttl_secs > 0.0 and (lease_detached or _poll_done_bt < lease_valid_until):
+                            lease_valid_until = _boottime() + lease_ttl_secs
+                            try:
+                                lib.write_json_atomic(
+                                    lease_file_path,
+                                    {
+                                        "epoch": local_epoch,
+                                        "host_id": local_host_id,
+                                        "watchdog_started_once": True,
+                                        "lease_valid_until_bt": lease_valid_until,
+                                    },
+                                )
+                            except Exception:
+                                pass
+                        elif lease_ttl_secs > 0.0 and not lease_detached and _poll_done_bt >= lease_valid_until:
+                            _detach_fuse_on_lease_expiry()
+                        if lease_detached:
+                            # R2 recovered and confirmed we are STILL the owner -> restore FUSE mount!
+                            print(f"[{lib.now_iso()}] watchdog_lease_recovered ws={ws} epoch={local_epoch} attempting_remount", flush=True)
+                            with lib.workspace_lock(sdir, ws):
+                                st_rec = lib.read_json_safe(state_json_path) or st
+                                if (
+                                    st_rec.get("status") in ("lease_expired", "remount_required")
+                                    and (local_epoch is None or st_rec.get("epoch") == local_epoch)
+                                    and lib.pid_matches(srv_pid, srv_st)
+                                    and st_rec.get("sock_9p")
+                                    and os.path.exists(st_rec["sock_9p"])
+                                ):
+                                    new_mpid = None
+                                    new_mst = None
+                                    new_mid = None
+                                    try:
+                                        new_mpid, new_mst, new_mid = lib.remount_zerofs_fuse(
+                                            zbin,
+                                            st_rec["sock_9p"],
+                                            mnt,
+                                            st_rec.get("mnt_log") or os.path.join(os.path.dirname(state_json_path), "mnt.log"),
+                                            sudo_mount=sudo_mount,
+                                            access=("all" if sudo_mount else "owner"),
+                                        )
+                                        st_rec["mnt_pid"] = new_mpid
+                                        st_rec["mnt_starttime"] = new_mst
+                                        st_rec["mount_id"] = new_mid
+                                        st_rec["status"] = "mounted"
+                                        st_rec["remount_required"] = False
+                                        st_rec["lease_detached_verified"] = False
+                                        if lease_ttl_secs > 0.0:
+                                            lease_valid_until = _boottime() + lease_ttl_secs
+                                            st_rec["lease_valid_until_bt"] = lease_valid_until
+                                        st_rec.pop("fenced_reason", None)
+                                        st_rec.pop("lease_expired_at", None)
+                                        lib.write_json_atomic(state_json_path, st_rec)
+                                        mnt_pid, mnt_st, mid = new_mpid, new_mst, new_mid
+                                        lease_detached = False
+                                        print(f"[{lib.now_iso()}] watchdog_lease_recovered_remounted ws={ws} mount_id={new_mid}", flush=True)
+                                    except Exception as re_err:
+                                        # If remount succeeded but state persistence failed, tear down the new FUSE client/mount
+                                        # so we never leave an untracked mount outside watchdog control!
+                                        rb_still_mounted = False
+                                        rb_still_proc = False
+                                        if new_mpid is not None or new_mid is not None:
+                                            try:
+                                                if mnt and lib.is_fuse_mounted(mnt, expected_mount_id=new_mid):
+                                                    lib.unmount_fuse(mnt, lazy_only=True, use_sudo=sudo_mount, expected_mount_id=new_mid)
+                                            except Exception:
+                                                pass
+                                            try:
+                                                if new_mpid and lib.pid_matches(new_mpid, new_mst):
+                                                    if not sudo_mount:
+                                                        os.killpg(int(new_mpid), signal.SIGKILL)
+                                                    else:
+                                                        lib.terminate_pid(new_mpid, timeout=1.0, expected_starttime=new_mst, use_sudo=True)
+                                            except Exception:
+                                                pass
+                                            rb_still_mounted = bool(mnt and lib.is_fuse_mounted(mnt, expected_mount_id=new_mid))
+                                            rb_still_proc = bool(new_mpid and lib.pid_matches(new_mpid, new_mst))
+                                        if rb_still_mounted or rb_still_proc:
+                                            # Track the surviving FUSE mount and force immediate detach retry on next tick!
+                                            mnt_pid, mnt_st, mid = new_mpid, new_mst, new_mid
+                                            surviving_remount = (new_mpid, new_mst, new_mid)
+                                            lease_detached = False
+                                            lease_valid_until = _boottime()
+                                        try:
+                                            st_rec["status"] = "remount_required"
+                                            st_rec["remount_required"] = True
+                                            lib.write_json_atomic(state_json_path, st_rec)
+                                        except Exception:
+                                            pass
+                                        print(f"[{lib.now_iso()}] WARN watchdog_remount_failed ws={ws}: {re_err}", flush=True)
+                    elif (
+                        isinstance(cur_rec, dict)
+                        and rec_epoch is not None
+                        and rec_owner is not None
+                        and (
+                            (local_epoch is not None and rec_epoch != int(local_epoch))
+                            or rec_owner != local_host_id
+                        )
+                    ):
+                        # Confirmed different valid owner/epoch (non-empty owner string, positive int epoch) -> genuine takeover!
+                        _same_host_handover = False
+                        if rec_owner == local_host_id:
+                            _ho = lib.read_json_safe(os.path.join(os.path.dirname(state_json_path), "promote_handover.json")) or {}
+                            if (
+                                _ho.get("host_id") == local_host_id
+                                and _ho.get("pid")
+                                and lib.pid_matches(_ho.get("pid"), _ho.get("starttime"))
+                            ):
+                                _same_host_handover = True
+                        if _same_host_handover:
+                            print(
+                                f"[{lib.now_iso()}] watchdog_same_host_promote_handover ws={ws} local_epoch={local_epoch} remote_epoch={rec_epoch}",
+                                flush=True,
+                            )
+                        else:
+                            fenced = True
+                            fence_reason = "epoch_superseded"
+                            fenced_by_owner = rec_owner
+                            fenced_by_epoch = rec_epoch
+                            print(
+                                f"[{lib.now_iso()}] watchdog_epoch_fenced ws={ws} local_epoch={local_epoch} "
+                                f"remote_epoch={fenced_by_epoch} remote_owner={fenced_by_owner}",
+                                flush=True,
+                            )
+                    else:
+                        # Missing (HTTP 404 -> cur_rec is None) or malformed owner record (e.g. empty owner / epoch<=0):
+                        # NOT a confirmed takeover. Never SIGKILL or fire takeover_hook; treat as unconfirmed lease state.
+                        if _poll_done_bt - last_poll_err_log_ts >= 5.0:
+                            last_poll_err_log_ts = _poll_done_bt
+                            print(
+                                f"[{lib.now_iso()}] WARN watchdog_owner_record_unconfirmed ws={ws} cur_rec_present={cur_rec is not None} "
+                                f"rec_epoch={rec_epoch} rec_owner={rec_owner}",
+                                flush=True,
+                            )
+                        if lease_ttl_secs > 0.0 and _poll_done_bt >= lease_valid_until and not lease_detached:
+                            _detach_fuse_on_lease_expiry()
+            if now_m - last_flush_ts >= 0.15 or not srv_alive or fenced:
+                last_flush_ts = now_m
+                ust, flushed_deltas = _flush_usage(st)
+                if flushed_deltas and (flushed_deltas.get("put", 0) > 0 or flushed_deltas.get("multipart", 0) > 0):
+                    last_activity_ts = now_m
+                if ust["budget_state"] == "warning" and warn_logged_month != ust.get("month"):
+                    warn_logged_month = ust.get("month")
+                    print(
+                        f"[{lib.now_iso()}] WARN r2_class_a_warning ws={ws} "
+                        f"total={ust['total']['class_a']} warn={ust['warn_threshold']}",
+                        flush=True,
+                    )
+                if ust["budget_state"] == "hard_limit" and srv_alive and not fenced:
+                    # Safe shutdown of runaway writer: flush -> unmount (with brief busy grace) -> stop mnt -> FINAL flush -> stop srv
+                    print(
+                        f"[{lib.now_iso()}] HARD_LIMIT r2_class_a ws={ws} "
+                        f"total={ust['total']['class_a']} limit={ust['hard_limit']} — flushing and unmounting cleanly",
+                        flush=True,
+                    )
+                    with lib.workspace_lock(sdir, ws):
+                        st2 = lib.read_json_safe(state_json_path) or st
+                        if st2.get("status") not in ("unmounting", "unmounted", "budget_stopped", "idle_unmounted"):
+                            flushed = False
+                            if cpath and os.path.exists(cpath):
+                                try:
+                                    lib.zerofs_flush(zbin, cpath, timeout=20.0)
+                                    flushed = True
+                                except Exception:
+                                    pass
+                            pub_mnt = st2.get("public_mnt", "")
+                            busy = False
+                            if mnt:
+                                clean_ok = lib.try_clean_unmount_fuse(mnt, use_sudo=sudo_mount, expected_mount_id=mid)
+                                if not clean_ok:
+                                    # Brief grace wait for busy handles to close before lazy detach
+                                    for _ in range(6):
+                                        time.sleep(0.5)
+                                        if not (lib.find_mount_users(mnt) or (pub_mnt and lib.find_mount_users(pub_mnt))):
+                                            if lib.try_clean_unmount_fuse(mnt, use_sudo=sudo_mount, expected_mount_id=mid):
+                                                clean_ok = True
+                                                break
+                                if not clean_ok:
+                                    busy = True
+                                    print(f"[{lib.now_iso()}] WARN budget_stop_busy_mount ws={ws} mnt={mnt}", flush=True)
+                                    if cpath and os.path.exists(cpath):
+                                        try:
+                                            lib.zerofs_flush(zbin, cpath, timeout=15.0)
+                                        except Exception:
+                                            pass
+                                    lib.unmount_fuse(mnt, lazy_only=True, use_sudo=sudo_mount, expected_mount_id=mid)
+                            # Detach FUSE client first while zerofs server is still alive, then final flush!
+                            lib.terminate_pid(mnt_pid, timeout=5.0, expected_starttime=mnt_st, use_sudo=sudo_mount)
+                            if cpath and os.path.exists(cpath) and lib.pid_matches(srv_pid, srv_st):
+                                try:
+                                    lib.zerofs_flush(zbin, cpath, timeout=20.0)
+                                    flushed = True
+                                except Exception:
+                                    pass
+                            lib.terminate_pid(srv_pid, timeout=5.0, expected_starttime=srv_st)
+                            if cpath and os.path.exists(cpath):
+                                try:
+                                    os.unlink(cpath)
+                                except OSError:
+                                    pass
+                            st2["status"] = "budget_stopped"
+                            st2["desired_mounted"] = False
+                            st2["budget_stopped_at"] = lib.now_iso()
+                            st2["budget_flushed_cleanly"] = flushed
+                            st2["budget_unmount_busy"] = busy
+                            lib.write_json_atomic(state_json_path, st2)
+                    _flush_usage(st)
+                    return 0
+
+                # Safe idle auto-unmount (opt-in via idle_unmount_secs > 0; NEVER unmounts if open files or cwd inside)
+                idle_limit = float(st.get("idle_unmount_secs") or 0)
+                if idle_limit > 0 and srv_alive and not fenced:
+                    data_path = st.get("data_path") or mnt
+                    try:
+                        cur_mt = os.stat(data_path).st_mtime_ns
+                        if last_data_mtime_ns and cur_mt != last_data_mtime_ns:
+                            last_activity_ts = now_m
+                        last_data_mtime_ns = cur_mt
+                    except OSError:
+                        pass
+                    if (now_m - last_activity_ts) >= idle_limit:
+                        pub_mnt = st.get("public_mnt", "")
+                        users = lib.find_mount_users(mnt) + (lib.find_mount_users(pub_mnt) if pub_mnt and pub_mnt != mnt else [])
+                        if users:
+                            last_activity_ts = now_m
+                            print(f"[{lib.now_iso()}] idle_unmount_deferred_busy ws={ws} pids={users[:5]}", flush=True)
+                        else:
+                            with lib.workspace_lock(sdir, ws):
+                                st2 = lib.read_json_safe(state_json_path) or st
+                                if st2.get("status") == "mounted":
+                                    if cpath and os.path.exists(cpath):
+                                        try:
+                                            lib.zerofs_flush(zbin, cpath, timeout=20.0)
+                                        except Exception:
+                                            pass
+                                    # Strictly non-lazy unmount: if kernel says EBUSY, abort and stay mounted!
+                                    if lib.try_clean_unmount_fuse(mnt, use_sudo=sudo_mount, expected_mount_id=mid):
+                                        lib.terminate_pid(mnt_pid, timeout=5.0, expected_starttime=mnt_st, use_sudo=sudo_mount)
+                                        if cpath and os.path.exists(cpath) and lib.pid_matches(srv_pid, srv_st):
+                                            try:
+                                                lib.zerofs_flush(zbin, cpath, timeout=20.0)
+                                            except Exception:
+                                                pass
+                                        lib.terminate_pid(srv_pid, timeout=5.0, expected_starttime=srv_st)
+                                        if cpath and os.path.exists(cpath):
+                                            try:
+                                                os.unlink(cpath)
+                                            except OSError:
+                                                pass
+                                        st2["status"] = "idle_unmounted"
+                                        st2["desired_mounted"] = False
+                                        st2["idle_unmounted_at"] = lib.now_iso()
+                                        lib.write_json_atomic(state_json_path, st2)
+                                        _flush_usage(st2)
+                                        print(f"[{lib.now_iso()}] idle_unmounted ws={ws} after {idle_limit}s idle", flush=True)
+                                        return 0
+                                    else:
+                                        last_activity_ts = now_m
+                                        print(f"[{lib.now_iso()}] idle_unmount_aborted_ebusy ws={ws}", flush=True)
+
+            if (not srv_alive) or fenced:
+                # Re-check state.json before pre-lock SIGKILL so we never kill a clean unmount or same-host re-promote
+                if fenced:
+                    st_pre = lib.read_json_safe(state_json_path) or st
+                    if (
+                        term_requested.is_set()
+                        or st_pre.get("status") in ("unmounting", "unmounted", "idle_unmounted", "budget_stopped") or (st_pre.get("status") == "promoting" and st_pre.get("promoting_pid") and lib.pid_matches(st_pre.get("promoting_pid"), st_pre.get("promoting_starttime")))
+                        or (local_epoch is not None and st_pre.get("epoch") != local_epoch and str(st_pre.get("srv_pid")) != str(srv_pid))
+                        or (not lease_detached and mid is not None and st_pre.get("mount_id") != mid)
+                    ):
+                        return 0
+                    # Immediately SIGKILL deposed ZeroFS server + FUSE client (NEVER SIGTERM -> no graceful S3 flush!)
+                    if srv_alive and lib.pid_matches(srv_pid, srv_st):
+                        try:
+                            os.kill(int(srv_pid), signal.SIGKILL)
+                        except OSError:
+                            pass
+                    if mnt_pid and lib.pid_matches(mnt_pid, mnt_st):
+                        try:
+                            if not sudo_mount:
+                                os.killpg(int(mnt_pid), signal.SIGKILL)
+                            else:
+                                lib.terminate_pid(mnt_pid, timeout=1.0, expected_starttime=mnt_st, use_sudo=True)
+                        except Exception:
+                            pass
+                    if mnt:
+                        try:
+                            if lib.is_fuse_mounted(mnt, expected_mount_id=mid):
+                                lib.unmount_fuse(mnt, lazy_only=True, use_sudo=sudo_mount, expected_mount_id=mid)
+                        except Exception as ue:
+                            print(f"[{lib.now_iso()}] WARN watchdog_unmount_fuse ws={ws}: {ue}", flush=True)
+                with lib.workspace_lock(sdir, ws):
+                    st2 = lib.read_json_safe(state_json_path) or st
+                    if (
+                        st2.get("status") in ("unmounting", "unmounted", "idle_unmounted", "budget_stopped") or (st2.get("status") == "promoting" and st2.get("promoting_pid") and lib.pid_matches(st2.get("promoting_pid"), st2.get("promoting_starttime")))
+                        or (local_epoch is not None and st2.get("epoch") != local_epoch and str(st2.get("srv_pid")) != str(srv_pid))
+                        or (not lease_detached and mid is not None and st2.get("mount_id") != mid)
+                    ):
+                        return 0
+                    try:
+                        if mnt and lib.is_fuse_mounted(mnt, expected_mount_id=mid):
+                            lib.unmount_fuse(mnt, lazy_only=True, use_sudo=sudo_mount, expected_mount_id=mid)
+                    except Exception:
+                        pass
+                    try:
+                        if mnt_pid and lib.pid_matches(mnt_pid, mnt_st):
+                            lib.terminate_pid(mnt_pid, timeout=1.5, expected_starttime=mnt_st, use_sudo=sudo_mount)
+                    except Exception:
+                        pass
+                    if fenced:
+                        _wd_inodes = st2.get("runtime_file_inodes") or {}
+                        for sp in (st2.get("sock_9p"), st2.get("sock_rpc"), st2.get("cfg_path")):
+                            if sp:
+                                lib.unlink_if_inode_matches(sp, _wd_inodes.get(sp), allow_if_unknown=False)
+                        _cpath2 = st2.get("cfg_path") or ""
+                        if _cpath2:
+                            _clink2 = os.path.join(os.path.dirname(_cpath2), "zerofs.toml")
+                            lib.unlink_compat_symlink_if_ours(_clink2, os.path.basename(_cpath2))
+                        st2["status"] = "fenced"
+                        st2["fenced_reason"] = fence_reason or "zerofs_fenced"
+                        st2["fenced_at"] = lib.now_iso()
+                        st2["fenced_by_owner"] = fenced_by_owner
+                        st2["fenced_by_epoch"] = fenced_by_epoch
+                    else:
+                        st2["status"] = "crashed"
+                    st2["watchdog_cleaned_at"] = lib.now_iso()
+                    lib.write_json_atomic(state_json_path, st2)
+                _flush_usage(st)
+                print(
+                    f"[{lib.now_iso()}] watchdog cleaned mount={mnt} reason={fence_reason if fenced else 'crashed'}",
+                    flush=True,
+                )
+                # Run optional takeover hook ONLY on fencing, AFTER FUSE teardown so hook never extends stale-read window
+                hook_cmd = st.get("takeover_hook")
+                if fenced and hook_cmd:
+                    hook_timeout = float(st.get("takeover_hook_timeout_secs") or 15.0)
+                    hook_res = _run_takeover_hook(
+                        hook_cmd,
+                        hook_timeout,
+                        {
+                            "GRAIL_DATASET": ws,
+                            "GRAIL_HOST_ID": local_host_id,
+                            "GRAIL_MOUNT_PATH": st.get("public_mnt") or mnt,
+                            "GRAIL_LOCAL_EPOCH": local_epoch,
+                            "GRAIL_NEW_EPOCH": fenced_by_epoch,
+                            "GRAIL_NEW_OWNER": fenced_by_owner,
+                            "GRAIL_FENCE_REASON": fence_reason or "zerofs_fenced",
+                        },
+                        ws,
+                        term_event=term_requested,
+                    )
+                    with lib.workspace_lock(sdir, ws):
+                        st3 = lib.read_json_safe(state_json_path)
+                        if (
+                            st3
+                            and st3.get("status") == "fenced"
+                            and (local_epoch is None or st3.get("epoch") == local_epoch)
+                            and (lease_detached or mid is None or st3.get("mount_id") == mid)
+                        ):
+                            st3["takeover_hook_result"] = hook_res
+                            lib.write_json_atomic(state_json_path, st3)
+                return 0
+
+            time.sleep(0.25)
+    finally:
+        if ot_proc is not None and ot_proc.poll() is None:
+            try:
+                ot_proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    ot_proc.terminate()
+                    ot_proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        ot_proc.kill()
+                    except Exception:
+                        pass
+        stop_evt.set()
+        if ot_thread is not None:
+            ot_thread.join(timeout=2.0)
+        _flush_usage(lib.read_json_safe(state_json_path) or st0)
+
+
+# ---------------- Argument Parser ----------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="bot-ws", description="ZeroFS-on-S3 Workspace Manager CLI")
+    p.add_argument("--config", help="Optional TOML/JSON config file path (or BOT_WS_CONFIG)")
+    p.add_argument("--state-dir", help="Persistent non-secret state directory (or BOT_WS_STATE_DIR)")
+    p.add_argument("--runtime-dir", help="Tmpfs runtime directory for secret-bearing zerofs.toml (or BOT_WS_RUNTIME_DIR)")
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    for cname, chelp in (("mount", "Mount a workspace"), ("handover", "Cold-start handover a workspace")):
+        sp = sub.add_parser(cname, help=chelp)
+        sp.add_argument("workspace")
+        sp.add_argument("--mnt", required=True)
+        sp.add_argument("--flush-secs", type=int, default=10)
+        sp.add_argument("--mem-gb", type=float, default=0.25)
+        sp.add_argument("--disk-gb", type=float, default=1.0)
+        sp.add_argument("--access", default="root", choices=["owner", "root", "all"])
+        sp.add_argument("--writeback", default="true", choices=["true", "false"])
+        sp.add_argument("--cache-dir", default=None)
+        sp.add_argument("--reclaim-dead-pct", type=int, default=None)
+        sp.add_argument("--sudo-mount", action="store_true", help="Mount onto root:root 0755 dir via sudo --access all")
+        sp.add_argument("--guard-mode", default="none", choices=["none", "sudo", "rootless"])
+        sp.add_argument("--budget-warn", type=int, default=r2_usage.DEFAULT_CLASS_A_WARN)
+        sp.add_argument("--budget-hard-limit", type=int, default=r2_usage.DEFAULT_CLASS_A_HARD_LIMIT)
+        sp.add_argument("--budget-per-volume-limit", type=int, default=None)
+        sp.add_argument("--unsafe-bypass-epoch", action="store_true", help="Bypass grailctl S3 epoch ownership guard")
+        sp.add_argument("--watchdog", action="store_true")
+        sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("unmount", help="Cleanly flush and unmount a workspace")
+    sp.add_argument("workspace")
+    sp.add_argument("--json", action="store_true")
+
+    sp_cp = sub.add_parser("checkpoint", help="Manage ZeroFS checkpoints")
+    sp_cp.add_argument("cp_action", choices=["create", "list", "delete"])
+    sp_cp.add_argument("workspace")
+    sp_cp.add_argument("name", nargs="?", default=None)
+    sp_cp.add_argument("--allow-persistent-checkpoint", action="store_true")
+    sp_cp.add_argument("--json", action="store_true")
+
+    sp_br = sub.add_parser("branch", help="[DISABLED in v1] Manage copy-on-write branches")
+    sub_br = sp_br.add_subparsers(dest="branch_action", required=True)
+
+    sp_bc = sub_br.add_parser("create", help="Create OverlayFS branch from RO checkpoint")
+    sp_bc.add_argument("workspace")
+    sp_bc.add_argument("branch")
+    sp_bc.add_argument("--from", dest="from_checkpoint", required=True)
+    sp_bc.add_argument("--mnt", required=True)
+    sp_bc.add_argument("--json", action="store_true")
+
+    sp_bs = sub_br.add_parser("sync", help="Sync OverlayFS upperdir delta to S3")
+    sp_bs.add_argument("workspace")
+    sp_bs.add_argument("branch")
+    sp_bs.add_argument("--json", action="store_true")
+
+    sp_brs = sub_br.add_parser("restore", help="Restore branch delta from S3 and remount OverlayFS")
+    sp_brs.add_argument("workspace")
+    sp_brs.add_argument("branch")
+    sp_brs.add_argument("--from", dest="from_checkpoint", required=True)
+    sp_brs.add_argument("--mnt", required=True)
+    sp_brs.add_argument("--json", action="store_true")
+
+    sp_brm = sub_br.add_parser("rm", help="Unmount and remove local branch state")
+    sp_brm.add_argument("workspace")
+    sp_brm.add_argument("branch")
+    sp_brm.add_argument("--json", action="store_true")
+
+    sp_m = sub.add_parser("merge", help="[DISABLED in v1] 3-way merge branches")
+    sp_m.add_argument("workspace")
+    sp_m.add_argument("--base", required=True)
+    sp_m.add_argument("--branches", required=True)
+    sp_m.add_argument("--resolutions", default=None)
+    sp_m.add_argument("--publish", action="store_true")
+    sp_m.add_argument("--json", action="store_true")
+
+    sp_st = sub.add_parser("status", help="Show active mounts, RSS, fencing status, R2 usage")
+    sp_st.add_argument("workspace", nargs="?", default=None)
+    sp_st.add_argument("--json", action="store_true")
+
+    sp_doc = sub.add_parser("doctor", help="Detect and optionally clean stale FUSE mounts & orphan processes")
+    sp_doc.add_argument("--fix", action="store_true")
+    sp_doc.add_argument("--json", action="store_true")
+
+    sp_wd = sub.add_parser("_watchdog")
+    sp_wd.add_argument("state_json_path")
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.cmd == "_watchdog":
+        return cmd_watchdog(args.state_json_path)
+
+    if args.cmd in ("branch", "merge") and not experimental_branches_allowed():
+        print(json.dumps({
+            "ok": False,
+            "error": f"'{args.cmd}' is disabled in v1 (set BOT_WS_ALLOW_EXPERIMENTAL_BRANCHES=1 for legacy tests)"
+        }), file=sys.stderr)
+        return 2
+
+    cfg = load_cfg(args)
+    try:
+        if args.cmd == "mount":
+            return cmd_mount(args, cfg, is_handover=False)
+        if args.cmd == "handover":
+            return cmd_mount(args, cfg, is_handover=True)
+        if args.cmd == "unmount":
+            return cmd_unmount(args, cfg)
+        if args.cmd == "checkpoint":
+            return cmd_checkpoint(args, cfg)
+        if args.cmd == "branch":
+            if args.branch_action == "create":
+                return cmd_branch_create(args, cfg)
+            if args.branch_action == "sync":
+                return cmd_branch_sync(args, cfg)
+            if args.branch_action == "restore":
+                return cmd_branch_restore(args, cfg)
+            if args.branch_action == "rm":
+                return cmd_branch_rm(args, cfg)
+        if args.cmd == "merge":
+            return cmd_merge(args, cfg)
+        if args.cmd == "status":
+            return cmd_status(args, cfg)
+        if args.cmd == "doctor":
+            return cmd_doctor(args, cfg)
+    except OwnershipBypassError as e:
+        print(json.dumps({"ok": False, "error": lib.redact_secrets(str(e), cfg), "reason": "managed_by_grailctl"}, indent=2), file=sys.stderr)
+        return 4
+    except lib.InvalidPasswordError as e:
+        print(json.dumps({"ok": False, "error": lib.redact_secrets(str(e), cfg)}, indent=2), file=sys.stderr)
+        return 3
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": lib.redact_secrets(str(e), cfg)}, indent=2), file=sys.stderr)
+        return 1
+    return 0
+
+
+def load_cfg(args) -> dict:
+    return lib.load_config(
+        config_path=args.config,
+        state_dir_override=args.state_dir,
+        runtime_dir_override=getattr(args, "runtime_dir", None),
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

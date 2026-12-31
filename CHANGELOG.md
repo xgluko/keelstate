@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to Keelstate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-31
+
+First public release.
+
+### Added
+- `keelstate` coordinator with `preflight`, `promote`, `status`, `flush`, `unmount`, `reconcile` and `usage`.
+- S3 ownership record with compare-and-swap epoch takeover and stale-writer fencing.
+- `bot-ws` workspace manager for ZeroFS mounts, watchdogs and stale-mount cleanup.
+- Per-host monthly Class A/B usage ledger with Class A warning and hard limits.
+- `default` and `mirror` sync profiles.
+- Optional ZeroFS 2.3.7 cost-tuning patch (`--cost-tuning`): paginated segment sweep, longer sweep and GC intervals, slower idle polling, optional skip of the compatibility probe.
+- Installer that downloads pinned ZeroFS 2.3.7 and verifies SHA-256.
+- Local takeover/failback demo on `rclone serve s3`, MinIO or an R2 canary bucket.
+- Fleet tools in `fleet/`: supervised sync daemon (`keelstate-sync-daemon.sh`, `keelstate-watch-sync.py`), copy/verify/rollback (`keelstate-migrate.py`), standby takeover and failback (`keelstate-standby.sh`), primary failover and pull-back (`keelstate-failover.sh`), three-way merge-back (`keelstate-merge-back.py`), roster sync, health check, budget reconciliation and primary liveness watcher. Paths and hosts are configurable.
+- Offline regression suite for the fleet tools (`tests/regression/`).
+- Documentation: architecture, fleet mode, failover runbook, benchmarks and cost model, comparison.
+- Dockerfile and GitHub Actions CI.
+- Experimental point-in-time history, `keelstate history` (`list`, `show`, `snapshot`, `restore`, `prune`) and `bin/keelstate-history`, with encrypted copy-on-write snapshots. Off by default (`pitr_enabled=false`). Restore writes into a new directory; in-place `restore --promote` is refused with exit code 2. Daily prune helper: `scripts/keelstate-pitr-maintenance.py`.
+- `keelstate cadence`: priority-lane sync interval of 30 s by default (down from 90 s) with a graduated budget guard.
+- The fleet sync daemon uses `keelstate cadence --priority` for priority datasets (30 s with the budget guard, pause on exit code 7) and falls back to 90 s if cadence is unavailable.
+- Opt-in SQLite WAL-shipping lane, `keelstate sqlite-lane`, with retention GC. Off by default.
+- Experimental lease polling (`fencing_poll_secs`) that shortens stale reads from about 25 s to about 7 s. Off by default (`fencing_poll_secs=0`).
+- Optional takeover hook.
+- UTC month rollover fix in the usage ledger.
+- Per-instance runtime files, so fencing one workspace no longer removes the files of a successor on the same host.
+- `docs/known-issues.md`.
+
+### Changed
+- License of Keelstate's own code: MIT. The ZeroFS patch stays AGPL-3.0.
+- The CLI finds ZeroFS in `~/.local/share/keelstate/bin` or on `PATH` when it is not next to the checkout.
+
+### Known limitations
+- Production mode is replication from local folders; failover is operator-initiated.
+- One writer per dataset; no shared read-write volumes.
+- A stale idle writer can serve cached reads until its next manifest poll (up to about 30 s with `--cost-tuning`, measured 25.0–25.4 s).
+- Orphan segment deletion was verified in milestone 8 on a real sealed orphan segment (stock and patched ZeroFS, local S3 and live R2).
+- PITR is experimental, off by default and restore-to-path only; snapshots can drop out of history under a concurrent or delayed (>30 s) handover. See `docs/known-issues.md`.
+- Known P2 fencing issues: residual cases of recognising a displaced predecessor on failback, and a narrow race with a promoter stopped by `SIGSTOP`. See `docs/known-issues.md`.
