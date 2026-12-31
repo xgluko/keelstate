@@ -86,4 +86,4 @@ The patch is opt-in (`keelstate promote --cost-tuning`) and needs the patched bi
 
 ## Trust and secrets
 
-Data in the bucket is encrypted by ZeroFS with a per-dataset password. Bucket credentials and the password are supplied through environment variables or a secret manager; they are written only to tmpfs runtime files and are never printed. See [SECURITY.md](../SECURITY.md).
+Data in the bucket is encrypted by ZeroFS with a per-dataset password. Bucket credentials and the password are supplied through environment variables or a secret manager; they are written only to tmpfs runtime files and are never printed. See [SECURITY.md](https://github.com/xgluko/keelstate/blob/main/SECURITY.md).
