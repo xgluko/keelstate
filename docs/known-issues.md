@@ -1,6 +1,6 @@
 # Known issues in Keelstate v0.1.0
 
-This page lists known issues of the v0.1.0 release, including experimental features that are off by default. General limitations are in the [README](../README.md#limitations).
+This page lists known issues of the v0.1.0 release, including experimental features that are off by default. General limitations are in the [README](https://github.com/xgluko/keelstate#limitations).
 
 ## Defaults
 

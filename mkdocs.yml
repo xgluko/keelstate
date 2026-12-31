@@ -1,0 +1,82 @@
+site_name: Keelstate
+site_description: Durable, encrypted state for AI agents, with one fenced writer and verified takeover in seconds.
+site_url: https://xgluko.github.io/keelstate/
+repo_url: https://github.com/xgluko/keelstate
+repo_name: xgluko/keelstate
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  logo: assets/logo-512.png
+  favicon: assets/logo-512.png
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+plugins:
+  - search
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: ignore
+
+nav:
+  - Home: index.md
+  - Architecture: architecture.md
+  - Operations:
+      - Fleet Mode: fleet-mode.md
+      - Failover Runbook: failover-runbook.md
+  - Evaluation:
+      - Benchmarks & Cost Model: benchmarks.md
+      - Comparison: comparison.md
+  - Reference:
+      - Known Issues: known-issues.md
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/xgluko/keelstate
+    - icon: fontawesome/brands/x-twitter
+      link: https://x.com/keelstatedev
