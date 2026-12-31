@@ -186,6 +186,7 @@ More detail: [docs/known-issues.md](docs/known-issues.md) and [Limitations](#lim
 - [docs/benchmarks.md](docs/benchmarks.md): measurements, method, cost model
 - [docs/comparison.md](docs/comparison.md): how Keelstate compares with backup, sync, replication and platform alternatives
 - [docs/known-issues.md](docs/known-issues.md): known issues and experimental features in v0.1.0
+- [How we built Keelstate](https://xgluko.github.io/keelstate/blog/how-we-built-keelstate/): the problem, design, failover drill, benchmarks and limitations
 - [SECURITY.md](SECURITY.md): threat model, secret handling, reporting
 - [CHANGELOG.md](CHANGELOG.md)
 
