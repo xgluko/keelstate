@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo-512.png" alt="Keelstate logo" width="160">
+</p>
+
 # Keelstate
 
 **Durable, encrypted state for AI agents, with one fenced writer and verified takeover in seconds.**
