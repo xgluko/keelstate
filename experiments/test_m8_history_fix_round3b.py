@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Round 3b regression tests (final review of f13124f). Offline mock S3."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import os
 import sys
@@ -37,7 +41,7 @@ class Round3b(unittest.TestCase):
                 pass
         finally:
             c.request = orig
-        out = os.path.join(tempfile.mkdtemp(), "o")
+        out = os.path.join(_proc.mkdtemp(), "o")
         st.restore("latest", to_dir=out)
         self.assertEqual(content(live), content(out), "live diverged from committed head")
         self.assertEqual(content(live), "OLD")
@@ -69,4 +73,5 @@ class Round3b(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

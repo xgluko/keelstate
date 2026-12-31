@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Regressions for independent review findings in the RPO budget guard."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime
 import os
 import sys
@@ -73,4 +77,5 @@ class ReviewRegressions(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

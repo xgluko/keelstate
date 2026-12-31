@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Direct promote/unmount after a crash following an S3 epoch rollback must preserve live data."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import json
 import os
 import shutil
@@ -65,7 +69,7 @@ PROMOTE = ["--guard-mode", "rootless", "--profile", "mirror", "--cost-tuning"]
 
 
 def main():
-    wd = tempfile.mkdtemp(prefix="grail-m8-unrec-")
+    wd = _proc.mkdtemp(prefix="grail-m8-unrec-")
     wrapper = os.path.join(wd, "ctl")
     with open(wrapper, "w") as f:
         f.write(WRAPPER)
@@ -73,7 +77,7 @@ def main():
     s3dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3dir, "bkt"))
     port = T.free_port()
-    proc = subprocess.Popen(
+    proc = _proc.spawn(
         [shutil.which("rclone") or "rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{port}", "--auth-key", "ak123456,sk123456"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -236,4 +240,5 @@ def lib_mounted(env, ds, state):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

@@ -13,6 +13,10 @@ Asserts for BOTH binaries:
   - Live data (live.bin) reads back with identical SHA-256.
   - A malformed/unverifiable dummy segment is safely refused (explaining M7).
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import hashlib
 import http.client
 import http.server
@@ -202,11 +206,11 @@ def main() -> int:
     got_sha = sha256_file(PATCHED_ZEROFS)
     assert got_sha == EXPECTED_PATCHED_SHA, f"Patched sha mismatch: {got_sha} != {EXPECTED_PATCHED_SHA}"
 
-    wd = tempfile.mkdtemp(prefix="grail-m8-orphan-")
+    wd = _proc.mkdtemp(prefix="grail-m8-orphan-")
     s3dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3dir, "bkt"), exist_ok=True)
     rc_port = free_port()
-    rc_proc = subprocess.Popen(
+    rc_proc = _proc.spawn(
         [shutil.which("rclone") or "rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{rc_port}", "--auth-key", "ak123456,sk123456"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -373,4 +377,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

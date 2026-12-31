@@ -4,6 +4,10 @@ End-to-End Regression Suite (R13-R16) for bot-ws Workspace Manager CLI.
 Single-command run: python3 ./experiments/test_bot_ws_e2e.py
 Outputs JSON report to ./experiments/bot-ws-e2e-report.json
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import hashlib
 import json
 import os
@@ -66,7 +70,7 @@ def run_bot_ws(args: list, env: dict, check: bool = True, timeout: float = 60.0)
 
 def main() -> int:
     t0 = time.monotonic()
-    workdir = tempfile.mkdtemp(prefix="zfs-s3-e2e-")
+    workdir = _proc.mkdtemp(prefix="zfs-s3-e2e-")
     s3_dir = os.path.join(workdir, "s3data")
     os.makedirs(os.path.join(s3_dir, "e2ebucket"), exist_ok=True)
     s3_port = find_free_port()
@@ -92,7 +96,7 @@ def main() -> int:
     env_c = {**base_env, "BOT_WS_STATE_DIR": state_c}
 
     rclone_log = open(os.path.join(workdir, "rclone.log"), "w")
-    rclone_p = subprocess.Popen(
+    rclone_p = _proc.spawn(
         [RCLONE, "serve", "s3", s3_dir, "--addr", f"127.0.0.1:{s3_port}", "--auth-key", f"{AK},{SK}"],
         stdout=rclone_log, stderr=subprocess.STDOUT,
     )
@@ -468,4 +472,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

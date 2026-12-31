@@ -1,6 +1,10 @@
 
 #!/usr/bin/env python3
 """Regression tests for independent-review findings in the optional SQLite lane."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import json
 import os
 import sqlite3
@@ -359,4 +363,5 @@ class ReviewTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

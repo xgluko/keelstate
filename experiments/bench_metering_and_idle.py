@@ -4,6 +4,10 @@ Metering accuracy + 10-minute idle traffic + realistic light workload benchmark.
 Compares zerofs otrace (r2_usage.json) against wan-s3-proxy HTTP ground truth.
 Strictly scoped to its own temp directory; never touches live R2 or other processes.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import argparse
 import json
 import os
@@ -74,7 +78,7 @@ def main() -> int:
     ap.add_argument("--report", default=os.path.join(ROOT, "experiments", "metering-idle-report.json"))
     args = ap.parse_args()
 
-    wd = tempfile.mkdtemp(prefix="grail-idle-bench-")
+    wd = _proc.mkdtemp(prefix="grail-idle-bench-")
     s3_dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3_dir, "benchbkt"), exist_ok=True)
     rclone_port = free_port()
@@ -84,12 +88,12 @@ def main() -> int:
 
     rclog = open(os.path.join(wd, "rclone.log"), "w")
     pxlog = open(os.path.join(wd, "proxy.log"), "w")
-    rc_proc = subprocess.Popen(
+    rc_proc = _proc.spawn(
         [RCLONE, "serve", "s3", s3_dir, "--addr", f"127.0.0.1:{rclone_port}", "--auth-key", f"{ak},{sk}"],
         stdout=rclog, stderr=subprocess.STDOUT,
     )
     wait_port(rclone_port)
-    px_proc = subprocess.Popen(
+    px_proc = _proc.spawn(
         [WAN_PROXY, "-listen", f"127.0.0.1:{proxy_port}", "-upstream", f"http://127.0.0.1:{rclone_port}",
          "-rtt-ms", "0", "-jitter-ms", "0", "-stats-port", str(stats_port)],
         stdout=pxlog, stderr=subprocess.STDOUT,
@@ -132,7 +136,7 @@ def main() -> int:
         otrace_samples = []
         stop_tap = threading.Event()
         mfd, sfd = pty.openpty()
-        tap_p = subprocess.Popen([ZEROFS, "otrace", "-c", cfg_path], stdout=sfd, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, close_fds=True)
+        tap_p = _proc.spawn([ZEROFS, "otrace", "-c", cfg_path], stdout=sfd, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, close_fds=True)
         os.close(sfd)
         def tap_reader():
             buf = ""
@@ -349,4 +353,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

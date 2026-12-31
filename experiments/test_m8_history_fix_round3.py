@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Round 3 regression tests (review of ad67ed2): competing writer 412, concurrent promotions, pre-dispatch interrupt."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import os
 import subprocess
@@ -29,7 +33,7 @@ class Round3(unittest.TestCase):
             if method == "PUT" and key.endswith(".kpack") and not state["done"]:
                 state["done"] = True
                 c.request = orig
-                src = tempfile.mkdtemp()
+                src = _proc.mkdtemp()
                 write(os.path.join(src, "a.txt"), "SNAPSHOT-C\n")
                 st.snapshot(src, expected_epoch=1, force=True)
                 c.request = competing
@@ -116,13 +120,13 @@ class Round3(unittest.TestCase):
             pickle.dump({"client": c, "epoch": st.epoch_store}, fh)
         sp = os.path.join(parent, "child.py")
         write(sp, script)
-        a = subprocess.Popen([sys.executable, sp, "A", blob_path], stdout=subprocess.PIPE, text=True)
+        a = _proc.spawn([sys.executable, sp, "A", blob_path], stdout=subprocess.PIPE, text=True)
         for _ in range(200):
             if os.path.exists(paused):
                 break
             time.sleep(0.05)
         self.assertTrue(os.path.exists(paused), "A did not pause")
-        b = subprocess.Popen([sys.executable, sp, "B", blob_path], stdout=subprocess.PIPE, text=True)
+        b = _proc.spawn([sys.executable, sp, "B", blob_path], stdout=subprocess.PIPE, text=True)
         time.sleep(1.5)
         b_finished_while_a_paused = b.poll() is not None
         open(gate, "w").close()
@@ -140,4 +144,5 @@ class Round3(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

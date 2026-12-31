@@ -3,6 +3,10 @@
 Adversarial & Milestone 2b regression test suite (ADV-1 .. ADV-12).
 Strictly scoped to its own temp dir; never touches live R2 or external processes.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import json
 import os
 import re
@@ -50,13 +54,13 @@ def run_cmd(cmd: list, env: dict, timeout: float = 60.0):
 
 def main() -> int:
     t0 = time.monotonic()
-    wd = tempfile.mkdtemp(prefix="grail-m2b-adv-")
+    wd = _proc.mkdtemp(prefix="grail-m2b-adv-")
     s3_dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3_dir, "advbkt"), exist_ok=True)
     port = free_port()
     ak, sk = "advak12345", "advsk12345"
     rclog = open(os.path.join(wd, "rclone.log"), "w")
-    rc_proc = subprocess.Popen(
+    rc_proc = _proc.spawn(
         [RCLONE, "serve", "s3", s3_dir, "--addr", f"127.0.0.1:{port}", "--auth-key", f"{ak},{sk}"],
         stdout=rclog, stderr=subprocess.STDOUT,
     )
@@ -256,7 +260,7 @@ def main() -> int:
             assert rc7 == 0
             mp7 = out7["mount_path"]
             # Hold an open file handle inside mp7 via a child process
-            holder = subprocess.Popen(
+            holder = _proc.spawn(
                 [sys.executable, "-c", f"import time; f=open({os.path.join(mp7, 'held.lock')!r},'w'); f.write('lock'); f.flush(); time.sleep(30)"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -372,7 +376,7 @@ def main() -> int:
             assert rc11 == 0
             mp11 = out11["mount_path"]
             # Hold cwd inside mp11
-            cwd_holder = subprocess.Popen(
+            cwd_holder = _proc.spawn(
                 [sys.executable, "-c", "import time; time.sleep(30)"],
                 cwd=mp11, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -510,4 +514,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

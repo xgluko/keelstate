@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Round 2c regression tests for the Codex review of history-fix e81ceb8. Offline mock S3."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import datetime
 import json
@@ -43,7 +47,7 @@ def pause_snapshot_before_cas(c, st, src):
 class Round2c(unittest.TestCase):
     def test_malformed_pending_marker_aborts_prune(self):
         c, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         write(os.path.join(src, "a.txt"), "one\n")
         st.snapshot(src, expected_epoch=1)
         write(os.path.join(src, "a.txt"), "two\n")
@@ -60,7 +64,7 @@ class Round2c(unittest.TestCase):
 
     def test_prune_rejects_head_beyond_entries(self):
         c, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         for v in ("1", "2", "3"):
             write(os.path.join(src, "a.txt"), v)
             st.snapshot(src, expected_epoch=1)
@@ -75,7 +79,7 @@ class Round2c(unittest.TestCase):
 
     def test_prune_rejects_ring_emptied_between_reads(self):
         c, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         for v in ("1", "2", "3"):
             write(os.path.join(src, "a.txt"), v)
             st.snapshot(src, expected_epoch=1)
@@ -129,4 +133,5 @@ class Round2c(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

@@ -3,6 +3,10 @@
   - RPO sync-cadence policy & graduated admission/budget guard (RPO-01..RPO-06)
   - Optional near-real-time SQLite WAL-shipping lane (SQL-01..SQL-07)
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime
 import json
 import os
@@ -36,7 +40,7 @@ def free_port() -> int:
 def start_local_s3(root_dir: str):
     port = free_port()
     os.makedirs(os.path.join(root_dir, "testbucket"), exist_ok=True)
-    p = subprocess.Popen(
+    p = _proc.spawn(
         [RCLONE, "serve", "s3", root_dir, "--addr", f"127.0.0.1:{port}", "--auth-key", "pocak,pocsk"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -136,7 +140,7 @@ def run_tests():
 
     # --- RPO-05: grailctl cadence CLI (0 S3 ops, no creds needed) ---
     def t_rpo_05():
-        td = tempfile.mkdtemp(prefix="grail-rpo-cli-")
+        td = _proc.mkdtemp(prefix="grail-rpo-cli-")
         try:
             env = {k: v for k, v in os.environ.items() if not k.startswith(("BOT_WS_", "GRAIL_", "AWS_", "ZEROFS_"))}
             env["GRAIL_R2_CONFIG"] = "none"
@@ -162,7 +166,7 @@ def run_tests():
     record("RPO-06", t_rpo_06)
 
     # --- Local S3 tests for SQLite lane ---
-    tmpdir = tempfile.mkdtemp(prefix="grail-sqlite-lane-test-")
+    tmpdir = _proc.mkdtemp(prefix="grail-sqlite-lane-test-")
     s3_proc, s3_ep = start_local_s3(os.path.join(tmpdir, "s3data"))
     try:
         base_env = {k: v for k, v in os.environ.items() if not k.startswith(("BOT_WS_", "GRAIL_", "AWS_", "ZEROFS_"))}
@@ -275,8 +279,8 @@ while True:
     c.commit()
     time.sleep(0.2)
 """
-            writer = subprocess.Popen([sys.executable, "-c", writer_code])
-            shipper = subprocess.Popen(
+            writer = _proc.spawn([sys.executable, "-c", writer_code])
+            shipper = _proc.spawn(
                 [
                     sys.executable, GRAILCTL, "sqlite-lane", "--enable-sqlite-lane",
                     "--dataset", "bot-crash", "--action", "watch", "--db", db_path,
@@ -442,4 +446,5 @@ while True:
 
 
 if __name__ == "__main__":
-    run_tests()
+    with _proc.session():
+        run_tests()

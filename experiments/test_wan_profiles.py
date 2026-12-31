@@ -4,6 +4,10 @@ WAN Latency Benchmarks & Regression Suite (R17-R20) for ZFS-on-S3 (ZeroFS + bot-
 Single-command run: python3 ./experiments/test_wan_profiles.py
 Outputs JSON report to ./experiments/wan-report.json
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import hashlib
 import json
 import math
@@ -25,7 +29,7 @@ ZEROFS = "./bin/zerofs"
 WAN_PROXY = "./bin/wan-s3-proxy"
 RCLONE = "rclone"
 REMOTESSH = "<SSH_KEY_PATH>"
-REPORT_PATH = "./experiments/wan-report.json"
+REPORT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wan-report.json")
 
 AK = "wanak"
 SK = "wansk"
@@ -115,6 +119,10 @@ def run_bot_ws(args: list, env: dict, check: bool = True, timeout: float = 120.0
     return r.returncode, parsed, r.stdout, r.stderr
 
 
+LOCAL_ONLY = "--local-only" in sys.argv and __name__ == "__main__"
+_wan_runtime = {}
+
+
 def make_env(endpoint: str, state_dir: str, bucket: str = "wanbucket") -> dict:
     env = os.environ.copy()
     env.update({
@@ -125,8 +133,17 @@ def make_env(endpoint: str, state_dir: str, bucket: str = "wanbucket") -> dict:
         "BOT_WS_PASSWORD": PW,
         "BOT_WS_ALLOW_HTTP": "true",
         "BOT_WS_STATE_DIR": state_dir,
+        "BOT_WS_RUNTIME_DIR": runtime_for(state_dir),
     })
     return env
+
+
+def runtime_for(state_dir: str) -> str:
+    # Keep workspace names such as ws-r19-* out of the shared /dev/shm runtime.
+    if state_dir not in _wan_runtime:
+        workdir = os.path.dirname(state_dir)
+        _wan_runtime[state_dir] = os.path.join(workdir, "rt", str(len(_wan_runtime)))
+    return _wan_runtime[state_dir]
 
 
 class ProxyHandle:
@@ -136,7 +153,7 @@ class ProxyHandle:
         self.endpoint = f"http://127.0.0.1:{self.port}"
         self.stats_base = f"http://127.0.0.1:{self.stats_port}"
         self._log = open(log_path, "w")
-        self.proc = subprocess.Popen(
+        self.proc = _proc.spawn(
             [
                 WAN_PROXY,
                 "-listen", f"127.0.0.1:{self.port}",
@@ -280,14 +297,17 @@ def run_r20_remote_probe() -> dict:
 
 
 def main() -> int:
+    global PROFILES
+    if LOCAL_ONLY:
+        PROFILES = [p for p in PROFILES if p["id"] == "local_0ms"]
     t_start = time.monotonic()
-    workdir = tempfile.mkdtemp(prefix="zfs-s3-wan-")
+    workdir = _proc.mkdtemp(prefix="zfs-s3-wan-")
     s3_dir = os.path.join(workdir, "s3data")
     os.makedirs(os.path.join(s3_dir, "wanbucket"), exist_ok=True)
     rclone_port = find_free_port()
     rclone_url = f"http://127.0.0.1:{rclone_port}"
     rclone_log = open(os.path.join(workdir, "rclone.log"), "w")
-    rclone_p = subprocess.Popen(
+    rclone_p = _proc.spawn(
         [RCLONE, "serve", "s3", s3_dir, "--addr", f"127.0.0.1:{rclone_port}", "--auth-key", f"{AK},{SK}"],
         stdout=rclone_log, stderr=subprocess.STDOUT,
     )
@@ -398,6 +418,9 @@ def main() -> int:
             "seed_time_s": seed_s,
             "profiles": r17_profiles,
         }
+
+        if LOCAL_ONLY:
+            return 0 if r17_all_ok else 1
 
         # ==================== R18: WAN Commit & Workload Latency ====================
         r18_profiles = {}
@@ -715,7 +738,9 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 rclone_p.kill()
         rclone_log.close()
-        subprocess.run(["sudo", "-n", "rm", "-rf", workdir], capture_output=True)
+        _proc.cleanup()
+        if os.path.exists(workdir):
+            subprocess.run(["sudo", "-n", "rm", "-rf", workdir], capture_output=True)
         if os.path.exists(workdir):
             shutil.rmtree(workdir, ignore_errors=True)
 
@@ -743,4 +768,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if LOCAL_ONLY:
+        BOT_WS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "bot-ws")
+    with _proc.session():
+        sys.exit(main())

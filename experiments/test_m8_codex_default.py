@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Default-path regressions from the Codex review of 3d71f26 (poll=0)."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import json
 import os
 import shutil
@@ -92,7 +96,7 @@ def prom(wrapper, env, ds, mode=None):
 
 
 def main() -> int:
-    wd = tempfile.mkdtemp(prefix="grail-m8-codex-")
+    wd = _proc.mkdtemp(prefix="grail-m8-codex-")
     wrapper = os.path.join(wd, "faultctl")
     with open(wrapper, "w") as f:
         f.write(WRAPPER)
@@ -100,7 +104,7 @@ def main() -> int:
     s3dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3dir, "bkt"), exist_ok=True)
     rc_port = T.free_port()
-    rc_proc = subprocess.Popen(
+    rc_proc = _proc.spawn(
         [shutil.which("rclone") or "rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{rc_port}", "--auth-key", "ak123456,sk123456"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -238,4 +242,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

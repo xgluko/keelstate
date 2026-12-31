@@ -2,6 +2,10 @@
 """Comprehensive unit & adversarial tests for Keelstate PITR (pitr_lib.py)."""
 
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import datetime
 import hashlib
@@ -100,7 +104,7 @@ def make_wal_sqlite(path: str, rows: int = 200) -> None:
 
 class TestPitrUnit(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp(prefix="pitr-unit-")
+        self.tmp = _proc.mkdtemp(prefix="pitr-unit-")
         self.ws = os.path.join(self.tmp, "workspace")
         os.makedirs(self.ws)
         self.mock_s3 = MockS3Client()
@@ -296,4 +300,5 @@ class TestPitrUnit(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

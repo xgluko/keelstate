@@ -4,6 +4,10 @@ Automated Regression Suite (R0-R12) for ZFS-on-S3 PoC (Vector D: ZeroFS + Overla
 Single-command execution: python3 ./experiments/run_regressions.py
 Outputs structured JSON to ./experiments/regression-report.json
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import hashlib
 import http.client
 import http.server
@@ -399,7 +403,7 @@ enabled = false
         elif self.read_only:
             cmd += ["--read-only"]
         slog = open(self.srv_log, "a")
-        self.srv_proc = subprocess.Popen(cmd, stdout=slog, stderr=subprocess.STDOUT)
+        self.srv_proc = _proc.spawn(cmd, stdout=slog, stderr=subprocess.STDOUT)
         self.tracker.register_proc(self.srv_proc, f"zerofs-srv-{self.name}")
         if not wait_for_file(self.sock_9p, 25.0):
             raise RuntimeError(f"ZeroFS server {self.name} failed to start:\n{open(self.srv_log).read()[-2000:]}")
@@ -410,7 +414,7 @@ enabled = false
         if not self.writeback:
             mcmd += ["--writeback", "false"]
         mlog = open(self.mnt_log, "a")
-        self.mnt_proc = subprocess.Popen(mcmd, stdout=mlog, stderr=subprocess.STDOUT)
+        self.mnt_proc = _proc.spawn(mcmd, stdout=mlog, stderr=subprocess.STDOUT)
         self.tracker.register_proc(self.mnt_proc, f"zerofs-mnt-{self.name}")
         self.tracker.register_fuse(self.mnt)
         if not wait_for_mount(self.mnt, 20.0):
@@ -484,7 +488,7 @@ def dir_stats(path: str):
 
 def main():
     t_suite_start = time.monotonic()
-    workdir = tempfile.mkdtemp(prefix="zfs-s3-reg-")
+    workdir = _proc.mkdtemp(prefix="zfs-s3-reg-")
     s3_dir = os.path.join(workdir, "s3data")
     os.makedirs(os.path.join(s3_dir, "pocbucket"), exist_ok=True)
 
@@ -501,7 +505,7 @@ def main():
         # Start rclone serve s3 + meter proxy
         rclone_port = find_free_port()
         rclone_log = open(os.path.join(workdir, "rclone.log"), "w")
-        rclone_p = subprocess.Popen(
+        rclone_p = _proc.spawn(
             [RCLONE, "serve", "s3", s3_dir, "--addr", f"127.0.0.1:{rclone_port}", "--auth-key", f"{AK},{SK}"],
             stdout=rclone_log, stderr=subprocess.STDOUT
         )
@@ -769,7 +773,7 @@ try:
 except Exception as e:
     print(f"FENCED_ERR: {{type(e).__name__}}: {{e}}")
 """
-            p_probe = subprocess.Popen(["python3", "-c", probe_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p_probe = _proc.spawn(["python3", "-c", probe_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
                 out_s, err_s = p_probe.communicate(timeout=4)
                 a_probe_result = (out_s.strip() + " " + err_s.strip()).strip()
@@ -1221,7 +1225,8 @@ umount {u_mg}
 
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()
     # Exit non-zero when any recorded test did not pass, so CI fails on regressions.
     import json as _json
     try:

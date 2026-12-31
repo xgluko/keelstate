@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Regression tests for history-fix (M8 council findings on history @ 02c6f22). Offline, in-memory S3 mock."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import datetime
 import os
@@ -45,7 +49,7 @@ def race_ring_once(c):
 class TestHistoryFix(unittest.TestCase):
     def test_h01_ring_keeps_more_than_512_entries_until_prune(self):
         c, es, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         t0 = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
         for i in range(600):
             with open(os.path.join(src, "f.txt"), "w") as f:
@@ -56,21 +60,21 @@ class TestHistoryFix(unittest.TestCase):
         txgs = sorted(int(e["txg"]) for e in ring["entries"])
         self.assertEqual(len(txgs), 600)
         self.assertEqual(txgs[0], 1)
-        out = tempfile.mkdtemp() + "/r"
+        out = _proc.mkdtemp() + "/r"
         st.restore("txg:1", to_dir=out)
         with open(os.path.join(out, "f.txt")) as f:
             self.assertEqual(f.read(), "v0\n")
 
     def test_h02_failed_promote_restores_previous_target(self):
         c, es, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         with open(os.path.join(src, "a.txt"), "w") as f:
             f.write("OLD\n")
         st.snapshot(src, expected_epoch=1)
         with open(os.path.join(src, "a.txt"), "w") as f:
             f.write("NEWER\n")
         st.snapshot(src, expected_epoch=1)
-        live = tempfile.mkdtemp()
+        live = _proc.mkdtemp()
         with open(os.path.join(live, "a.txt"), "w") as f:
             f.write("LIVE-UNSYNCED-WORK\n")
         race_ring_once(c)
@@ -87,12 +91,12 @@ class TestHistoryFix(unittest.TestCase):
 
     def test_h02b_promote_without_owner_record_does_not_touch_target(self):
         c, es, st_ok = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         with open(os.path.join(src, "a.txt"), "w") as f:
             f.write("snap\n")
         st_ok.snapshot(src, expected_epoch=1)
         st = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pfx", "ds1", "master-key-for-test", "host-a", NoOwner())
-        live = tempfile.mkdtemp()
+        live = _proc.mkdtemp()
         with open(os.path.join(live, "a.txt"), "w") as f:
             f.write("LIVE\n")
         with self.assertRaises(pitr_lib.EpochFencedError):
@@ -102,7 +106,7 @@ class TestHistoryFix(unittest.TestCase):
 
     def test_h03_retry_after_crash_with_mtime_change_keeps_head_readable(self):
         c, es, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         fp = os.path.join(src, "a.txt")
         with open(fp, "w") as f:
             f.write("v1\n")
@@ -131,7 +135,7 @@ class TestHistoryFix(unittest.TestCase):
 
     def test_h04_missing_source_dir_is_rejected(self):
         c, es, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         with open(os.path.join(src, "a.txt"), "w") as f:
             f.write("data\n")
         st.snapshot(src, expected_epoch=1)
@@ -143,7 +147,7 @@ class TestHistoryFix(unittest.TestCase):
     def test_h05_prune_fails_closed_on_corrupt_entry(self):
         import json
         c, es, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         for i in range(3):
             with open(os.path.join(src, "a.txt"), "w") as f:
                 f.write(f"v{i}\n")
@@ -160,4 +164,5 @@ class TestHistoryFix(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

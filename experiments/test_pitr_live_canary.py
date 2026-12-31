@@ -2,6 +2,10 @@
 """Live end-to-end test & benchmark of Keelstate PITR on Cloudflare R2 (<CANARY_BUCKET> ONLY)."""
 
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import hashlib
 import json
@@ -65,7 +69,7 @@ def main() -> None:
 
     client = s3_epoch.S3Client(ENDPOINT, BUCKET, ak, sk, region="auto")
     epoch_store = s3_epoch.EpochStore(client, base_prefix=prefix)
-    tmp = tempfile.mkdtemp(prefix="pitr-live-")
+    tmp = _proc.mkdtemp(prefix="pitr-live-")
     ws = os.path.join(tmp, "ws")
     os.makedirs(ws)
 
@@ -300,4 +304,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

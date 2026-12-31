@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Round 2b regression tests for the Codex review of history-fix 058ada4. Offline mock S3."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import datetime
 import os
@@ -62,7 +66,7 @@ class Round2b(unittest.TestCase):
             if method == "PUT" and key.endswith("ring.json") and "if-match" in h and state["n"] == 0:
                 state["n"] = 1
                 orig(method, key, body, query, extra_headers)  # landed: TXG 3
-                src = tempfile.mkdtemp()
+                src = _proc.mkdtemp()
                 write(os.path.join(src, "a.txt"), "LATER\n")
                 st.snapshot(src, expected_epoch=1)  # TXG 4
                 st.prune(keep_hot="0s", keep_daily=0, keep_weekly=0, grace_secs=3600, expected_epoch=1)
@@ -83,7 +87,7 @@ class Round2b(unittest.TestCase):
 
     def test_empty_ring_with_positive_head_refused(self):
         c, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         write(os.path.join(src, "a.txt"), "one\n")
         st.snapshot(src, expected_epoch=1)
         write(os.path.join(src, "a.txt"), "two\n")
@@ -100,7 +104,7 @@ class Round2b(unittest.TestCase):
 
     def test_paused_writer_marker_not_expired(self):
         c, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         write(os.path.join(src, "a.txt"), "one\n")
         st.snapshot(src, expected_epoch=1)
         orig = c.request
@@ -122,7 +126,7 @@ class Round2b(unittest.TestCase):
 
     def test_publish_between_pack_list_and_ring_read_not_deleted(self):
         c, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         write(os.path.join(src, "a.txt"), "one\n")
         st.snapshot(src, expected_epoch=1)
         orig = c.request
@@ -170,7 +174,7 @@ class Round2b(unittest.TestCase):
 
     def test_legacy_dataset_under_pending_not_deleted(self):
         c, a = make("d")
-        sa = tempfile.mkdtemp()
+        sa = _proc.mkdtemp()
         write(os.path.join(sa, "a.txt"), "A\n")
         a.snapshot(sa, expected_epoch=1)
         nested = ["pfx/pitr/d/pending/sub/ring.json", "pfx/pitr/d/pending/sub/packs/gen-x/00000001-aaaa-bbbb.kpack"]
@@ -192,4 +196,5 @@ class Round2b(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

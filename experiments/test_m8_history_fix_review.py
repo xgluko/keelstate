@@ -2,6 +2,10 @@
 """Regression tests for the independent review of history-fix a7e5174 (restore --promote failure paths).
 Offline, in-memory S3 mock."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import os
 import sys
@@ -39,12 +43,12 @@ def leftovers(live):
 
 def setup_two_gens():
     c, es, st = make()
-    src = tempfile.mkdtemp()
+    src = _proc.mkdtemp()
     write(os.path.join(src, "a.txt"), "OLD\n")
     st.snapshot(src, expected_epoch=1)
     write(os.path.join(src, "a.txt"), "NEWER\n")
     st.snapshot(src, expected_epoch=1)
-    live = os.path.join(tempfile.mkdtemp(), "live")
+    live = os.path.join(_proc.mkdtemp(), "live")
     os.makedirs(live)
     write(os.path.join(live, "a.txt"), "LIVE-UNSYNCED-WORK\n")
     return c, st, live
@@ -179,4 +183,5 @@ class TestPromoteOutcome(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

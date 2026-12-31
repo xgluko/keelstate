@@ -17,6 +17,10 @@ Measures:
 
 Strict guard: <CANARY_BUCKET> ONLY, hard cap 5,000 Class A ops. Never touches <PROD_BUCKET>.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime, hashlib, hmac, http.client, http.server, json, os, secrets, shutil, signal, socket, socketserver, ssl, statistics, subprocess, sys, tempfile, threading, time
 from urllib.parse import parse_qsl, quote, urlsplit
 
@@ -314,7 +318,7 @@ def log(msg: str):
 def main() -> int:
     ak, sk = load_r2_creds()
     prefix = f"grail/drill-cost2-hardened-{int(time.time())}-{secrets.token_hex(3)}"
-    wd = tempfile.mkdtemp(prefix="grail-cost2-r2-hard-")
+    wd = _proc.mkdtemp(prefix="grail-cost2-r2-hard-")
     p_base = R2CountingProxy(ak, sk, ENDPOINT, BUCKET)
     p_eng = R2CountingProxy(ak, sk, ENDPOINT, BUCKET)
     p_full = R2CountingProxy(ak, sk, ENDPOINT, BUCKET)
@@ -604,4 +608,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

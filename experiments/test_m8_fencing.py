@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """M8 Fencing, Stale-Read Window, Lease Expiry, Reverse-Fencing RC, and Takeover Hook Suite."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import http.client
 import http.server
 import json
@@ -170,11 +174,11 @@ def wait_read_fail(path: str, t0: float, timeout: float = 15.0):
 
 
 def main() -> int:
-    wd = tempfile.mkdtemp(prefix="grail-m8-f8-")
+    wd = _proc.mkdtemp(prefix="grail-m8-f8-")
     s3dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3dir, "bkt"), exist_ok=True)
     rc_port = free_port()
-    rc_proc = subprocess.Popen(
+    rc_proc = _proc.spawn(
         [shutil.which("rclone") or "rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{rc_port}", "--auth-key", "ak123456,sk123456"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -511,4 +515,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

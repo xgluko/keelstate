@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Live R2 drill for Keelstate engine (commit 6173162 export). Runs inside pp run; never prints secrets."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import os, sys, json, time, signal, subprocess, hashlib, sqlite3, threading, secrets, shutil, re, socket, errno
 from concurrent.futures import ThreadPoolExecutor
 
@@ -735,12 +739,13 @@ def main():
     print(json.dumps(report["cleanup"]))
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:
-        import traceback
-        report["fatal"] = traceback.format_exc()[-2000:]
-        try: report["cleanup"] = cleanup()
-        except Exception: pass
-        save()
-        print("FATAL", e)
+    with _proc.session():
+        try:
+            main()
+        except Exception as e:
+            import traceback
+            report["fatal"] = traceback.format_exc()[-2000:]
+            try: report["cleanup"] = cleanup()
+            except Exception: pass
+            save()
+            print("FATAL", e)

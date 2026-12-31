@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """M5 Crash-Before-Flush Test: 30 SIGKILL rounds in mirror profile (15 tmp+rename, 15 in-place SQLite backup)."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import json, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time
 
 WT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -16,10 +20,10 @@ def ctl(args, env, check=True):
     return r.returncode, out
 
 def main():
-    wd = tempfile.mkdtemp(prefix="grail-m5-crash-")
+    wd = _proc.mkdtemp(prefix="grail-m5-crash-")
     s3dir = os.path.join(wd, "s3"); os.makedirs(os.path.join(s3dir, "bkt"), exist_ok=True)
     port = fp()
-    rc = subprocess.Popen(["rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{port}", "--auth-key", "ak123456,sk123456"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rc = _proc.spawn(["rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{port}", "--auth-key", "ak123456,sk123456"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(50):
         try: socket.create_connection(("127.0.0.1", port), timeout=0.2).close(); break
         except OSError: time.sleep(0.05)
@@ -134,4 +138,5 @@ def main():
         shutil.rmtree(wd, ignore_errors=True)
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

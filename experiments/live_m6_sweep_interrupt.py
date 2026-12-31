@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """M6 live R2: orphan sweep interrupted by SIGKILL mid-sweep, then short graceful cycles (<CANARY_BUCKET> only)."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime, hashlib, hmac, http.client, http.server, json, os, secrets, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 import xml.etree.ElementTree as ET
 from urllib.parse import parse_qsl, parse_qs, quote, urlsplit
@@ -39,7 +43,7 @@ def main():
     ak, sk, _ = bot_ws_lib.parse_grail_bundle(os.environ["GRAIL_BUNDLE"])
     endpoint = "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"; host = urlsplit(endpoint).netloc
     prefix = f"grail/drill-m6s-{int(time.time())}-{secrets.token_hex(3)}"
-    wd = tempfile.mkdtemp(prefix="grail-m6s-", dir="/tmp"); port = fp()
+    wd = _proc.mkdtemp(prefix="grail-m6s-", dir="/tmp"); port = fp()
     lock = threading.Lock(); ev = []; ctx = ssl.create_default_context(); tl = threading.local()
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -142,4 +146,5 @@ def main():
         print("FINAL", json.dumps({k: R.get(k) for k in ("prefix", "total_A", "seg_LIST_latency_s", "cleanup")}), flush=True)
         srv.shutdown(); shutil.rmtree(wd, ignore_errors=True)
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

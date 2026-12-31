@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """R-04 window: a deposed owner's ring PUT lands after the epoch advance and before the fence."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import os
 import sys
@@ -29,7 +33,7 @@ def setup():
     es = ES()
     a = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pfx", "ds1", "master-key-for-test", "host-a", es)
     b = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pfx", "ds1", "master-key-for-test", "host-b", es)
-    src = tempfile.mkdtemp()
+    src = _proc.mkdtemp()
     write(os.path.join(src, "a.txt"), "ONE\n")
     a.snapshot(src, expected_epoch=1, full=True)
     write(os.path.join(src, "a.txt"), "TWO\n")
@@ -75,7 +79,7 @@ class R04Window(unittest.TestCase):
             c.request = orig
         entries = [int(e["txg"]) for e in b.read_ring()[0]["entries"]]
         self.assertIn(1, entries, f"TXG 1 lost from ring: {entries}")
-        out = os.path.join(tempfile.mkdtemp(), "o")
+        out = os.path.join(_proc.mkdtemp(), "o")
         b.restore("txg:1", to_dir=out)
         with open(os.path.join(out, "a.txt")) as f:
             self.assertEqual(f.read().strip(), "ONE")
@@ -91,7 +95,7 @@ class R04Window(unittest.TestCase):
                 pass
         finally:
             c.request = orig
-        out = os.path.join(tempfile.mkdtemp(), "o")
+        out = os.path.join(_proc.mkdtemp(), "o")
         b.restore("latest", to_dir=out)
         with open(os.path.join(out, "a.txt")) as f:
             self.assertEqual(f.read().strip(), "TWO")
@@ -125,7 +129,7 @@ class R04Window(unittest.TestCase):
             c.request = orig
         entries = [int(e["txg"]) for e in b.read_ring()[0]["entries"]]
         self.assertIn(1, entries, f"TXG 1 lost from ring: {entries}")
-        out = os.path.join(tempfile.mkdtemp(), "o")
+        out = os.path.join(_proc.mkdtemp(), "o")
         b.restore("txg:1", to_dir=out)
         with open(os.path.join(out, "a.txt")) as f:
             self.assertEqual(f.read().strip(), "ONE")
@@ -134,7 +138,7 @@ class R04Window(unittest.TestCase):
 class CliGuards(unittest.TestCase):
     def test_keelstate_history_refuses_unmounted_mountpoint(self):
         import json, subprocess
-        td = tempfile.mkdtemp()
+        td = _proc.mkdtemp()
         reg = os.path.join(td, "reg")
         mnt = os.path.join(td, "mnt")
         os.makedirs(os.path.join(reg, "workspaces", "ds1"))
@@ -154,11 +158,11 @@ class CliGuards(unittest.TestCase):
 
     def test_promote_rc6_when_fence_fails(self):
         import json, socket, subprocess, shutil, time
-        td = tempfile.mkdtemp(prefix="rc6-")
+        td = _proc.mkdtemp(prefix="rc6-")
         s3dir = os.path.join(td, "s3")
         os.makedirs(os.path.join(s3dir, "bucket"))
         sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
-        proc = subprocess.Popen([shutil.which("rclone") or "rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{port}", "--auth-key", "pitrak,pitrsk", "--quiet"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = _proc.spawn([shutil.which("rclone") or "rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{port}", "--auth-key", "pitrak,pitrsk", "--quiet"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(0.8)
         reg = os.path.join(td, "reg"); run = os.path.join(td, "run"); mnt = os.path.join(td, "mnt")
         for d in (reg, run, mnt):
@@ -196,4 +200,5 @@ class CliGuards(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

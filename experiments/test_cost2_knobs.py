@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Cost2 regression, compatibility, crash, fencing & wire-level ground-truth metering suite."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import http.client
 import http.server
 import json
@@ -145,11 +149,11 @@ def main() -> int:
     assert os.path.exists(PATCHED_ZEROFS), f"Missing patched zerofs at {PATCHED_ZEROFS}"
     assert os.path.exists(F467_CTL), f"Missing f46765f grailctl at {F467_CTL}"
 
-    wd = tempfile.mkdtemp(prefix="grail-cost2-test-")
+    wd = _proc.mkdtemp(prefix="grail-cost2-test-")
     s3dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3dir, "bkt"), exist_ok=True)
     rc_port = free_port()
-    rc_proc = subprocess.Popen(
+    rc_proc = _proc.spawn(
         ["rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{rc_port}", "--auth-key", "ak123456,sk123456"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -440,4 +444,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

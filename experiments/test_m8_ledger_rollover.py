@@ -11,6 +11,10 @@ Tests:
   4. Process restart after rollover preserves both months with no loss and no double counting.
   5. Cross-timezone consistency (UTC-8 America/Los_Angeles at 2027-01-01 02:00 UTC == 2027-01).
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import calendar
 import importlib.util
 import json
@@ -72,7 +76,7 @@ def test_1_msk_pre_midnight_utc():
 def test_2_cycle_straddling_midnight_utc_in_msk():
     """Cycle straddling 2026-12-31T23:59:55Z -> 2027-01-01T00:00:05Z with TZ=Europe/Moscow."""
     _set_tz("Europe/Moscow")
-    td = tempfile.mkdtemp(prefix="test-m8-rollover-")
+    td = _proc.mkdtemp(prefix="test-m8-rollover-")
     try:
         t_before = _utc_ts(2026, 12, 31, 23, 59, 55)  # 2027-01-01 02:59:55 MSK!
         t_after = _utc_ts(2027, 1, 1, 0, 0, 5)        # 2027-01-01 03:00:05 MSK!
@@ -119,7 +123,7 @@ def test_3_otrace_buffer_straddling_midnight_utc():
     assert hasattr(bot_ws, "_record_pending_otrace_op"), "bot-ws missing month-aware _record_pending_otrace_op helper"
     assert hasattr(bot_ws, "_flush_pending_otrace_ops"), "bot-ws missing month-aware _flush_pending_otrace_ops helper"
 
-    td = tempfile.mkdtemp(prefix="test-m8-otrace-")
+    td = _proc.mkdtemp(prefix="test-m8-otrace-")
     try:
         lock = threading.Lock()
         pending = {}
@@ -157,7 +161,7 @@ def test_3_otrace_buffer_straddling_midnight_utc():
 def test_4_restart_after_rollover_no_loss_no_double_count():
     """Fresh subprocess after UTC rollover preserves both months and adds cleanly without double counting."""
     _set_tz("Europe/Moscow")
-    td = tempfile.mkdtemp(prefix="test-m8-restart-")
+    td = _proc.mkdtemp(prefix="test-m8-restart-")
     try:
         t_dec = _utc_ts(2026, 12, 31, 23, 59, 58)
         t_jan1 = _utc_ts(2027, 1, 1, 0, 0, 3)
@@ -216,7 +220,7 @@ def test_6_otrace_flush_retry_no_loss_no_double_count():
     """If flushing month 2 fails after month 1 succeeds, month 1 is NOT re-queued (no double count) and month 2 IS preserved."""
     _set_tz("Europe/Moscow")
     bot_ws = _load_bot_ws_module()
-    td = tempfile.mkdtemp(prefix="test-m8-retry-")
+    td = _proc.mkdtemp(prefix="test-m8-retry-")
     try:
         lock = threading.Lock()
         pending = {}
@@ -252,7 +256,7 @@ def test_6_otrace_flush_retry_no_loss_no_double_count():
 
 def test_7_grailctl_usage_cli_utc_month():
     """grailctl usage CLI reports UTC month and timezone='UTC' under TZ=Europe/Moscow."""
-    td = tempfile.mkdtemp(prefix="test-m8-cli-")
+    td = _proc.mkdtemp(prefix="test-m8-cli-")
     try:
         cfg_path = os.path.join(td, "cfg.json")
         reg_dir = os.path.join(td, "reg")
@@ -316,4 +320,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

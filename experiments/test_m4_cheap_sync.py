@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """M4 Cheap-Sync regression & bidirectional cross-version compatibility suite (6e4b2f5 <-> cheap-sync)."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import json, tomllib, os, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time
 
 WT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -19,10 +23,10 @@ def run_ctl(ctl, args, env, timeout=60):
 
 def main():
     assert os.path.exists(OLD_CTL), f"Missing baseline grailctl at {OLD_CTL}"
-    wd = tempfile.mkdtemp(prefix="grail-m4-test-")
+    wd = _proc.mkdtemp(prefix="grail-m4-test-")
     s3dir = os.path.join(wd, "s3"); os.makedirs(os.path.join(s3dir, "bkt"), exist_ok=True)
     port = free_port()
-    rc_proc = subprocess.Popen(
+    rc_proc = _proc.spawn(
         ["rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{port}", "--auth-key", "ak123456,sk123456"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -234,4 +238,5 @@ def main():
         shutil.rmtree(wd, ignore_errors=True)
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

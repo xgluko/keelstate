@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Short live PITR v1 check on <CANARY_BUCKET> under history-v1-<ts>/ only. Cleans up in finally."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import hashlib, json, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,7 +32,7 @@ def main():
     assert prefix.startswith("history-v1-")
     client = s3_epoch.S3Client(ENDPOINT, BUCKET, ak, sk, region="auto")
     es = s3_epoch.EpochStore(client, base_prefix=prefix)
-    tmp = tempfile.mkdtemp(prefix="hv1-live-")
+    tmp = _proc.mkdtemp(prefix="hv1-live-")
     rep = {"bucket": BUCKET, "prefix": prefix, "steps": {}}
     ds = "hv1"
     try:
@@ -124,4 +128,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

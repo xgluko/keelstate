@@ -11,6 +11,10 @@ Runs two deterministic empirical scenarios in one command (~3.5 min total):
       reclamation at ~120s (RECLAIM_RETRY_DELAY 60s + INFLIGHT_FLOOR_SECS 60s) + 100% integrity.
 Outputs structured JSON to ./experiments/r10-gc-report.json
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import hashlib
 import json
 import os
@@ -139,12 +143,12 @@ enabled = false
     env = os.environ.copy()
     env["RUST_LOG"] = "zerofs::fs::store::extent::reclaim=debug,info"
     slog = open(slog_path, "w")
-    sp = subprocess.Popen([ZEROFS, "run", "-c", cfg], env=env, stdout=slog, stderr=subprocess.STDOUT)
+    sp = _proc.spawn([ZEROFS, "run", "-c", cfg], env=env, stdout=slog, stderr=subprocess.STDOUT)
     for _ in range(150):
         if os.path.exists(s9) and os.path.exists(sr):
             break
         time.sleep(0.1)
-    mp = subprocess.Popen([ZEROFS, "mount", f"unix:{s9}", mnt, "--access", "owner"],
+    mp = _proc.spawn([ZEROFS, "mount", f"unix:{s9}", mnt, "--access", "owner"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(150):
         if f" {mnt} " in open("/proc/mounts").read():
@@ -171,12 +175,12 @@ def stop_zerofs(z: dict):
 
 def main() -> int:
     t_all = time.monotonic()
-    workdir = tempfile.mkdtemp(prefix="zfs-s3-gc-r10-", dir="/tmp")
+    workdir = _proc.mkdtemp(prefix="zfs-s3-gc-r10-", dir="/tmp")
     s3_dir = os.path.join(workdir, "s3")
     os.makedirs(os.path.join(s3_dir, "gcbucket"), exist_ok=True)
     port = find_free_port()
     endpoint = f"http://127.0.0.1:{port}"
-    rp = subprocess.Popen([RCLONE, "serve", "s3", s3_dir, "--addr", f"127.0.0.1:{port}", "--auth-key", f"{AK},{SK}"],
+    rp = _proc.spawn([RCLONE, "serve", "s3", s3_dir, "--addr", f"127.0.0.1:{port}", "--auth-key", f"{AK},{SK}"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     try:
@@ -319,4 +323,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

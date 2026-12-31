@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Round 3c: SIGTERM during restore --promote before the ring CAS rolls the target back."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import os
 import signal
@@ -37,8 +41,10 @@ class Round3c(unittest.TestCase):
         self.assertEqual(int(st.read_ring()[0]["head_txg"]), 2)
         self.assertEqual(content(live), "LIVE-UNSYNCED-WORK")
         self.assertEqual(leftovers(live), [])
-        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assertIs(signal.getsignal(signal.SIGTERM), _proc._on_signal)
+        self.assertEqual(_proc.previous_signal_handler(signal.SIGTERM), signal.SIG_DFL)
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

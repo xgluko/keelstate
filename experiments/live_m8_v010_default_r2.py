@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Short live R2 check of the v0.1.0 default (poll=0) under <CANARY_BUCKET>/fencing3-<ts>/."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import json, os, sys, tempfile, time, shutil
 WT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(WT, "experiments"))
@@ -11,7 +15,7 @@ def log(m):
 def main():
     ak, sk = H.load_r2_creds()
     prefix = f"fencing3-{int(time.time())}"
-    wd = tempfile.mkdtemp(prefix="grail-m8-r2-v010-")
+    wd = _proc.mkdtemp(prefix="grail-m8-r2-v010-")
     pa = H.R2CountingProxy(ak, sk, H.ENDPOINT, H.BUCKET)
     pb = H.R2CountingProxy(ak, sk, H.ENDPOINT, H.BUCKET)
     env_a, cfg_a = H.make_env(wd, "fa", H.PATCHED_ZEROFS, pa.port, prefix, "host-v010-a")
@@ -82,4 +86,5 @@ def main():
         shutil.rmtree(wd, ignore_errors=True)
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

@@ -5,6 +5,10 @@ Part 1: new volume, upgrade of a 6e4b2f5-created volume, wrong password on both,
 Part 2: orphan sweep timing on R2 (segment LIST timestamps), interrupted sweep and following short cycles.
 Never prints credentials.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime, hashlib, hmac, http.client, http.server, json, os, secrets, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 import xml.etree.ElementTree as ET
 from urllib.parse import parse_qsl, parse_qs, quote, urlsplit
@@ -67,7 +71,7 @@ def main():
     r2_host = urlsplit(endpoint).netloc
     prefix = f"grail/drill-m6-{int(time.time())}-{secrets.token_hex(3)}"
     assert prefix.startswith("grail/drill-m6-")
-    wd = tempfile.mkdtemp(prefix="grail-m6-r2-", dir="/tmp")
+    wd = _proc.mkdtemp(prefix="grail-m6-r2-", dir="/tmp")
     p_px = fp()
     lock = threading.Lock()
     events = []  # (t, method, cls, path, list_prefix, status, latency)
@@ -388,4 +392,5 @@ def main():
         srv.shutdown(); shutil.rmtree(wd, ignore_errors=True)
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()
