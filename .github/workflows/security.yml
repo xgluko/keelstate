@@ -52,6 +52,4 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/audit"
           "$RUNNER_TEMP/audit/bin/python" -m pip install pip-audit==2.10.1
-          # Optional dependency used by experimental history.
-          echo 'cryptography>=41' > "$RUNNER_TEMP/requirements.txt"
-          "$RUNNER_TEMP/audit/bin/pip-audit" -r "$RUNNER_TEMP/requirements.txt"
+          "$RUNNER_TEMP/audit/bin/pip-audit" -r requirements.txt
