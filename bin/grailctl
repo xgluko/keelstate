@@ -3333,6 +3333,9 @@ def main() -> int:
     try:
         cfg, ds = _resolve_config(args)
         _maybe_reexec_via_pp(args, cfg, ds)
+        # SEC-01: reject unsafe dataset identifiers before any command builds local or S3 paths.
+        if getattr(args, "dataset", None) is not None:
+            _validate_dataset_id(args.dataset)
         if args.cmd == "preflight":
             return cmd_preflight(args, cfg, ds)
         if args.cmd == "promote":

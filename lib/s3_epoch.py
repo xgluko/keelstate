@@ -81,6 +81,7 @@ class CapTracker:
         self._lock = threading.Lock()
         self.request_count = 0
         self.bytes_transferred = 0
+        self._read_reserved = 0
 
     def reserve(self, body_len: int) -> None:
         with self._lock:
@@ -95,13 +96,32 @@ class CapTracker:
         with self._lock:
             if self.max_bytes is None:
                 return None
-            return max(0, self.max_bytes - self.bytes_transferred)
+            return max(0, self.max_bytes - self.bytes_transferred - self._read_reserved)
+
+    def claim_read_budget(self) -> Optional[int]:
+        """Reserve the currently unreserved byte budget for one in-flight response read.
+
+        Concurrent readers sharing this tracker cannot each consume the same remaining
+        budget. Returns None when no byte cap is configured.
+        """
+        with self._lock:
+            if self.max_bytes is None:
+                return None
+            claim = max(0, self.max_bytes - self.bytes_transferred - self._read_reserved)
+            self._read_reserved += claim
+            return claim
+
+    def finish_read(self, claim: Optional[int], n: int) -> bool:
+        """Release a read claim and charge the n bytes actually consumed. Returns True if over cap."""
+        with self._lock:
+            if claim is not None:
+                self._read_reserved -= claim
+            self.bytes_transferred += n
+            return self.max_bytes is not None and self.bytes_transferred > self.max_bytes
 
     def add_response_bytes(self, n: int) -> None:
-        with self._lock:
-            if self.max_bytes is not None and (self.bytes_transferred + n) > self.max_bytes:
-                raise S3RemoteTimeoutError(f"S3 byte cap exceeded ({self.max_bytes})")
-            self.bytes_transferred += n
+        if self.finish_read(None, n):
+            raise S3RemoteTimeoutError(f"S3 byte cap exceeded ({self.max_bytes})")
 
 
 class S3Client:
@@ -226,18 +246,18 @@ class S3Client:
                     pass
             try:
                 with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                    rem = self.cap_tracker.remaining_bytes()
-                    if rem is not None:
-                        data = resp.read(rem + 1)
-                    else:
-                        data = resp.read()
-                    self.cap_tracker.add_response_bytes(len(data))
+                    data = self._read_capped(resp, check_length=(method != "HEAD"))
                     return resp.status, resp.headers.get("ETag"), data
             except urllib.error.HTTPError as e:
                 try:
-                    err_body = e.read()[:512]
+                    err_body = self._read_capped(e, limit=512, check_length=False)
                 except Exception:
                     err_body = b""
+                finally:
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
                 if e.code in (500, 502, 503, 504) and attempt + 1 < max_attempts:
                     time.sleep(0.25 * (3 ** attempt))
                     continue
@@ -249,6 +269,54 @@ class S3Client:
                     continue
                 raise S3RemoteTimeoutError(f"S3 network/timeout error on {method} {path}: {e}") from e
         raise S3RemoteTimeoutError(f"S3 network/timeout error on {method} {path}: {last_err}")
+
+    def _read_capped(self, resp: Any, limit: Optional[int] = None, check_length: bool = True) -> bytes:
+        """Read a response body within the byte cap and detect prematurely closed bodies.
+
+        http.client's read(amt) can return a short body without raising IncompleteRead when the
+        connection closes early, so the received length is compared with Content-Length.
+        Consumed bytes are charged to the cap tracker even when the cap is exceeded.
+        """
+        claim = self.cap_tracker.claim_read_budget()
+        chunks: List[bytes] = []
+        got = 0
+        allowed: Optional[int] = None
+        if claim is not None:
+            allowed = claim + 1  # one extra byte detects an oversized body
+        if limit is not None:
+            allowed = limit if allowed is None else min(allowed, limit)
+        try:
+            if allowed is None:
+                chunks.append(resp.read())
+            else:
+                while got < allowed:
+                    chunk = resp.read(min(65536, allowed - got))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    got += len(chunk)
+        except BaseException:
+            self.cap_tracker.finish_read(claim, sum(len(c) for c in chunks))
+            raise
+        data = b"".join(chunks)
+        over = self.cap_tracker.finish_read(claim, len(data))
+        if check_length:
+            raw_len = None
+            try:
+                raw_len = resp.headers.get("Content-Length")
+            except Exception:
+                raw_len = None
+            if raw_len is not None:
+                try:
+                    expected = int(raw_len)
+                except (TypeError, ValueError):
+                    expected = None
+                stopped_at_limit = allowed is not None and len(data) >= allowed
+                if expected is not None and len(data) < expected and not stopped_at_limit:
+                    raise http.client.IncompleteRead(data, expected - len(data))
+        if over or (claim is not None and len(data) > claim):
+            raise S3RemoteTimeoutError(f"S3 byte cap exceeded ({self.cap_tracker.max_bytes})")
+        return data
 
     def check_bucket_access(self, prefix: Optional[str] = None) -> bool:
         """Verify bucket exists and credentials can list (ListObjectsV2 max-keys=1, optionally scoped to prefix)."""
@@ -369,10 +437,10 @@ class EpochStore:
     def _validate_segment(name: str, label: str) -> str:
         if not isinstance(name, str) or not name or name in (".", ".."):
             raise S3ConfigError(f"Invalid {label}: {name!r}")
-        if "/" in name or "\\" in name or ".." in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
-            raise S3ConfigError(f"Invalid {label} (unsafe path characters): {name!r}")
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-            raise S3ConfigError(f"Invalid {label} (allowed: A-Za-z0-9._-): {name!r}")
+        # Same single-path-component policy as pitr_lib.validate_dataset_id: any character
+        # except '/', '\\', NUL and control characters; '.' and '..' are rejected above.
+        if len(name) > 255 or "/" in name or "\\" in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise S3ConfigError(f"Invalid {label} (must be one path component, max 255 chars): {name!r}")
         return name
 
     def owner_key(self, dataset: str) -> str:

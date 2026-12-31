@@ -26,9 +26,13 @@ class FakeResponse:
         self.headers = {"ETag": etag} if etag is not None else {}
 
     def read(self, n=-1):
+        pos = getattr(self, "_pos", 0)
         if n is None or n < 0:
-            return self._body
-        return self._body[:n]
+            out = self._body[pos:]
+        else:
+            out = self._body[pos:pos + n]
+        self._pos = pos + len(out)
+        return out
 
     def __enter__(self):
         return self
@@ -42,7 +46,7 @@ class TestS3EpochAuditFixes(unittest.TestCase):
         cli = s3_epoch.S3Client("http://127.0.0.1:9", "b", "ak", "sk")
         store = s3_epoch.EpochStore(cli, "grail/v1")
         self.assertEqual(store.owner_key("bot_1.ok-2"), "grail/v1/_grail_meta/bot_1.ok-2/owner.json")
-        for bad in ("", ".", "..", "../other", "a/b", "a\\b", "ds\nfoo", "ds?x=1", "ds#frag", "bad space"):
+        for bad in ("", ".", "..", "../other", "a/b", "a\\b", "ds\nfoo", "/abs", "x" * 256):
             with self.assertRaises(s3_epoch.S3ConfigError, msg=f"accepted {bad!r}"):
                 store.owner_key(bad)
             with self.assertRaises(s3_epoch.S3ConfigError, msg=f"month accepted {bad!r}"):
@@ -243,6 +247,89 @@ class TestSqliteGcAndPitrAuditFixes(unittest.TestCase):
                     not bad or n in ("", ".") or os.path.isabs(bad) or os.path.isabs(n) or ".." in Path(n).parts
                 )
                 self.assertTrue(bad_flag, f"Expected {bad!r} to be flagged unsafe")
+
+
+class TestReviewFollowups(unittest.TestCase):
+    def test_rev06_legacy_single_component_dataset_ids_stay_valid(self):
+        cli = s3_epoch.S3Client("http://127.0.0.1:9", "b", "ak", "sk")
+        store = s3_epoch.EpochStore(cli, "grail/v1")
+        for ok in ("release..v2", "team+archive", "bad space", "ds?x=1", "данные"):
+            self.assertEqual(store.owner_key(ok), f"grail/v1/_grail_meta/{ok}/owner.json")
+            self.assertEqual(pitr_lib.validate_dataset_id(ok), ok)
+
+    def test_rev02_capped_read_rejects_truncated_body(self):
+        import http.client as hc
+        import io
+
+        class Sock:
+            def __init__(self, raw):
+                self._f = io.BytesIO(raw)
+
+            def makefile(self, *a, **k):
+                return self._f
+
+        def truncated():
+            r = hc.HTTPResponse(Sock(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"))
+            r.begin()
+            return r
+
+        for cap in (None, 16):
+            cli = s3_epoch.S3Client("http://127.0.0.1:9000", "bucket", "ak", "sk", max_bytes=cap, max_get_attempts=1)
+            with mock.patch("urllib.request.urlopen", side_effect=lambda req, timeout=None: truncated()):
+                with self.assertRaises(s3_epoch.S3RemoteTimeoutError):
+                    cli.request("GET", "k")
+
+    def test_rev02_complete_capped_body_is_returned(self):
+        cli = s3_epoch.S3Client("http://127.0.0.1:9000", "bucket", "ak", "sk", max_bytes=100)
+        resp = FakeResponse(200, b"hello")
+        resp.headers["Content-Length"] = "5"
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            st, _, body = cli.request("GET", "k")
+        self.assertEqual((st, body), (200, b"hello"))
+
+    def test_rev03_error_body_is_bounded_and_charged(self):
+        import io
+        import urllib.error
+
+        cli = s3_epoch.S3Client("http://127.0.0.1:9000", "bucket", "ak", "sk", max_bytes=100000)
+        stream = io.BytesIO(b"e" * 10000)
+
+        def forbidden(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {"Content-Length": "10000"}, stream)
+
+        with mock.patch("urllib.request.urlopen", side_effect=forbidden):
+            st, _, body = cli.request("GET", "k")
+        self.assertEqual(st, 403)
+        self.assertLessEqual(len(body), 512)
+        self.assertLessEqual(cli.bytes_transferred, 512)
+        self.assertGreater(cli.bytes_transferred, 0)
+
+    def test_rev04_over_cap_reads_are_charged(self):
+        cli = s3_epoch.S3Client("http://127.0.0.1:9000", "bucket", "ak", "sk", max_bytes=16)
+        with mock.patch("urllib.request.urlopen", side_effect=lambda req, timeout=None: FakeResponse(200, b"x" * 100)):
+            for _ in range(2):
+                with self.assertRaises(s3_epoch.S3RemoteTimeoutError):
+                    cli.request("GET", "k")
+        self.assertGreaterEqual(cli.bytes_transferred, 16)
+        self.assertEqual(cli.cap_tracker.remaining_bytes(), 0)
+
+    def test_rev05_wal_fuzzer_target_runs_on_valid_header(self):
+        import types
+        sys.modules.setdefault("atheris", types.SimpleNamespace(
+            instrument_imports=lambda: __import__("contextlib").nullcontext(), Setup=lambda *a: None, Fuzz=lambda: None))
+        sys.path.insert(0, str(ROOT / "fuzz"))
+        import sqlite_wal_fuzzer
+        sqlite_wal_fuzzer.TestOneInput(bytes.fromhex("377f0682002de21800001000000000000000000100000002d5e703138fcedab8"))
+
+    def test_rev07_sqlite_lane_rejects_traversal_dataset(self):
+        import subprocess
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "grailctl"), "sqlite-lane", "--enable-sqlite-lane",
+             "--action", "status", "--dataset", "/tmp/legacy", "--db", "app.db", "--epoch", "1", "--no-encrypt", "--json"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("invalid_dataset_id", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

@@ -1592,11 +1592,16 @@ class PitrStore:
 
         sqlite_verified: List[Dict[str, Any]] = []
         reconstructed_entries: List[Dict[str, Any]] = []
+        seen_out_paths: set = set()
         try:
             for fe in manifest["files"]:
                 rel = fe["path"]
-                # Prevent path traversal while allowing legitimate names like '..notes'
-                norm = os.path.normpath(rel)
+                # Prevent path traversal while allowing legitimate names like '..notes'.
+                # Reject raw '..' components before normalization so 'a/../report.txt'
+                # cannot alias another entry.
+                if isinstance(rel, str) and ".." in rel.replace("\\", "/").split("/"):
+                    raise VerificationError(f"Unsafe path in manifest: {rel!r}")
+                norm = os.path.normpath(rel) if isinstance(rel, str) else ""
                 norm_parts = Path(norm).parts
                 if (
                     not isinstance(rel, str)
@@ -1612,6 +1617,9 @@ class PitrStore:
                 out_path = os.path.abspath(os.path.join(stage_abs, norm))
                 if os.path.commonpath([stage_abs, out_path]) != stage_abs or out_path == stage_abs:
                     raise VerificationError(f"Unsafe path in manifest: {rel!r}")
+                if out_path in seen_out_paths:
+                    raise VerificationError(f"Duplicate path in manifest: {rel!r}")
+                seen_out_paths.add(out_path)
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
                 h = hashlib.sha256()

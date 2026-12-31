@@ -8,8 +8,8 @@ build_target() {
   cat > "$OUT/$name" <<WRAPPER
 #!/bin/sh
 # LLVMFuzzerTestOneInput for fuzzer detection.
-this_dir=$(dirname "$0")
-exec "$this_dir/${name}.pkg" "$@"
+this_dir=\$(dirname "\$0")
+exec "\$this_dir/${name}.pkg" "\$@"
 WRAPPER
   chmod +x "$OUT/$name"
 }

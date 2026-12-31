@@ -18,8 +18,11 @@ def TestOneInput(data: bytes) -> None:
     hdr = sqlite_lane.parse_wal_header(data)
     if hdr is not None:
         assert hdr.page_size >= 512
-        frames, _, _ = sqlite_lane.parse_wal_frames(data, hdr, start_frame=0)
-        assert isinstance(frames, list)
+        parsed_hdr, committed, frames = sqlite_lane._parse_wal_bytes(data)
+        assert parsed_hdr is not None
+        assert isinstance(frames, bytes)
+        assert committed >= 0
+        assert len(frames) == committed * (sqlite_lane.WAL_FRAME_HEADER_SIZE + hdr.page_size)
 
     # 2. Unpack compressed / encrypted lane blobs
     for key in (None, _FUZZ_KEY):
