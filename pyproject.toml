@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keelstate"
+version = "0.1.0"
+description = "Durable, encrypted state for AI agents, with one fenced writer and verified takeover in seconds."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+
+[project.optional-dependencies]
+history = ["cryptography>=51.0.1"]
+
+[project.urls]
+Repository = "https://github.com/xgluko/keelstate"
+
+[tool.setuptools]
+package-dir = {"" = "lib"}
+py-modules = [
+  "bot_ws_lib",
+  "pitr_lib",
+  "r2_usage",
+  "rpo_policy",
+  "s3_epoch",
+  "sqlite_lane",
+  "sqlite_lane_gc",
+]

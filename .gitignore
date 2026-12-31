@@ -38,3 +38,8 @@ artifacts/
 
 # Demo capture
 demo/*.typescript
+
+# Python packaging
+/build/
+/dist/
+*.egg-info/
