@@ -1,0 +1,87 @@
+name: Sign release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: sign-release-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create source archive from the existing tag
+        shell: bash
+        run: |
+          gh release view "$RELEASE_TAG" --json tagName >/dev/null
+          mkdir -p release-assets
+          git fetch --no-tags origin "+refs/tags/$RELEASE_TAG:refs/remotes/origin/release-tag"
+          archive="release-assets/keelstate-$RELEASE_TAG.tar.gz"
+          if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fxq "$(basename "$archive")"; then
+            gh release download "$RELEASE_TAG" --pattern "$(basename "$archive")" --dir release-assets
+          else
+            git archive --format=tar --prefix="keelstate-$RELEASE_TAG/" "refs/remotes/origin/release-tag^{commit}" | gzip -n > "$archive"
+          fi
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Generate SLSA provenance
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+
+      - name: Export in-toto provenance
+        shell: bash
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          jq -c .dsseEnvelope "$BUNDLE_PATH" > "$ARCHIVE.intoto.jsonl"
+          test -s "$ARCHIVE.intoto.jsonl"
+
+      - name: Sign source archive
+        uses: sigstore/gh-action-sigstore-python@790bc6befb9d733738f18d8f895854b453640ec9 # v3.5.0
+        with:
+          inputs: ${{ env.ARCHIVE }}
+          release-signing-artifacts: false
+
+      - name: Show generated files
+        run: ls -l release-assets
+
+      - name: Attach archive, signatures, and provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$ARCHIVE.sigstore.json" || test -s "$ARCHIVE.sigstore"
+          shopt -s nullglob
+          for file in release-assets/*; do
+            name=$(basename "$file")
+            if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
+              echo "Keeping existing release asset: $name"
+            else
+              gh release upload "$RELEASE_TAG" "$file"
+            fi
+          done
