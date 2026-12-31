@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/xgluko/keelstate/security/advisories/new
+    about: Report security vulnerabilities privately.
+  - name: Questions and discussions
+    url: https://github.com/xgluko/keelstate/discussions
+    about: Ask questions and discuss Keelstate with the community.

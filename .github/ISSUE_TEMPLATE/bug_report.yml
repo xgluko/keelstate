@@ -1,0 +1,47 @@
+name: Bug report
+description: Report a problem with Keelstate
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [existing issues](https://github.com/xgluko/keelstate/issues) and [known issues](https://github.com/xgluko/keelstate/blob/main/docs/known-issues.md) first.
+        Report security vulnerabilities privately as described in [SECURITY.md](https://github.com/xgluko/keelstate/blob/main/SECURITY.md).
+        Remove credentials, encryption passwords, and private data from logs and screenshots.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run ...
+        2. Run ...
+        3. See ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Keelstate version or commit
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, Python version, storage backend (R2, S3, MinIO, or local), and stock or patched ZeroFS.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      render: text
