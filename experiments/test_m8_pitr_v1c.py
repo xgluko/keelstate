@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """P1-1: an interrupted PITR handover must not block failover when PITR is off, and must be recoverable when PITR is on."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import json
 import os
@@ -33,11 +37,11 @@ def free_port():
 
 class PendingHandover(unittest.TestCase):
     def setUp(self):
-        self.td = tempfile.mkdtemp(prefix="pitr-p11-")
+        self.td = _proc.mkdtemp(prefix="pitr-p11-")
         self.s3_dir = os.path.join(self.td, "s3")
         os.makedirs(os.path.join(self.s3_dir, "bucket"))
         self.port = free_port()
-        self.proc = subprocess.Popen(
+        self.proc = _proc.spawn(
             [RCLONE, "serve", "s3", self.s3_dir, "--addr", f"127.0.0.1:{self.port}", "--auth-key", f"{AK},{SK}", "--quiet"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -168,7 +172,7 @@ class MixedAndOrphan(unittest.TestCase):
         sys.path.insert(0, HERE)
         from test_pitr_unit import MockS3Client
         from test_m8_pitr_v1b import ES
-        old_path = os.path.join(tempfile.mkdtemp(), "old_pitr.py")
+        old_path = os.path.join(_proc.mkdtemp(), "old_pitr.py")
         fixture = os.path.join(HERE, "fixtures", "pitr_lib_02c6f22.py")
         with open(fixture, "rb") as fx:
             blob = fx.read()
@@ -182,7 +186,7 @@ class MixedAndOrphan(unittest.TestCase):
         a = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pfx", "ds1", "mk", "host-a", es)
         b = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pfx", "ds1", "mk", "host-b", es)
         o = old.PitrStore(old.MeteredS3(c), "pfx", "ds1", "mk", "host-a", es)
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         return c, es, a, b, o, src
 
     def test_legacy_snapshot_during_handover_stays_in_history(self):
@@ -224,11 +228,12 @@ class MixedAndOrphan(unittest.TestCase):
             c.request = orig
         es.epoch = 2
         es.owner = "host-b"
-        out = os.path.join(tempfile.mkdtemp(), "o")
+        out = os.path.join(_proc.mkdtemp(), "o")
         b.restore("latest", to_dir=out)
         with open(os.path.join(out, "a.txt")) as f:
             self.assertEqual(f.read().strip(), "one")
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

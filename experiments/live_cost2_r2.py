@@ -5,6 +5,10 @@ Measures exact wire-level R2 Class A (PUT, LIST) & Class B (GET, HEAD) counts vi
 SigV4 re-signing proxy to <CANARY_BUCKET> under unique prefix grail/drill-cost2-<ts>-<hex>.
 Hard cap: 3,000 Class A ops. Never touches <PROD_BUCKET>. Never prints secrets.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime, hashlib, hmac, http.client, http.server, json, os, secrets, shutil, socket, socketserver, ssl, subprocess, sys, tempfile, threading, time
 from urllib.parse import parse_qsl, quote, urlsplit
 
@@ -218,7 +222,7 @@ def main() -> int:
     ak, sk, mk = bot_ws_lib.parse_grail_bundle(os.environ["GRAIL_BUNDLE"])
     prefix = f"grail/drill-cost2-{int(time.time())}-{secrets.token_hex(3)}"
     assert BUCKET == "<CANARY_BUCKET>" and prefix.startswith("grail/drill-cost2-")
-    wd = tempfile.mkdtemp(prefix="grail-cost2-r2-", dir="/tmp")
+    wd = _proc.mkdtemp(prefix="grail-cost2-r2-", dir="/tmp")
     proxy = R2CountingProxy(ak, sk, ENDPOINT, BUCKET, CLASS_A_CAP)
     pw = "cost2-r2-pw-" + secrets.token_hex(6)
 
@@ -423,4 +427,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

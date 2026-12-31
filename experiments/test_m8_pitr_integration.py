@@ -8,6 +8,10 @@ Tests against real local S3 (rclone serve s3) + real ZeroFS + grailctl CLI:
   I4: CAS conflict (HTTP 412) between concurrent writers + deposed writer fencing (incl. mid-upload TOCTOU)
   I5: SIGKILL mid-snapshot leaves ring.json consistent and subsequent prune GCs the orphan .kpack
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime
 import hashlib
 import http.client
@@ -95,11 +99,11 @@ def run_grailctl(args: list, env: dict, timeout: int = 60) -> tuple:
 
 class LocalS3Env:
     def __init__(self):
-        self.td = tempfile.mkdtemp(prefix="test-m8-pitr-")
+        self.td = _proc.mkdtemp(prefix="test-m8-pitr-")
         self.s3_dir = os.path.join(self.td, "s3")
         os.makedirs(os.path.join(self.s3_dir, "bucket"), exist_ok=True)
         self.port = free_port()
-        self.proc = subprocess.Popen(
+        self.proc = _proc.spawn(
             [RCLONE, "serve", "s3", self.s3_dir, "--addr", f"127.0.0.1:{self.port}", "--auth-key", f"{AK},{SK}", "--quiet"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -393,7 +397,7 @@ es = s3_epoch.EpochStore(c, base_prefix="pitr-int")
 st = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pitr-int", {ds_k!r}, {MK!r}, "host-a", epoch_store=es)
 st.snapshot({k_src!r}, expected_epoch=1)
 """
-            sp = subprocess.Popen([sys.executable, "-c", sub_py], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            sp = _proc.spawn([sys.executable, "-c", sub_py], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             kill_target["pid"] = sp.pid
             sp.wait(timeout=30)
             assert kill_target["killed"] and sp.returncode == -signal.SIGKILL, f"Expected SIGKILL, got rc={sp.returncode}"
@@ -435,4 +439,5 @@ st.snapshot({k_src!r}, expected_epoch=1)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

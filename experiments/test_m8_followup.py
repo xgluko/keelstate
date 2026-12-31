@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Regression checks for review follow-ups after council F-01..F-06 (fencing branch)."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import json
 import os
 import sys
@@ -36,21 +40,21 @@ def t_parse():
         assert lib.parse_valid_owner_record(bad) is None, bad
 
 def t_compat_ours():
-    d = tempfile.mkdtemp()
+    d = _proc.mkdtemp()
     link = os.path.join(d, "zerofs.toml")
     os.symlink("c-aaaa1111.toml", link)
     assert lib.unlink_compat_symlink_if_ours(link, "c-aaaa1111.toml") is True
     assert not os.path.lexists(link)
 
 def t_compat_successor():
-    d = tempfile.mkdtemp()
+    d = _proc.mkdtemp()
     link = os.path.join(d, "zerofs.toml")
     os.symlink("c-bbbb2222.toml", link)
     assert lib.unlink_compat_symlink_if_ours(link, "c-aaaa1111.toml") is False
     assert os.path.islink(link) and os.readlink(link) == "c-bbbb2222.toml"
 
 def t_compat_legacy_regular():
-    d = tempfile.mkdtemp()
+    d = _proc.mkdtemp()
     link = os.path.join(d, "zerofs.toml")
     with open(link, "w") as f:
         f.write("legacy")

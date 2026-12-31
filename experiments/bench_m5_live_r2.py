@@ -7,6 +7,10 @@ M5 Live R2 Benchmark & Crash Test (<CANARY_BUCKET> ONLY, hard cap 10,000 Class A
 - Full cleanup of every object under unique drill prefix (verifies remaining == 0).
 Never prints credentials.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime, hashlib, hmac, http.client, http.server, json, math, os, re, secrets, shutil, signal, socket, sqlite3, ssl, statistics, subprocess, sys, tempfile, threading, time
 import xml.etree.ElementTree as ET
 from urllib.parse import parse_qsl, quote, urlsplit
@@ -111,7 +115,7 @@ def main():
     drill_prefix = f"grail/drill-m5-{int(time.time())}-{secrets.token_hex(3)}"
     assert BUCKET == "<CANARY_BUCKET>" and drill_prefix.startswith("grail/drill-m5-")
 
-    wd = tempfile.mkdtemp(prefix="grail-m5-r2-")
+    wd = _proc.mkdtemp(prefix="grail-m5-r2-")
     p_px = fp()
     lock = threading.Lock()
     counts = {"class_a": 0, "class_b": 0, "delete": 0}
@@ -390,4 +394,5 @@ def main():
         shutil.rmtree(wd, ignore_errors=True)
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

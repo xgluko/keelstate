@@ -5,6 +5,10 @@ Uses completely isolated temporary registry, runtime, and mount roots — never 
 <GRAIL_STATE_DIR>/state, /mnt/grail, or real Proton Pass.
 Outputs JSON report to ./experiments/m2-gates-report.json.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import importlib.util
 import json
 import os
@@ -61,7 +65,7 @@ def load_migrate_guard():
 
 def main() -> int:
     t0 = time.monotonic()
-    wd = tempfile.mkdtemp(prefix="zos8-m2gates-")
+    wd = _proc.mkdtemp(prefix="zos8-m2gates-")
     s3_dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3_dir, "m2bucket"), exist_ok=True)
     port = free_port()
@@ -69,7 +73,7 @@ def main() -> int:
     ak, sk = "m2gateak", "m2gatesk"
 
     rclog = open(os.path.join(wd, "rclone.log"), "w")
-    rc = subprocess.Popen(
+    rc = _proc.spawn(
         [RCLONE, "serve", "s3", s3_dir, "--addr", f"127.0.0.1:{port}", "--auth-key", f"{ak},{sk}"],
         stdout=rclog, stderr=subprocess.STDOUT,
     )
@@ -181,7 +185,7 @@ def main() -> int:
             rc_fl, _, _, _ = run_cmd([GRAILCTL, "flush", "--dataset", "ds_vm", "--json"], env3)
             assert rc_fl == 0
             # Test pid_matches against a real unrelated process with wrong starttime
-            sleeper = subprocess.Popen(["sleep", "30"])
+            sleeper = _proc.spawn(["sleep", "30"])
             try:
                 assert lib.pid_matches(sleeper.pid, expected_starttime=99999999999) is False
                 lib.terminate_pid(sleeper.pid, timeout=1.0, expected_starttime=99999999999)
@@ -527,4 +531,5 @@ sys.exit(subprocess.run(cmd, env=env).returncode)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

@@ -6,6 +6,10 @@ Dry-run on local rclone S3: python3 experiments/r2_live_drill.py --local-s3 --id
 Live R2 run (env AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, ZEROFS_PASSWORD):
   python3 experiments/r2_live_drill.py --endpoint https://<acct>.r2.cloudflarestorage.com --bucket <canary-bucket> --prefix grail/drill --region auto
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import argparse
 import hashlib
 import json
@@ -79,7 +83,7 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": f"Refusing unsafe --prefix {args.prefix!r}: must be a non-empty drill-scoped prefix containing 'drill'"}))
         return 2
     args.prefix = clean_prefix
-    wd = tempfile.mkdtemp(prefix="grail-r2-drill-")
+    wd = _proc.mkdtemp(prefix="grail-r2-drill-")
     rc_proc = None
     rclog = None
     t_start = time.monotonic()
@@ -93,7 +97,7 @@ def main() -> int:
         region = "us-east-1"
         allow_http = "true"
         rclog = open(os.path.join(wd, "rclone.log"), "w")
-        rc_proc = subprocess.Popen(
+        rc_proc = _proc.spawn(
             [RCLONE, "serve", "s3", s3_dir, "--addr", f"127.0.0.1:{port}", "--auth-key", f"{ak},{sk}"],
             stdout=rclog, stderr=subprocess.STDOUT,
         )
@@ -303,4 +307,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

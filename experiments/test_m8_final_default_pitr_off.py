@@ -2,6 +2,10 @@
 """m8-final: with default settings (pitr_enabled omitted) promote, handover, flush and reconcile must not touch PITR objects,
 and Class A must equal the cost2 baseline (first promote 294, handover to second host 27)."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import json
 import os
@@ -91,4 +95,5 @@ class DefaultPitrOff(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)

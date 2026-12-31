@@ -8,6 +8,10 @@ Measures on live R2 under prefix fencing-<timestamp>/:
   4. Bidirectional reverse-fencing flush rc=4 (patched->stock AND stock->patched) after watchdog stop
   5. Full cleanup of fencing-<timestamp>/ in <CANARY_BUCKET> (asserts 0 objects left)
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime
 import json
 import os
@@ -129,7 +133,7 @@ def summarize(vals: list) -> dict:
 def main() -> int:
     ak, sk = H.load_r2_creds()
     prefix = f"fencing2-{int(time.time())}"
-    wd = tempfile.mkdtemp(prefix="grail-m8-r2-fence-")
+    wd = _proc.mkdtemp(prefix="grail-m8-r2-fence-")
     p_a = H.R2CountingProxy(ak, sk, H.ENDPOINT, H.BUCKET)
     p_b = H.R2CountingProxy(ak, sk, H.ENDPOINT, H.BUCKET)
     env_a, cfg_a = H.make_env(wd, "fa", H.PATCHED_ZEROFS, p_a.port, prefix, "host-m8-a")
@@ -245,4 +249,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

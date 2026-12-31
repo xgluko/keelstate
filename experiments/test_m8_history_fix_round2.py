@@ -2,6 +2,10 @@
 """Round 2 regression tests for history-fix 02ffcbd (Codex review R-01, R-02, R-05, R-06, R-07).
 Offline, in-memory S3 mock."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import datetime
 import json
@@ -98,7 +102,7 @@ class Round2(unittest.TestCase):
 
     def test_r06_snapshot_and_promote_fail_closed_on_corrupt_ring(self):
         c, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         for name, val in (("a.txt", "one\n"), ("a.txt", "two\n"), ("b.txt", "three\n")):
             write(os.path.join(src, name), val)
             st.snapshot(src, expected_epoch=1)
@@ -108,7 +112,7 @@ class Round2(unittest.TestCase):
         with self.assertRaises(pitr_lib.PitrError):
             st.snapshot(src, expected_epoch=1)
         self.assertEqual(c.objects[st.ring_key()]["data"], damaged, "snapshot rewrote the corrupt ring")
-        live = tempfile.mkdtemp()
+        live = _proc.mkdtemp()
         with self.assertRaises(pitr_lib.PitrError):
             st.restore("txg:2", promote=True, target_dir=live, expected_epoch=1)
         self.assertEqual(c.objects[st.ring_key()]["data"], damaged, "promote rewrote the corrupt ring")
@@ -118,7 +122,7 @@ class Round2(unittest.TestCase):
 
     def test_r05_prune_grace0_between_pack_put_and_cas_keeps_pack(self):
         c, st = make()
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         write(os.path.join(src, "a.txt"), "one\n")
         st.snapshot(src, expected_epoch=1)
         orig = c.request
@@ -137,7 +141,7 @@ class Round2(unittest.TestCase):
         c.request = orig
         pk = snap["uberblock"]["cas_root"]["pack_key"]
         self.assertIn(pk, c.objects)
-        out = os.path.join(tempfile.mkdtemp(), "o")
+        out = os.path.join(_proc.mkdtemp(), "o")
         st.restore("latest", to_dir=out)
         self.assertEqual(read(os.path.join(out, "a.txt")), "two\n")
 
@@ -158,7 +162,7 @@ class Round2(unittest.TestCase):
         with self.assertRaises(pitr_lib.PitrError):
             make("d/packs/sub")
         c, a = make("d")
-        sa = tempfile.mkdtemp()
+        sa = _proc.mkdtemp()
         write(os.path.join(sa, "a.txt"), "A\n")
         a.snapshot(sa, expected_epoch=1)
         nested = [
@@ -174,4 +178,5 @@ class Round2(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    with _proc.session():
+        unittest.main()

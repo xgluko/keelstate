@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Live Cloudflare R2 (<CANARY_BUCKET> ONLY) bidirectional fencing & passive 30s stale-read window test."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime, json, os, secrets, shutil, subprocess, sys, tempfile, time
 
 WT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -15,7 +19,7 @@ def log(msg: str):
 def main() -> int:
     ak, sk = H.load_r2_creds()
     prefix = f"grail/drill-cost2-fence-{int(time.time())}-{secrets.token_hex(3)}"
-    wd = tempfile.mkdtemp(prefix="grail-cost2-r2-fence-")
+    wd = _proc.mkdtemp(prefix="grail-cost2-r2-fence-")
     p_a = H.R2CountingProxy(ak, sk, H.ENDPOINT, H.BUCKET)
     p_b = H.R2CountingProxy(ak, sk, H.ENDPOINT, H.BUCKET)
     ds_passive = "ds-fence-passive"
@@ -168,4 +172,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

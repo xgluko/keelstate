@@ -3,6 +3,10 @@
 plus RSS while writing ~64 MiB into every mount concurrently. Local rclone S3 only.
 Usage: python3 experiments/fleet_mem_probe.py [N]
 Writes experiments/fleet-mem-report.json. Cleans up its own mounts/processes."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import json, os, shutil, signal, socket, subprocess, sys, tempfile, time
 
 BOT_WS = "./bin/bot-ws"
@@ -29,14 +33,14 @@ def free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
 def main():
-    wd = tempfile.mkdtemp(prefix="zfs-s3-fleetmem-")
+    wd = _proc.mkdtemp(prefix="zfs-s3-fleetmem-")
     os.makedirs(os.path.join(wd, "s3", "fleetbucket"))
     port = free_port()
     env = dict(os.environ, BOT_WS_S3_URL="s3://fleetbucket", BOT_WS_S3_ENDPOINT=f"http://127.0.0.1:{port}",
                BOT_WS_ACCESS_KEY=AK, BOT_WS_SECRET_KEY=SK, BOT_WS_PASSWORD=PW, BOT_WS_ALLOW_HTTP="true",
                BOT_WS_STATE_DIR=os.path.join(wd, "state"))
     log = open(os.path.join(wd, "rclone.log"), "w")
-    rc = subprocess.Popen([RCLONE, "serve", "s3", os.path.join(wd, "s3"), "--addr", f"127.0.0.1:{port}",
+    rc = _proc.spawn([RCLONE, "serve", "s3", os.path.join(wd, "s3"), "--addr", f"127.0.0.1:{port}",
                            "--auth-key", f"{AK},{SK}"], stdout=log, stderr=subprocess.STDOUT)
     rep = {"timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "n_mounts": N, "samples": []}
     mounted = []
@@ -71,7 +75,7 @@ def main():
         # concurrent write of 64 MiB into each mount, sampling peak RSS
         writers = []
         for i in range(len(mounted)):
-            writers.append(subprocess.Popen(["dd", "if=/dev/urandom", f"of={wd}/mnt{i}/blob.bin", "bs=1M", "count=64", "conv=fsync"],
+            writers.append(_proc.spawn(["dd", "if=/dev/urandom", f"of={wd}/mnt{i}/blob.bin", "bs=1M", "count=64", "conv=fsync"],
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         peak = {}
         peak_sum = 0.0
@@ -127,4 +131,5 @@ def main():
         print(json.dumps(rep, indent=2))
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

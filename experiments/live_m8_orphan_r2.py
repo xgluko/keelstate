@@ -8,6 +8,10 @@ that a REAL properly sealed orphan segment is physically deleted from R2 (HEAD -
 while live segments survive (HEAD -> 200) and live.bin SHA-256 matches.
 Cleans up all objects under fencing-orphan-<ts>/ afterwards.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime
 import hashlib
 import http.client
@@ -147,7 +151,7 @@ class BlockableR2Proxy:
 def main() -> int:
     ak, sk = H.load_r2_creds()
     prefix = f"fencing-orphan-{int(time.time())}"
-    wd = tempfile.mkdtemp(prefix="grail-m8-r2-orp-")
+    wd = _proc.mkdtemp(prefix="grail-m8-r2-orp-")
     px = BlockableR2Proxy(ak, sk)
     try:
         log(f"Starting LIVE R2 orphan segment deletion test under {H.BUCKET}/{prefix}/")
@@ -285,4 +289,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

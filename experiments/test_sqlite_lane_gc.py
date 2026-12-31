@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Retention/GC tests for the optional SQLite lane. Local rclone S3 by default; --live uses <CANARY_BUCKET> only."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import argparse
 import json
 import os
@@ -25,7 +29,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true", help="Run against <CANARY_BUCKET> under a unique rpo-gc-* prefix")
     args = ap.parse_args()
-    td = tempfile.mkdtemp(prefix="grail-sqlite-gc-")
+    td = _proc.mkdtemp(prefix="grail-sqlite-gc-")
     s3 = None
     proxy = None
     live = None
@@ -338,4 +342,5 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

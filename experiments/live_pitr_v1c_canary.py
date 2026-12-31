@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Live PITR v1c check on <CANARY_BUCKET> under history-v1c-<ts>/ only. Cleans up in finally."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import hashlib, json, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,7 +28,7 @@ def main():
     prefix = f"history-v1c-{int(time.time())}"
     assert prefix.startswith("history-v1c-")
     client = s3_epoch.S3Client(ENDPOINT, BUCKET, ak, sk, region="auto")
-    tmp = tempfile.mkdtemp(prefix="hv1c-live-")
+    tmp = _proc.mkdtemp(prefix="hv1c-live-")
     rep = {"bucket": BUCKET, "prefix": prefix, "steps": {}}
     ds = "hv1c"
     mounted = []
@@ -111,4 +115,5 @@ def main():
         print(json.dumps(rep, indent=2))
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

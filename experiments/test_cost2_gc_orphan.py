@@ -8,6 +8,10 @@ Proves on real stock vs patched (--cost-tuning) ZeroFS binaries:
    (does NOT reset to 7d on every mount): mount #1 runs the sweep (256 LISTs stock vs 1 LIST
    patched), mount #2 65s later runs 0 segment LISTs.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import http.client, http.server, json, os, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time
 import urllib.parse
 
@@ -96,10 +100,10 @@ def make_env(wd: str, lbl: str, zbin: str, proxy_port: int) -> dict:
 
 
 def main() -> int:
-    wd = tempfile.mkdtemp(prefix="grail-cost2-gc-")
+    wd = _proc.mkdtemp(prefix="grail-cost2-gc-")
     s3 = os.path.join(wd, "s3"); os.makedirs(os.path.join(s3, "bkt"), exist_ok=True)
     rp = free_port()
-    rc = subprocess.Popen(
+    rc = _proc.spawn(
         ["rclone", "serve", "s3", s3, "--addr", f"127.0.0.1:{rp}", "--auth-key", "ak123456,sk123456"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -180,4 +184,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

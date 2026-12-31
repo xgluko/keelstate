@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """M5 Local Ground-Truth Benchmark: 20 cold + 20 warm mirror cycles + 6e4b2f5 undercount gap check."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import http.client, http.server, json, math, os, shutil, socket, sqlite3, statistics, subprocess, sys, tempfile, threading, time
 from urllib.parse import urlsplit, parse_qs
 
@@ -35,10 +39,10 @@ def summarize(rows):
     }
 
 def main():
-    wd = tempfile.mkdtemp(prefix="grail-m5-bench-")
+    wd = _proc.mkdtemp(prefix="grail-m5-bench-")
     s3dir = os.path.join(wd, "s3"); os.makedirs(os.path.join(s3dir, "bkt"), exist_ok=True)
     p_rc, p_px = fp(), fp()
-    rc = subprocess.Popen(["rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{p_rc}", "--auth-key", "ak123456,sk123456"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rc = _proc.spawn(["rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{p_rc}", "--auth-key", "ak123456,sk123456"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(50):
         try: socket.create_connection(("127.0.0.1", p_rc), timeout=0.2).close(); break
         except OSError: time.sleep(0.05)
@@ -204,4 +208,5 @@ def main():
         shutil.rmtree(wd, ignore_errors=True)
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

@@ -2,6 +2,10 @@
 """C2-07: Verify ZEROFS_ORPHAN_SWEEP_SINGLE_LIST=1 paginates beyond 1,000 objects over real S3
 ListObjectsV2 (MaxKeys=1000) and lists the EXACT same set of 1,250 segments across all 256 shards
 as stock 256-shard sweep."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import http.client, http.server, json, os, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time
 import urllib.parse
 from collections import Counter
@@ -139,11 +143,11 @@ def run_case(label: str, zerofs_bin: str, extra_args: list, wd: str, s3dir: str,
 
 
 def main() -> int:
-    wd = tempfile.mkdtemp(prefix="grail-cost2-pag-")
+    wd = _proc.mkdtemp(prefix="grail-cost2-pag-")
     s3dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3dir, "bkt"), exist_ok=True)
     rc_port = free_port()
-    rc_proc = subprocess.Popen(
+    rc_proc = _proc.spawn(
         ["rclone", "serve", "s3", s3dir, "--addr", f"127.0.0.1:{rc_port}", "--auth-key", "ak123456,sk123456"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -182,4 +186,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

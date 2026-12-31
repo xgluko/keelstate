@@ -1,6 +1,10 @@
 
 #!/usr/bin/env python3
 """The SQLite lane skips redundant WAL reconciliation only while its own state is unchanged."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import os
 import sys
 import unittest
@@ -196,6 +200,7 @@ def load_tests(loader, tests, pattern):
 
 
 if __name__ == "__main__":
-    suite = load_tests(unittest.TestLoader(), None, None)
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
-    sys.exit(0 if result.wasSuccessful() else 1)
+    with _proc.session():
+        suite = load_tests(unittest.TestLoader(), None, None)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        sys.exit(0 if result.wasSuccessful() else 1)

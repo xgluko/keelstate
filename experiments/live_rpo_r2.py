@@ -10,6 +10,10 @@ Measures:
 
 Safety: <CANARY_BUCKET> ONLY, prefix rpo-<ts>/, hard cap 1500 Class A ops, full cleanup in finally.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import datetime
 import hashlib
 import hmac
@@ -369,7 +373,7 @@ def main():
     ak, sk, endpoint = load_r2_creds()
     ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     prefix = f"rpo-{ts}"
-    tmpdir = tempfile.mkdtemp(prefix="grail-rpo-bench-")
+    tmpdir = _proc.mkdtemp(prefix="grail-rpo-bench-")
     proxy = R2CountingProxy(ak, sk, endpoint, BUCKET)
     report = {
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -419,4 +423,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with _proc.session():
+        main()

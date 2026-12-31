@@ -5,6 +5,10 @@
 Local rclone S3 by default. --live runs the R-01/R-02 scenarios against <CANARY_BUCKET> only,
 under a unique rpo2-<timestamp>/ prefix, and removes everything under it afterwards.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import argparse
 import json
 import os
@@ -56,7 +60,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true")
     args = ap.parse_args()
-    td = tempfile.mkdtemp(prefix="grail-sqlite-council-")
+    td = _proc.mkdtemp(prefix="grail-sqlite-council-")
     s3 = None
     proxy = None
     live = None
@@ -404,4 +408,5 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

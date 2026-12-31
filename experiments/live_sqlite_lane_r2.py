@@ -9,6 +9,10 @@ Measures:
 
 Safety: <CANARY_BUCKET> ONLY, prefix rpo3-<ts>/, full cleanup in finally.
 """
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 import argparse
 import datetime
 import json
@@ -90,7 +94,7 @@ def main():
     ak, sk, endpoint = load_r2_creds()
     ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     prefix = f"rpo3-{ts}"
-    tmpdir = tempfile.mkdtemp(prefix="grail-sqlite-r2-")
+    tmpdir = _proc.mkdtemp(prefix="grail-sqlite-r2-")
     proxy = R2CountingProxy(ak, sk, endpoint, BUCKET)
     git = subprocess.run(["git", "-C", WT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
     report = {
@@ -105,7 +109,7 @@ def main():
     log = open(log_path, "w")
 
     def start(cmd_or_code, **kw):
-        p = subprocess.Popen(cmd_or_code, **kw)
+        p = _proc.spawn(cmd_or_code, **kw)
         SCRIPT_PROCS.append(p)
         return p
 
@@ -362,4 +366,5 @@ while True:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with _proc.session():
+        sys.exit(main())

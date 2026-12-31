@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """PITR v1 scope: in-place promote disabled by default; R-04 deposed snapshot/prune cannot commit or delete."""
 from __future__ import annotations
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _proc  # noqa: E402
+_proc.install()
 
 import os
 import subprocess
@@ -32,7 +36,7 @@ def setup():
     c = MockS3Client()
     es = ES()
     a = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pfx", "ds1", "master-key-for-test", "host-a", es)
-    src = tempfile.mkdtemp()
+    src = _proc.mkdtemp()
     write(os.path.join(src, "a.txt"), "OLD\n")
     a.snapshot(src, expected_epoch=1)
     write(os.path.join(src, "a.txt"), "CURRENT\n")
@@ -115,7 +119,7 @@ class V1(unittest.TestCase):
         es = ES()
         a = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pfx", "ds1", "master-key-for-test", "host-a", es)
         b = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pfx", "ds1", "master-key-for-test", "host-b", es)
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         write(os.path.join(src, "a.txt"), "A1\n")
         orig = c.request
         state = {"done": False}
@@ -137,7 +141,7 @@ class V1(unittest.TestCase):
                 a.snapshot(src, expected_epoch=1)
         finally:
             c.request = orig
-        srcb = tempfile.mkdtemp()
+        srcb = _proc.mkdtemp()
         write(os.path.join(srcb, "a.txt"), "B2\n")
         b.snapshot(srcb, expected_epoch=2, force=True)
         ring = b.read_ring()[0]
@@ -153,7 +157,7 @@ class PruneOrder(unittest.TestCase):
         c = MockS3Client()
         es = ES()
         st = pitr_lib.PitrStore(pitr_lib.MeteredS3(c), "pfx", "ds1", "master-key-for-test", "host-a", es)
-        src = tempfile.mkdtemp()
+        src = _proc.mkdtemp()
         write(os.path.join(src, "a.txt"), "GOOD-OLD\\n")
         st.snapshot(src, expected_epoch=1, full=True)
         write(os.path.join(src, "a.txt"), "NEWER\\n")
@@ -180,4 +184,5 @@ class PruneOrder(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with _proc.session():
+        unittest.main(verbosity=2)
