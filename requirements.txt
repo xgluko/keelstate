@@ -1,2 +1,2 @@
 # Optional dependency required by experimental history (PITR).
-cryptography>=41
+cryptography>=49.0.0
