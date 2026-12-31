@@ -124,12 +124,12 @@ else
   fi
   tar -xzf "$TMPD/$ZEROFS_TARBALL" -C "$TMPD"
   ARCH="$(uname -m)"
-  if [[ "$ARCH" == "x86_64" ]]; then
-    CAND="$(find "$TMPD" -type f -name 'zerofs' -path '*x86_64*' -o -type f -name 'zerofs-x86_64*' | head -n 1)"
-    [[ -n "$CAND" ]] || CAND="$(find "$TMPD" -type f -name 'zerofs' | head -n 1)"
-  else
-    CAND="$(find "$TMPD" -type f -name 'zerofs' -path "*$ARCH*" | head -n 1)"
-  fi
+  case "$ARCH" in
+    x86_64)      CAND="$TMPD/zerofs-linux-amd64-pgo" ;;
+    aarch64|arm64) CAND="$TMPD/zerofs-linux-arm64-pgo" ;;
+    *)           CAND="" ;;
+  esac
+  if [[ -n "$CAND" && ! -f "$CAND" ]]; then CAND=""; fi
   if [[ -z "$CAND" ]]; then
     echo "[install-keelstate] ERROR: could not locate zerofs binary for arch $ARCH in tarball" >&2
     exit 1
