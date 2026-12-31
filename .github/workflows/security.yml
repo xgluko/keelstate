@@ -51,5 +51,5 @@ jobs:
       - name: Audit Python dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/audit"
-          "$RUNNER_TEMP/audit/bin/python" -m pip install pip-audit==2.10.1
+          "$RUNNER_TEMP/audit/bin/python" -m pip install --require-hashes -r .github/locks/audit.txt
           "$RUNNER_TEMP/audit/bin/pip-audit" -r requirements.txt

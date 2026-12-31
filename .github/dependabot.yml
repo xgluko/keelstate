@@ -5,6 +5,14 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: pip
-    directory: /
+    directories:
+      - /
+      - /.github/locks
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /.clusterfuzzlite
     schedule:
       interval: weekly
