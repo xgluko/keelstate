@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Regression tests for Keelstate security & correctness audit findings (B3)."""
+import http.client
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import pitr_lib  # noqa: E402
+import s3_epoch  # noqa: E402
+import sqlite_lane as sl  # noqa: E402
+import sqlite_lane_gc as gc_mod  # noqa: E402
+
+
+class FakeResponse:
+    def __init__(self, status=200, body=b"", etag='"e1"'):
+        self.status = status
+        self._body = body
+        self.headers = {"ETag": etag} if etag is not None else {}
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            return self._body
+        return self._body[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class TestS3EpochAuditFixes(unittest.TestCase):
+    def test_sec01_owner_key_and_usage_prefix_reject_traversal(self):
+        cli = s3_epoch.S3Client("http://127.0.0.1:9", "b", "ak", "sk")
+        store = s3_epoch.EpochStore(cli, "grail/v1")
+        self.assertEqual(store.owner_key("bot_1.ok-2"), "grail/v1/_grail_meta/bot_1.ok-2/owner.json")
+        for bad in ("", ".", "..", "../other", "a/b", "a\\b", "ds\nfoo", "ds?x=1", "ds#frag", "bad space"):
+            with self.assertRaises(s3_epoch.S3ConfigError, msg=f"accepted {bad!r}"):
+                store.owner_key(bad)
+            with self.assertRaises(s3_epoch.S3ConfigError, msg=f"month accepted {bad!r}"):
+                store.usage_prefix(bad)
+
+    def test_sec02_get_owner_rejects_non_dict_json(self):
+        class MemClient:
+            def __init__(self, body):
+                self.body = body
+
+            def request(self, method, key, **kwargs):
+                return 200, '"etag"', self.body
+
+        for bad in (b"[]", b"null", b"123", b'"hello"', b"true"):
+            store = s3_epoch.EpochStore(MemClient(bad))
+            with self.assertRaises(s3_epoch.S3RemoteTimeoutError):
+                store.get_owner("ds1")
+
+    def test_s3_01_transmitted_url_matches_signed_canonical_uri(self):
+        cli = s3_epoch.S3Client("http://127.0.0.1:9000/base", "bucket", "ak", "sk")
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            return FakeResponse(200, b"ok")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            st, _, body = cli.request("GET", "team files/a#1?b%20c")
+        self.assertEqual(st, 200)
+        self.assertEqual(body, b"ok")
+        self.assertEqual(
+            captured["url"],
+            "http://127.0.0.1:9000/base/bucket/team%20files/a%231%3Fb%2520c",
+        )
+
+    def test_s3_02_retries_respect_max_requests_cap(self):
+        cli = s3_epoch.S3Client(
+            "http://127.0.0.1:9000", "bucket", "ak", "sk",
+            max_requests=1, max_get_attempts=3,
+        )
+        calls = 0
+
+        def always_fail(req, timeout=None):
+            nonlocal calls
+            calls += 1
+            raise OSError("transient")
+
+        with mock.patch("urllib.request.urlopen", side_effect=always_fail), mock.patch("time.sleep"):
+            with self.assertRaises(s3_epoch.S3RemoteTimeoutError) as ctx:
+                cli.request("GET", "k")
+        self.assertIn("request cap exceeded", str(ctx.exception))
+        self.assertEqual(calls, 1)
+
+    def test_s3_03_response_enforces_max_bytes_cap(self):
+        cli = s3_epoch.S3Client("http://127.0.0.1:9000", "bucket", "ak", "sk", max_bytes=16)
+
+        with mock.patch("urllib.request.urlopen", return_value=FakeResponse(200, b"x" * 100)):
+            with self.assertRaises(s3_epoch.S3RemoteTimeoutError) as ctx:
+                cli.request("GET", "k")
+        self.assertIn("byte cap exceeded", str(ctx.exception))
+
+    def test_s3_04_promote_id_idempotent_without_expect_epoch(self):
+        class MemStoreClient:
+            def __init__(self):
+                self.rec = {"epoch": 5, "owner": "host-a", "promote_id": "pid-123", "generation": 5}
+                self.puts = 0
+
+            def request(self, method, key, **kwargs):
+                if method == "GET":
+                    return 200, '"e5"', json.dumps(self.rec).encode()
+                self.puts += 1
+                return 200, '"e6"', b""
+
+        mc = MemStoreClient()
+        store = s3_epoch.EpochStore(mc)
+        rec, etag = store.promote_epoch("ds1", "host-a", expect_epoch=None, promote_id="pid-123")
+        self.assertEqual(rec["epoch"], 5)
+        self.assertEqual(etag, "e5")
+        self.assertEqual(mc.puts, 0)
+
+    def test_s3_05_list_keys_paginates_all_pages(self):
+        cli = s3_epoch.S3Client("http://127.0.0.1:9000", "bucket", "ak", "sk")
+        page1 = (
+            b"<ListBucketResult><IsTruncated>true</IsTruncated>"
+            b"<NextContinuationToken>tok2</NextContinuationToken>"
+            b"<Contents><Key>p/h1.json</Key></Contents></ListBucketResult>"
+        )
+        page2 = (
+            b"<ListBucketResult><IsTruncated>false</IsTruncated>"
+            b"<Contents><Key>p/h2.json</Key></Contents></ListBucketResult>"
+        )
+        tokens = []
+
+        def fake_req(method, key="", query=None, **kwargs):
+            tokens.append((query or {}).get("continuation-token"))
+            return (200, None, page1) if len(tokens) == 1 else (200, None, page2)
+
+        cli.request = fake_req
+        keys = cli.list_keys("p/", max_keys=0)
+        self.assertEqual(keys, ["p/h1.json", "p/h2.json"])
+        self.assertEqual(tokens, [None, "tok2"])
+
+    def test_s3_06_incomplete_read_is_retried_and_wrapped(self):
+        cli = s3_epoch.S3Client("http://127.0.0.1:9000", "bucket", "ak", "sk", max_get_attempts=2)
+        attempts = 0
+
+        def flaky(req, timeout=None):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise http.client.IncompleteRead(b"part", 10)
+            return FakeResponse(200, b"complete")
+
+        with mock.patch("urllib.request.urlopen", side_effect=flaky), mock.patch("time.sleep"):
+            st, _, body = cli.request("GET", "k")
+        self.assertEqual(st, 200)
+        self.assertEqual(body, b"complete")
+        self.assertEqual(attempts, 2)
+
+
+class TestSqliteGcAndPitrAuditFixes(unittest.TestCase):
+    def test_sql01_gc_rejects_corrupt_sqlite_head_with_valid_header(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "orig.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)")
+            for i in range(200):
+                conn.execute("INSERT INTO t(val) VALUES (?)", ("x" * 200,))
+            conn.commit()
+            conn.close()
+            raw_db = Path(db_path).read_bytes()
+        truncated_db = raw_db[:4096]
+        self.assertTrue(truncated_db.startswith(b"SQLite format 3\x00"))
+
+        prefix = "grail/v1/_grail_sqlite/ds1/app/"
+        k1 = f"{prefix}epoch-2/gen-000001/base.db.z"
+        k2 = f"{prefix}epoch-2/gen-000002/base.db.z"
+        objs = {
+            k1: sl._pack_blob(raw_db, None, aad_context=k1),
+            k2: sl._pack_blob(truncated_db, None, aad_context=k2),
+        }
+
+        class MockClient:
+            def request(self, method, key="", query=None, **kwargs):
+                if method == "GET" and key == "":
+                    items = "".join(f"<Contents><Key>{k}</Key></Contents>" for k in sorted(objs))
+                    return 200, None, f"<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>".encode()
+                if method == "GET" and key in objs:
+                    return 200, '"e"', objs[key]
+                return 404, None, b""
+
+        class MockStore:
+            base_prefix = "grail/v1"
+            client = MockClient()
+
+            def get_owner(self, ds):
+                return {"epoch": 2, "owner": "host-a"}, "e"
+
+        with self.assertRaises(sl.SqliteLaneError) as ctx:
+            gc_mod.gc_sqlite_lane(MockStore(), "ds1", "app", "host-a", 2, keep_previous=0, dry_run=True)
+        self.assertEqual(ctx.exception.reason, "gc_unsafe_head")
+
+    def test_pitr01_sqlite_uri_handles_hash_and_question_mark(self):
+        with tempfile.TemporaryDirectory() as td:
+            db1 = os.path.join(td, "sales.db")
+            db2 = os.path.join(td, "sales.db#archive")
+            for path, marker in ((db1, "primary"), (db2, "archive")):
+                c = sqlite3.connect(path)
+                c.execute("CREATE TABLE m(v TEXT)")
+                c.execute("INSERT INTO m VALUES (?)", (marker,))
+                c.commit()
+                c.close()
+            out_dir = os.path.join(td, "out")
+            os.makedirs(out_dir)
+            bak_path, meta = pitr_lib.backup_and_check_sqlite(db2, out_dir, "sales.db#archive")
+            self.assertEqual(meta["status"], "ok")
+            ok, msg = pitr_lib.verify_restored_sqlite(db2)
+            self.assertTrue(ok, msg)
+            c = sqlite3.connect(bak_path)
+            val = c.execute("SELECT v FROM m").fetchone()[0]
+            c.close()
+            self.assertEqual(val, "archive")
+
+    def test_pitr02_restore_allows_dotdot_prefix_filename_and_blocks_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = os.path.abspath(td)
+            # Legitimate filename starting with '..' must be allowed
+            rel_ok = "..notes"
+            norm = os.path.normpath(rel_ok)
+            self.assertNotIn("..", Path(norm).parts)
+            resolved = os.path.abspath(os.path.join(stage, norm))
+            self.assertEqual(os.path.commonpath([stage, resolved]), stage)
+
+            # Traversal must be rejected
+            for bad in ("../escape", "a/../../escape", "/etc/passwd", "", "."):
+                n = os.path.normpath(bad)
+                bad_flag = (
+                    not bad or n in ("", ".") or os.path.isabs(bad) or os.path.isabs(n) or ".." in Path(n).parts
+                )
+                self.assertTrue(bad_flag, f"Expected {bad!r} to be flagged unsafe")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

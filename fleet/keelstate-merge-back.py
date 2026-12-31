@@ -103,7 +103,7 @@ def has_nonempty_wal_or_journal(db_path: Path) -> bool:
 
 def sqlite_integrity_ok(db_path: Path) -> bool:
     try:
-        c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        c = sqlite3.connect(Path(os.path.abspath(str(db_path))).as_uri() + "?mode=ro", uri=True)
         res = c.execute("PRAGMA integrity_check").fetchone()
         c.close()
         return bool(res and res[0] == "ok")

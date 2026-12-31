@@ -254,7 +254,7 @@ def sqlite_online_backup(src_db: Path, dst_db: Path) -> dict:
     for attempt in range(1, 4):
         src_conn = dst_conn = None
         try:
-            src_conn = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=10.0)
+            src_conn = sqlite3.connect(Path(os.path.abspath(str(src_db))).as_uri() + "?mode=ro", uri=True, timeout=10.0)
             dst_conn = sqlite3.connect(str(tmp_db))
             src_conn.backup(dst_conn)
             try:
@@ -298,7 +298,7 @@ def sqlite_online_backup(src_db: Path, dst_db: Path) -> dict:
     src_conn = dst_conn = None
     try:
         method_used = "ro_immutable_backup_no_wal"
-        src_conn = sqlite3.connect(f"file:{src_db}?mode=ro&immutable=1", uri=True, timeout=10.0)
+        src_conn = sqlite3.connect(Path(os.path.abspath(str(src_db))).as_uri() + "?mode=ro&immutable=1", uri=True, timeout=10.0)
         dst_conn = sqlite3.connect(str(tmp_db))
         src_conn.backup(dst_conn)
         res = dst_conn.execute("PRAGMA integrity_check").fetchall()
@@ -902,7 +902,7 @@ def cmd_verify(datasets: list[dict], target_root: Path) -> int:
                 mismatches.append({"dataset_id": ds_id, "rel_path": dbentry["rel_path"], "error": "db_missing_or_sha256_mismatch"})
                 ds_ok = False
                 continue
-            conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
+            conn = sqlite3.connect(Path(os.path.abspath(str(dbp))).as_uri() + "?mode=ro", uri=True)
             try:
                 res = conn.execute("PRAGMA integrity_check").fetchall()
                 if not res or res[0][0] != "ok":

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Epoch-fenced retention and garbage collection for the optional SQLite lane."""
+import os
 import re
+import sqlite3
 import struct
 import json
+import tempfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import sqlite_lane as sl
@@ -66,8 +70,8 @@ def label(g: Tuple[int, int]) -> str:
 
 
 def _verify_head_wal(client, prefix: str, latest: Tuple[int, int], keys: List[str],
-                     enc_key: Optional[bytes], base_header: bytes) -> None:
-    """Verify that every WAL segment of the retained head can be replayed."""
+                     enc_key: Optional[bytes], base_header: bytes) -> Tuple[Optional[bytes], List[bytes]]:
+    """Verify that every WAL segment of the retained head can be replayed and return (header, frames)."""
     segments = []
     for k in keys:
         m = LANE_KEY_RE.fullmatch(k[len(prefix):])
@@ -83,6 +87,7 @@ def _verify_head_wal(client, prefix: str, latest: Tuple[int, int], keys: List[st
     nxt = 0
     # Per-frame digests allow overlapping retry segments to be checked for consistency.
     frame_hashes: List[bytes] = []
+    frame_bytes: List[bytes] = []
     import hashlib
 
     for start, neg_end, k in segments:
@@ -139,12 +144,14 @@ def _verify_head_wal(client, prefix: str, latest: Tuple[int, int], keys: List[st
             if (s0, s1) != (c1, c2):
                 raise ValueError(f"WAL checksum mismatch in {k}")
             frame_hashes.append(digest)
+            frame_bytes.append(frame)
             nxt += 1
         if end > start:
             last_off = (end - start - 1) * frame_size
             last_db_size = struct.unpack(">I", frames[last_off + 4:last_off + 8])[0]
             if last_db_size == 0:
                 raise ValueError(f"WAL segment does not end at a commit in {k}")
+    return first_header, frame_bytes
 
 
 def _wrap_s3_errors(fn):
@@ -261,8 +268,24 @@ def gc_sqlite_lane(
             if not head_db.startswith(b"SQLite format 3\x00"):
                 raise ValueError("latest base is not a SQLite database")
             head_header = head_db[:100]
-            del head_db
-            _verify_head_wal(client, prefix, latest, gens[latest], enc_key, head_header)
+            wal_hdr, wal_frames = _verify_head_wal(client, prefix, latest, gens[latest], enc_key, head_header)
+            with tempfile.TemporaryDirectory(prefix="keelstate-gc-verify-") as td:
+                db_path = os.path.join(td, "head.db")
+                with open(db_path, "wb") as f:
+                    f.write(head_db)
+                del head_db
+                if wal_hdr is not None and wal_frames:
+                    with open(db_path + "-wal", "wb") as wf:
+                        wf.write(wal_hdr)
+                        for fr in wal_frames:
+                            wf.write(fr)
+                conn = sqlite3.connect(db_path, timeout=10.0)
+                try:
+                    chk = conn.execute("PRAGMA integrity_check").fetchone()
+                    if not chk or str(chk[0]).lower() != "ok":
+                        raise ValueError(f"latest head failed SQLite integrity_check: {chk}")
+                finally:
+                    conn.close()
         except sl.SqliteLaneError:
             raise
         except Exception as e:
