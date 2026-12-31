@@ -1,0 +1,35 @@
+name: ClusterFuzzLite
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - fuzz/**
+      - .clusterfuzzlite/**
+      - lib/s3_epoch.py
+      - .github/workflows/clusterfuzzlite.yml
+  pull_request:
+  schedule:
+    - cron: '17 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Build fuzzers
+        uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: python
+          sanitizer: address
+
+      - name: Run fuzzers
+        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          fuzz-seconds: 60
+          mode: batch
+          sanitizer: address
