@@ -21,67 +21,192 @@ ws = ctl.lib
 
 
 class PromoteTests(unittest.TestCase):
-    def test_returning_host_uses_fresh_owner_not_local_verifier(self):
-        salt, digest = ws.make_password_verifier("ds", "correct-password")
-        local = dict(pw_salt=salt, pw_verifier=digest)
-        store = mock.Mock()
-        for password, remote, result in [
-            ("correct-password", local, True),
-            ("wrong-password", local, False),
-            ("correct-password", dict(local, pw_verifier="legacy"), False),
-            ("correct-password", dict(local, pw_verifier="é"), False),
-            ("correct-password", dict(local, pw_salt="different"), False),
-            ("correct-password", None, None),
+    def session(self):
+        tmp = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.addCleanup(tmp.cleanup)
+        self.cfg.update(runtime_dir=tmp.name, password="correct-password")
+        salt, verifier = ws.make_password_verifier("ds", self.cfg["password"])
+        owner = dict(epoch=1, pw_salt=salt, pw_verifier=verifier)
+        self.store.get_owner.return_value = owner, "initial"
+        with mock.patch.object(ctl, "_mount_internal", return_value={}):
+            self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {}), 0)
+        self.store.promote_epoch.assert_called_once_with(
+            "ds", "a", expect_epoch=None, initial_owner=(owner, "initial"))
+        self.store.reset_mock()
+        return owner, Path(tmp.name) / ".pw_session_key", Path(tmp.name) / "workspaces/ds/pw_session.json"
+
+    def test_session_hit_uses_remote_and_skips_derivation(self):
+        owner, key, proof = self.session()
+        self.assertEqual(len(key.read_bytes()), 32)
+        for f in (key, proof):
+            self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(set(json.loads(proof.read_text())), {"pw_salt", "pw_verifier", "mac"})
+        with mock.patch.object(ws.hashlib, "pbkdf2_hmac", side_effect=AssertionError), \
+                mock.patch.object(ws, "verify_zerofs_password_ro", side_effect=AssertionError), \
+                mock.patch.object(ctl, "_mount_internal", return_value={}):
+            self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {}), 0)
+        self.store.get_owner.assert_called_once_with("ds")
+        self.assertNotIn("mac", Path(ctl._state_path(self.cfg, "ds")).read_text())
+
+    def test_wrong_password_and_remote_rotation_fail_before_cas(self):
+        owner, _, _ = self.session()
+        for password, remote in [
+            ("wrong-password", owner),
+            ("correct-password", dict(owner, pw_salt="changed")),
+            ("correct-password", dict(owner, pw_verifier=ws._VERIFIER_PREFIX + "0" * 64)),
+            ("correct-password", dict(owner, pw_verifier="legacy")),
+            ("correct-password", None),
         ]:
-            with self.subTest(remote=remote, password=password):
-                store.get_owner.return_value = remote, "etag"
-                self.assertEqual(ctl._read_promote_owner(store, "ds", password, local), (remote, result))
+            self.cfg["password"] = password
+            self.store.get_owner.return_value = remote, "new"
+            with self.subTest(remote=remote), \
+                    mock.patch.object(ws.hashlib, "pbkdf2_hmac", wraps=ws.hashlib.pbkdf2_hmac) as derive, \
+                    mock.patch.object(ws, "verify_zerofs_password_ro", side_effect=ws.InvalidPasswordError("bad")), \
+                    mock.patch.object(ws, "terminate_pid") as stop:
+                with self.assertRaises(ctl.GrailError) as err:
+                    ctl.cmd_promote(self.args, self.cfg, {})
+                self.assertEqual(err.exception.reason, "invalid_password")
+                if remote and ws.is_v2_password_verifier(remote["pw_verifier"]):
+                    derive.assert_called_once()
+                    self.assertEqual(derive.call_args.args[3], 600_000)
+                self.store.promote_epoch.assert_not_called()
+                stop.assert_not_called()
 
-    def test_derive_overlaps_get(self):
-        started, fetched = threading.Event(), threading.Event()
-        expected = ws._VERIFIER_PREFIX + "b" * 64
+    def test_rotation_with_valid_new_salt_refreshes_session(self):
+        owner, _, proof = self.session()
+        salt, verifier = ws.make_password_verifier("ds", self.cfg["password"])
+        self.store.get_owner.return_value = dict(owner, pw_salt=salt, pw_verifier=verifier), "rotated"
+        with mock.patch.object(ws.hashlib, "pbkdf2_hmac", wraps=ws.hashlib.pbkdf2_hmac) as derive, \
+                mock.patch.object(ws, "verify_zerofs_password_ro", side_effect=AssertionError), \
+                mock.patch.object(ctl, "_mount_internal", return_value={}):
+            for _ in range(2):
+                self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {}), 0)
+            derive.assert_called_once()
+        self.assertEqual(json.loads(proof.read_text())["pw_salt"], salt)
 
-        def derive(*args):
+    def test_corrupt_session_or_missing_key_rederives(self):
+        owner, key, proof = self.session()
+        other = proof.parent.parent / "other"
+        other.mkdir()
+        (other / proof.name).write_bytes(proof.read_bytes())
+        (other / proof.name).chmod(0o600)
+        self.assertFalse(ws.password_session_matches(self.cfg["runtime_dir"], "other", self.cfg["password"],
+                                                     owner["pw_salt"], owner["pw_verifier"]))
+        for corrupt in (lambda: proof.write_text("{"), lambda: proof.write_text("[]"),
+                        lambda: proof.write_text(json.dumps(dict(json.loads(proof.read_text()), mac="é"))),
+                        lambda: proof.write_text(json.dumps(dict(json.loads(proof.read_text()), mac="0" * 64))),
+                        lambda: proof.chmod(0o644), proof.unlink, key.unlink):
+            corrupt()
+            with mock.patch.object(ws.hashlib, "pbkdf2_hmac", wraps=ws.hashlib.pbkdf2_hmac) as derive, \
+                    mock.patch.object(ctl, "_mount_internal", return_value={}):
+                self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {}), 0)
+                derive.assert_called_once()
+
+    def test_derive_overlaps_admission_and_finishes_before_cas(self):
+        started, prepared, finished = threading.Event(), threading.Event(), threading.Event()
+        owner = dict(pw_salt="a" * 32, pw_verifier=ws._VERIFIER_PREFIX + "b" * 64)
+        self.store.get_owner.return_value = owner, "etag"
+
+        def verify(*args):
+            self.store.get_owner.assert_called_once_with("ds")
             started.set()
-            self.assertTrue(fetched.wait(2))
-            return "a" * 32, expected
+            self.assertTrue(prepared.wait(2))
+            finished.set()
+            return True
 
-        def get_owner(dataset):
+        def admission(*args):
             self.assertTrue(started.wait(2))
-            fetched.set()
-            return dict(pw_salt="a" * 32, pw_verifier=expected), "etag"
+            prepared.set()
 
-        store = mock.Mock(get_owner=get_owner)
-        with mock.patch.object(ws, "make_password_verifier", derive):
-            self.assertTrue(ctl._read_promote_owner(store, "ds", "password", {"pw_salt": "a" * 32})[1])
-
-    def test_changed_salt_restarts_before_stale_worker_joins(self):
-        old, new = "a" * 32, "b" * 32
-        expected = ws._VERIFIER_PREFIX + "c" * 64
-        owner = dict(pw_salt=new, pw_verifier=expected)
-        store = mock.Mock()
-        store.get_owner.return_value = owner, "etag"
-        restarted, finished = threading.Event(), threading.Event()
-
-        def derive(dataset, password, salt):
-            if salt == old:
-                if restarted.wait(2):
-                    finished.set()
-                return old, "discarded"
-            self.assertEqual(salt, new)
-            restarted.set()
-            return new, expected
-
-        with mock.patch.object(ws, "make_password_verifier", derive):
-            result = ctl._read_promote_owner(store, "ds", "password", {"pw_salt": old})
-        self.assertEqual(result, (owner, True))
-        self.assertTrue(finished.is_set())
+        self.store.promote_epoch.side_effect = lambda *a, **kw: (
+            self.assertTrue(finished.is_set()) or self.store.promote_epoch.return_value)
+        with mock.patch.object(ws, "verify_password_verifier", verify), \
+                mock.patch.object(ctl, "_check_admission_and_budget", admission), \
+                mock.patch.object(ctl, "_mount_internal", return_value={}):
+            self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {}), 0)
 
     def test_worker_failure_cannot_authorize(self):
         owner = dict(pw_salt="a" * 32, pw_verifier=ws._VERIFIER_PREFIX + "b" * 64)
         self.store.get_owner.return_value = owner, "etag"
         with mock.patch.object(ws, "make_password_verifier", side_effect=RuntimeError("failed")):
-            self.assertEqual(ctl._read_promote_owner(self.store, "ds", "password", owner), (owner, None))
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                ctl.cmd_promote(self.args, self.cfg, {})
+        self.store.promote_epoch.assert_not_called()
+
+    def test_pre_spawn_guard(self):
+        with mock.patch.object(ctl.time, "monotonic", return_value=1.0):
+            self.assertFalse(ctl._needs_spawn_check(0, False, .901))
+            for args in [(1, False, .999), (0, True, .999), (0, False, .899), (0, False, None)]:
+                self.assertTrue(ctl._needs_spawn_check(*args))
+
+    def test_mount_checks_before_stalled_spawn_and_after_fresh_spawn(self):
+        self.cfg.update(flush_secs=10, mem_gb=1, disk_gb=1)
+        self.store.get_owner.return_value = (dict(owner="b", epoch=3), "later")
+        for delay, predecessor, fresh in [(0, False, True), (.001, False, False), (0, True, False)]:
+            self.store.reset_mock()
+            with mock.patch.dict(os.environ, GRAIL_TEST_DELAY_BEFORE_SPAWN_SECS=str(delay)), \
+                    mock.patch.object(ws, "write_zerofs_toml"), \
+                    mock.patch.object(ws, "start_zerofs_pair", return_value=(None, None)) as start, \
+                    mock.patch.object(ws, "get_mount_info", return_value=None):
+                with self.assertRaises(ctl.GrailError) as caught:
+                    ctl._mount_internal(self.cfg, "ds", "rootless", 2, 1, self.store,
+                                        had_local_predecessor=predecessor, cas_started=ctl.time.monotonic())
+                self.assertEqual(start.called, fresh)
+                self.assertEqual(caught.exception.reason, "fenced_during_promote" if fresh else "fenced_before_spawn")
+                self.store.get_owner.assert_called_once_with("ds")
+
+    def test_watchdog_update_syncs_file_only(self):
+        path = os.path.join(self.cfg["registry_dir"], "state.json")
+        with mock.patch.object(os, "fdatasync") as data_sync, mock.patch.object(os, "fsync") as sync:
+            ws.write_json_atomic(path, {"status": "mounted"})
+            ws.write_json_atomic(path, {"status": "mounted", "watchdog_pid": 42}, fsync_dir=False)
+            self.assertEqual(data_sync.call_count, 2)
+            sync.assert_called_once()
+        self.assertEqual(ws.read_json_safe(path)["watchdog_pid"], 42)
+
+    def test_initial_owner_create_and_idempotency(self):
+        client = mock.Mock()
+        client.request.return_value = (200, '"new"', b"")
+        store = ctl.s3_epoch.EpochStore(client)
+        rec, tag = store.promote_epoch("ds", "a", 0, "id", initial_owner=(None, None))
+        self.assertEqual(client.request.call_args.kwargs["extra_headers"]["If-None-Match"], "*")
+        self.assertEqual(store.promote_epoch("ds", "a", 0, "id", initial_owner=(rec, tag)), (rec, tag))
+        with self.assertRaises(ctl.s3_epoch.EpochConflictError):
+            store.promote_epoch("ds", "a", 0, initial_owner=(rec, tag))
+        client.request.assert_called_once()
+
+    def test_ambiguous_put_id_recovers_exact_predecessor(self):
+        initial = dict(epoch=3, generation=4, owner="b")
+        landed = dict(epoch=4, generation=5, owner="a", promote_id="operation")
+        for response in [(412, None, b""), ctl.s3_epoch.S3RemoteTimeoutError("timeout")]:
+            client = mock.Mock()
+            client.request.side_effect = [response, (200, '"new"', json.dumps(landed).encode())]
+            store = ctl.s3_epoch.EpochStore(client)
+            result = store.promote_epoch("ds", "a", 3, "operation", initial_owner=(initial, "old"))
+            self.assertEqual(result, (landed, "new"))
+            self.assertEqual(store.last_replaced_rec, initial)
+            self.assertEqual(client.request.call_count, 2)
+
+    def test_initial_owner_retries_flush_but_rejects_new_winner_or_verifier(self):
+        initial = dict(epoch=3, generation=4, owner="b", pw_verifier="old")
+        for change in (dict(flushed_at="now", generation=5), dict(generation=3), dict(epoch=4), dict(pw_verifier="new")):
+            fresh = dict(initial, **change)
+            client = mock.Mock()
+            client.request.side_effect = [(412, None, b""), (200, '"fresh"', json.dumps(fresh).encode()),
+                                          (200, '"new"', b"")]
+            store = ctl.s3_epoch.EpochStore(client)
+            if "flushed_at" in change:
+                rec, tag = store.promote_epoch("ds", "a", 3, initial_owner=(initial, "old"))
+                self.assertEqual(rec["generation"], 6)
+                self.assertEqual((rec["flushed_at"], tag, store.last_replaced_rec), ("now", "new", fresh))
+                self.assertEqual(client.request.call_args.kwargs["extra_headers"]["If-Match"], '"fresh"')
+            else:
+                with self.assertRaises(ctl.s3_epoch.EpochConflictError):
+                    store.promote_epoch("ds", "a", 3, initial_owner=(initial, "old"))
+                self.assertEqual(client.request.call_count, 2)
+            first, second = client.request.call_args_list[:2]
+            self.assertEqual((first.args[0], second.args[0]), ("PUT", "GET"))
+            self.assertEqual(first.kwargs["extra_headers"]["If-Match"], '"old"')
 
     def test_lifecycle_parser_matches_full_parser(self):
         full = ctl.build_parser()
@@ -93,7 +218,7 @@ class PromoteTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.cfg = dict(registry_dir=tmp.name, runtime_dir=tmp.name, host_id="a",
+        self.cfg = dict(registry_dir=tmp.name, mount_root=tmp.name, runtime_dir=tmp.name, host_id="a",
                         password="wrong-password", guard_mode="rootless", zerofs_bin=sys.executable,
                         s3_url="s3://test", sync_profile="default")
         self.args = ctl.build_parser().parse_args(["promote", "--dataset", "ds"])

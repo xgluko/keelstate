@@ -21,8 +21,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
-# Keep HTTP/TLS imports off local commands and overlap them with the
-# returning host's speculative derivation on its first S3 request.
+# Keep HTTP/TLS imports off local commands.
 _ORIG_URLOPEN = getattr(getattr(urllib, "request", None), "urlopen", None)
 
 
@@ -595,174 +594,81 @@ class EpochStore:
         expect_epoch: Optional[int] = None,
         promote_id: Optional[str] = None,
         extra_fields: Optional[Dict[str, Any]] = None,
+        initial_owner: Optional[Tuple[Optional[Dict[str, Any]], Optional[str]]] = None,
     ) -> Tuple[Dict[str, Any], Optional[str]]:
-        """Atomically advance writer epoch in S3 using If-None-Match: * or If-Match: <etag>.
-        Uses a unique promote_id so ambiguous S3 timeouts on conditional PUT are disambiguated safely.
-        """
-        cur, etag = self.get_owner(dataset)
+        """Advance the verified snapshot by conditional PUT, resolving ambiguous writes by ID."""
         key = self.owner_key(dataset)
         pid = promote_id or uuid.uuid4().hex
+        self.last_replaced_rec = None
+        cur, etag = initial_owner if initial_owner is not None else self.get_owner(dataset)
+        if cur is not None and cur.get("promote_id") == pid:
+            return cur, etag
+        epoch = int(cur.get("epoch", 0)) if cur is not None else 0
+        if expect_epoch is not None and expect_epoch != epoch:
+            raise EpochConflictError(
+                f"Epoch mismatch for '{dataset}': expected {expect_epoch}, actual {epoch}"
+            )
 
-        if cur is None:
-            if expect_epoch is not None and expect_epoch != 0:
-                raise EpochConflictError(
-                    f"Epoch mismatch for '{dataset}': expected {expect_epoch}, actual 0 (unowned)"
-                )
+        # A flush can change the ETag during PBKDF2. Retry against its fresh
+        # metadata, never against another winner or a changed password gate.
+        identity = ("owner", "epoch", "promote_id", "pw_salt", "pw_verifier")
+        for attempt in range(3):
+            if cur is not None and not etag:
+                raise S3RemoteTimeoutError(f"Missing ETag on existing owner record for '{dataset}'")
+            prev = cur or {}
             new_rec = {
                 "schema_version": 1,
                 "dataset": dataset,
-                "epoch": 1,
+                "epoch": epoch + 1,
                 "owner": host_id,
-                "generation": 1,
+                "generation": int(prev.get("generation", 0)) + 1,
                 "promote_id": pid,
                 "promoted_at": _now_iso(),
-                "flushed_at": None,
-                "prev_owner": None,
+                "flushed_at": prev.get("flushed_at"),
+                "prev_owner": prev.get("owner"),
             }
-            if extra_fields:
-                for _k, _v in extra_fields.items():
-                    if _k not in _RESERVED_OWNER_FIELDS:
-                        new_rec[_k] = _v
-            payload = json.dumps(new_rec, indent=2).encode("utf-8")
-            st, new_etag, body = 0, None, b""
-            for attempt in range(3):
-                try:
-                    st, new_etag, body = self.client.request(
-                        "PUT",
-                        key,
-                        body=payload,
-                        extra_headers={"If-None-Match": "*", "Content-Type": "application/json"},
-                    )
-                    if st in (500, 502, 503, 504) and attempt < 2:
-                        time.sleep(0.3 * (attempt + 1))
-                        continue
-                    break
-                except S3RemoteTimeoutError as e:
-                    try:
-                        c2, e2 = self.get_owner(dataset)
-                    except S3EpochError:
-                        if attempt < 2:
-                            time.sleep(0.3 * (attempt + 1))
-                            continue
-                        raise e
-                    if c2 is not None:
-                        if c2.get("promote_id") == pid:
-                            return c2, e2
-                        raise EpochConflictError(
-                            f"Concurrent promote conflict resolved after timeout: S3 epoch is now {c2.get('epoch')} (owner={c2.get('owner')})"
-                        ) from e
-                    if attempt < 2:
-                        time.sleep(0.3 * (attempt + 1))
-                        continue
-                    raise e
-
-            if st in (409, 412):
-                # Check if our own promote_id landed (e.g. caller retried with same promote_id)
-                if pid:
-                    try:
-                        c2, e2 = self.get_owner(dataset)
-                        if c2 and c2.get("promote_id") == pid:
-                            return c2, e2
-                    except S3EpochError:
-                        pass
-                raise EpochConflictError(
-                    f"Concurrent promote conflict (HTTP {st}) creating epoch 1 for '{dataset}'"
-                )
-            if st in (401, 403):
-                raise S3AuthError(f"S3 access denied (HTTP {st}) writing owner record for '{dataset}'")
-            if not (200 <= st < 300):
-                raise S3RemoteTimeoutError(
-                    f"S3 PUT owner failed (HTTP {st}): {body.decode(errors='replace')[:200]}"
-                )
-            return new_rec, (new_etag or "").strip('"') if new_etag else None
-
-        cur_epoch = int(cur.get("epoch", 0))
-        if promote_id and cur.get("promote_id") == pid:
-            return cur, etag
-        if expect_epoch is not None and expect_epoch != cur_epoch:
-            raise EpochConflictError(
-                f"Epoch mismatch for '{dataset}': expected {expect_epoch}, actual {cur_epoch} "
-                f"(owner={cur.get('owner')})"
-            )
-        if not etag:
-            raise S3RemoteTimeoutError(f"Missing ETag on existing owner record for '{dataset}'")
-
-        new_rec = {
-            "schema_version": 1,
-            "dataset": dataset,
-            "epoch": cur_epoch + 1,
-            "owner": host_id,
-            "generation": int(cur.get("generation", 0)) + 1,
-            "promote_id": pid,
-            "promoted_at": _now_iso(),
-            "flushed_at": cur.get("flushed_at"),
-            "prev_owner": cur.get("owner"),
-        }
-        # Preserve existing verified pw_salt/pw_verifier unless explicitly overridden
-        for _vk in ("pw_salt", "pw_verifier"):
-            if _vk in cur and _vk not in new_rec:
-                new_rec[_vk] = cur[_vk]
-        if extra_fields:
-            for _k, _v in extra_fields.items():
-                if _k not in _RESERVED_OWNER_FIELDS:
-                    new_rec[_k] = _v
-        payload = json.dumps(new_rec, indent=2).encode("utf-8")
-        st, new_etag, body = 0, None, b""
-        for attempt in range(3):
+            for field in ("pw_salt", "pw_verifier"):
+                if field in prev:
+                    new_rec[field] = prev[field]
+            for field, value in (extra_fields or {}).items():
+                if field not in _RESERVED_OWNER_FIELDS:
+                    new_rec[field] = value
+            headers = {"If-None-Match": "*"} if cur is None else {"If-Match": f'"{etag}"'}
+            headers["Content-Type"] = "application/json"
             try:
                 st, new_etag, body = self.client.request(
-                    "PUT",
-                    key,
-                    body=payload,
-                    extra_headers={"If-Match": f'"{etag}"', "Content-Type": "application/json"},
+                    "PUT", key, body=json.dumps(new_rec, indent=2).encode("utf-8"), extra_headers=headers,
                 )
-                if st in (500, 502, 503, 504) and attempt < 2:
-                    time.sleep(0.3 * (attempt + 1))
-                    continue
-                break
-            except S3RemoteTimeoutError as e:
-                try:
-                    c2, e2 = self.get_owner(dataset)
-                except S3EpochError:
-                    if attempt < 2:
-                        time.sleep(0.3 * (attempt + 1))
-                        continue
-                    raise e
-                if c2 is not None:
-                    if c2.get("promote_id") == pid:
-                        # PUT landed but the response was lost. Remember the replaced record
-                        # so a later handover can tell whether the local predecessor was deposed.
-                        self.last_replaced_rec = cur
-                        return c2, e2
-                    if int(c2.get("epoch", 0)) > cur_epoch:
-                        raise EpochConflictError(
-                            f"Concurrent promote conflict resolved after timeout: S3 epoch is now {c2.get('epoch')} (owner={c2.get('owner')})"
-                        ) from e
-                if attempt < 2:
-                    time.sleep(0.3 * (attempt + 1))
-                    continue
-                raise e
+            except S3RemoteTimeoutError as exc:
+                failure = exc
+            else:
+                if 200 <= st < 300:
+                    self.last_replaced_rec = cur
+                    return new_rec, new_etag.strip('"') if new_etag else None
+                if st in (401, 403):
+                    raise S3AuthError(f"S3 access denied (HTTP {st}) writing owner record for '{dataset}'")
+                if st in (409, 412):
+                    failure = EpochConflictError(f"Concurrent promote conflict (HTTP {st}) for '{dataset}'")
+                else:
+                    failure = S3RemoteTimeoutError(
+                        f"S3 PUT owner failed (HTTP {st}): {body.decode(errors='replace')[:200]}"
+                    )
+                    if st not in (500, 502, 503, 504):
+                        raise failure
 
-        if st in (409, 412):
-            if pid:
-                try:
-                    c2, e2 = self.get_owner(dataset)
-                    if c2 and c2.get("promote_id") == pid:
-                        return c2, e2
-                except S3EpochError:
-                    pass
-            raise EpochConflictError(
-                f"Concurrent promote conflict (HTTP {st}) advancing epoch {cur_epoch} -> {cur_epoch + 1} "
-                f"for '{dataset}'"
-            )
-        if st in (401, 403):
-            raise S3AuthError(f"S3 access denied (HTTP {st}) updating owner record for '{dataset}'")
-        if not (200 <= st < 300):
-            raise S3RemoteTimeoutError(
-                f"S3 PUT owner failed (HTTP {st}): {body.decode(errors='replace')[:200]}"
-            )
-        self.last_replaced_rec = cur
-        return new_rec, (new_etag or "").strip('"') if new_etag else None
+            fresh, etag = self.get_owner(dataset)
+            if fresh is not None and fresh.get("promote_id") == pid:
+                self.last_replaced_rec = cur
+                return fresh, etag
+            if ((fresh is None) != (cur is None)
+                    or int((fresh or {}).get("generation", 0)) < int(prev.get("generation", 0))
+                    or any((fresh or {}).get(k) != prev.get(k) for k in identity)):
+                raise EpochConflictError(f"Concurrent promote conflict for '{dataset}'") from failure
+            if attempt == 2:
+                raise failure
+            if isinstance(failure, S3RemoteTimeoutError):
+                time.sleep(0.3 * (attempt + 1))
+            cur = fresh
 
     def update_password_verifier(
         self,
