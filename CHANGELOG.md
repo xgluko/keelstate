@@ -5,7 +5,7 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 ## [Unreleased]
 
 ### Changed
-- `promote` reports a missing S3 bucket found by the read-only ZeroFS check as `bucket_missing` with exit code `3` (previously `ro_password_check_failed`, exit `5`), without printing the raw log XML.
+- `promote` gives a clear message when the read-only ZeroFS check finds that the S3 bucket does not exist, without printing the raw log XML. Exit code `5` and reason `ro_password_check_failed` are unchanged.
 - `pitr-check` returns exit code `2` when unknown or missing datasets are the only errors (apart from uninitialized datasets), matching the nested result.
 - `status` warns on stderr when S3/R2 state is unavailable and adds `--fail-on-remote-error` for a nonzero exit code. Default exit codes are unchanged.
 - The CLI warns on stderr about ignored `pitr` configuration and misplaced top-level `pitr_enabled` settings.

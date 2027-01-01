@@ -1704,7 +1704,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             except lib.InvalidPasswordError as e:
                 raise GrailError(str(e), exit_code=3, reason="invalid_password") from e
             except lib.ROBucketMissingError as e:
-                raise GrailError(str(e), exit_code=3, reason="bucket_missing") from e
+                raise GrailError(str(e), exit_code=5, reason="ro_password_check_failed") from e
             except lib.ROPasswordCheckError as e:
                 raise GrailError(str(e), exit_code=5, reason="ro_password_check_failed") from e
 

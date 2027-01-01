@@ -133,8 +133,9 @@ class CLI(unittest.TestCase):
         if not Path("/dev/fuse").exists():
             self.skipTest("/dev/fuse required by promote precheck")
         rc, data, err = self.run_cli("promote")
-        self.assertEqual(rc, 3, (data, err))
-        self.assertEqual(data["reason"], "bucket_missing")
+        self.assertEqual(rc, 5, (data, err))
+        self.assertEqual(data["reason"], "ro_password_check_failed")
+        self.assertTrue(data["error"].startswith("bucket_missing:"))
         self.assertIn("test-bucket", data["error"])
         self.assertIn("preflight", data["error"])
         self.assertNotIn("<Code>", data["error"])
@@ -255,7 +256,7 @@ class UnitDiagnostics(base.ControllerFixture):
                                side_effect=ws.ROBucketMissingError("bucket_missing: missing bucket")):
             with self.assertRaises(ctl.GrailError) as cm:
                 ctl.cmd_promote(self.args, self.cfg, {"id": "vol"})
-        self.assertEqual((cm.exception.exit_code, cm.exception.reason), (3, "bucket_missing"))
+        self.assertEqual((cm.exception.exit_code, cm.exception.reason), (5, "ro_password_check_failed"))
         self.assertEqual(self.store.get_owner("vol")[0], before)
         self.assertFalse([c for c in self.objects.calls if c[0] != "GET"])
         with mock.patch.object(ws, "verify_zerofs_password_ro",
