@@ -2,6 +2,28 @@
 
 All notable changes to Keelstate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2027-01-01
+
+### Added
+- Test teardown harness for processes, mounts and temporary directories, with a CI check for orphaned processes (#3).
+- Three new ClusterFuzzLite Atheris targets: S3 URLs and XML, SQLite WAL, and PITR manifests, bringing the total to four (#4).
+- The article "How we built Keelstate" on the documentation site (#5).
+
+### Fixed
+- Security and correctness fixes from the audit (#4):
+  - Validate dataset and month path segments, and validate `--dataset` before command dispatch.
+  - Reject owner records whose JSON is not an object.
+  - Run SQLite `PRAGMA integrity_check` on the reconstructed head database before garbage-collecting older generations.
+  - Correctly encode SQLite file URIs and allow restore of valid filenames that start with two dots, while keeping restore paths contained.
+  - Make transmitted S3 URLs match the URI signed by SigV4.
+  - Count S3 retries against request limits and enforce response byte limits.
+  - Make repeated promotions with the same `promote_id` idempotent regardless of `expect_epoch`.
+  - Paginate S3 `ListObjectsV2` results in `list_keys()`.
+  - Retry `http.client.IncompleteRead` and detect prematurely closed response bodies.
+
+### Known limitations
+- PITR remains experimental and off by default. The handover races listed in `docs/known-issues.md` remain open. Fixes for the PITR handover races are planned for v0.1.2.
+
 ## [0.1.0] - 2026-12-31
 
 First public release.
