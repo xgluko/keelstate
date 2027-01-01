@@ -30,7 +30,7 @@ def dependencies():
         from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305  # noqa: F401
     except ImportError as exc:
         raise UnavailableError(
-            "orphan sweeper requires cryptography>=44 (install keelstate[history])"
+            "orphan sweeper requires cryptography>=51.0.1 (install keelstate[history])"
         ) from exc
 
 

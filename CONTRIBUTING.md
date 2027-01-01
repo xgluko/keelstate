@@ -15,7 +15,7 @@ Thanks for helping improve Keelstate. Please follow the [Code of Conduct](CODE_O
 2. On Linux x86-64, with `/dev/fuse`, Python 3.11+, and a recent `rclone`, install the dependencies:
 
    ```bash
-   python3 -m pip install "cryptography>=41"
+   python3 -m pip install "cryptography>=51.0.1"
    scripts/install-keelstate.sh
    ```
 
