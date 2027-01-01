@@ -194,9 +194,10 @@ class CLI(unittest.TestCase):
         self.assertEqual(rc, 6, (data, err))
 
     def test_ignored_pitr_config_warns_once_to_stderr(self):
+        marker = "private-config-value-marker"
         for datasets in (
-            [{"id": "vol", "pitr": {"enabled": True, "secret": SECRET}}],
-            {"vol": {"pitr": SECRET}},
+            [{"id": "vol", "pitr": {"enabled": True, "note": marker}}],
+            {"vol": {"pitr": marker}},
         ):
             with self.subTest(kind=type(datasets).__name__):
                 self.cfg["datasets"] = datasets
@@ -204,6 +205,7 @@ class CLI(unittest.TestCase):
                 rc, data, err = self.run_cli("pitr-check", dataset=None)
                 self.assertEqual(rc, 0, (data, err))
                 self.assertEqual(err.count("WARN config"), 2, err)
+                self.assertNotIn(marker, err)
                 self.assertIn("pitr_enabled", err)
                 self.assertEqual(data["datasets"][0]["skipped"], "pitr_off")
 
