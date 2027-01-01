@@ -521,7 +521,7 @@ class PitrStore:
         p = f"{self.base_prefix}/" if self.base_prefix else ""
         return f"{p}pitr/{self.dataset}/handover-baseline.json"
 
-    def _legacy_baseline_packs(self, verified_manifests: Optional[Dict[str, Dict[str, Any]]] = None) -> Set[str]:
+    def _legacy_baseline_packs(self, verified_manifests: Optional[Set[str]] = None) -> Set[str]:
         """Packs still referenced by an open v0.1.1 handover baseline. Fail closed on anything unreadable."""
         st, _, data = self.s3.get(self.handover_baseline_key())
         if st == 404:
@@ -539,16 +539,16 @@ class PitrStore:
             raise GCAbortError("Fail-closed GC abort: invalid legacy handover baseline structure")
         if not base["open"]:
             return set()
-        cache = verified_manifests if verified_manifests is not None else {}
+        cache = verified_manifests if verified_manifests is not None else set()
         packs: Set[str] = set()
         for e in base["entries"]:
             if not isinstance(e, dict) or not verify_canonical_sha256(e):
                 raise GCAbortError("Fail-closed GC abort: corrupt entry in legacy handover baseline")
             try:
                 ident = e["sha256"]
-                m = cache.get(ident)
-                if m is None:
-                    m = self.fetch_manifest(e)
+                if ident in cache:
+                    continue  # An identical committed entry was verified; its packs are already in live_packs.
+                m = self.fetch_manifest(e)
                 pk = e["cas_root"]["pack_key"]
                 refs = m.get("referenced_packs", [])
                 if not isinstance(pk, str) or not isinstance(refs, list) or not all(isinstance(x, str) for x in refs):
@@ -1686,6 +1686,7 @@ class PitrStore:
                         h.update(raw)
                         written += len(raw)
 
+                    out_f.flush()
                     actual_sha = h.hexdigest()
                     if actual_sha != fe["sha256"] or written != int(fe["size"]):
                         raise VerificationError(f"Restored file verification failed for {rel}")
@@ -2094,7 +2095,7 @@ class PitrStore:
                 "Fail-closed GC abort: committed ring integrity check failed (" + "; ".join(c_warns + c_ewarns) + ")"
             )
         live_packs: Set[str] = set()
-        verified_manifests: Dict[str, Dict[str, Any]] = {}
+        verified_manifests: Set[str] = set()
         for e in committed_entries:
             try:
                 m = self.fetch_manifest(e)
@@ -2103,7 +2104,7 @@ class PitrStore:
                     f"Fail-closed GC abort: cannot fetch/verify manifest for retained TXG {e['txg']}: {exc}"
                 ) from exc
             if isinstance(e.get("sha256"), str):
-                verified_manifests[e["sha256"]] = m
+                verified_manifests.add(e["sha256"])
             live_packs.add(e["cas_root"]["pack_key"])
             for pk in m.get("referenced_packs", []):
                 live_packs.add(pk)

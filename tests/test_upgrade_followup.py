@@ -479,5 +479,66 @@ class SecondReview(PitrFixture):
                 ctl.r2_usage.get_month_usage(str(reg))
 
 
+class FourthReview(PitrFixture):
+    def test_restore_flushes_content_before_metadata_and_sqlite_check(self):
+        f = self.src / "small"
+        f.write_text("small content")
+        os.utime(f, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+        self.ps.snapshot(str(self.src), full=True)
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "r"
+        self.ps.restore("latest", to_dir=str(out))
+        self.assertEqual((out / "small").stat().st_mtime_ns, 1_600_000_000_000_000_000)
+
+        import sqlite3
+        db = self.src / "data.sqlite"
+        conn = sqlite3.connect(db)
+        conn.execute("create table t (v text)")
+        conn.execute("insert into t values ('x')")
+        conn.commit()
+        conn.close()
+        self.ps.snapshot(str(self.src), full=True)
+        seen = []
+        real = pl.verify_restored_sqlite
+        def check(path):
+            seen.append(os.path.getsize(path))
+            return real(path)
+        with mock.patch.object(pl, "verify_restored_sqlite", check):
+            self.assertTrue(self.ps.restore("latest", verify_only=True)["verified"])
+        self.assertTrue(seen and all(n > 0 for n in seen))
+
+    def test_first_reconcile_creates_private_registry(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        reg = root / "parent" / "reg"
+        old = os.umask(0o022)
+        try:
+            with mock.patch.object(ctl, "_emit"):
+                ctl.cmd_reconcile(ctl.build_parser().parse_args(["reconcile"]), {"registry_dir": str(reg), "host_id": "a"}, {})
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(reg).st_mode), 0o700)
+
+    def test_default_registry_rejects_unsafe_host_id(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        other = root / "other"
+        other.mkdir()
+        os.chmod(other, 0o755)
+        args = ctl.build_parser().parse_args(["status", "--dataset", "vol", "--r2-config", "none"])
+        env = {k: v for k, v in os.environ.items() if k not in ("GRAIL_REGISTRY_DIR", "GRAIL_HOST_ID")}
+        for host in (str(other), "../other", "..", "/"):
+            with self.subTest(host=host), mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(ctl, "_load_raw_config", return_value={"host_id": host}), \
+                 mock.patch.object(ctl, "_load_r2_config", return_value={}):
+                with self.assertRaises(ctl.GrailError):
+                    ctl._resolve_config(args)
+        self.assertEqual(stat.S_IMODE(os.stat(other).st_mode), 0o755)
+
+    def test_prune_cache_retains_only_entry_hashes(self):
+        ubs = [self.snap(t) for t in "12"]
+        with mock.patch.object(self.ps, "_legacy_baseline_packs", wraps=self.ps._legacy_baseline_packs) as spy:
+            self.ps.prune(keep_hot="30d", keep_daily=30, keep_weekly=4, grace_secs=0)
+        cache = spy.call_args.args[0]
+        self.assertEqual(cache, {u["sha256"] for u in ubs})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

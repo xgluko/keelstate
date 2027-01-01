@@ -361,6 +361,10 @@ def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[
     pp_fields_cfg = r2.get("pp_fields") if isinstance(r2.get("pp_fields"), dict) else {}
 
     host_id = os.environ.get("GRAIL_HOST_ID") or raw.get("host_id") or os.uname().nodename
+    if not (getattr(args, "registry_dir", None) or os.environ.get("GRAIL_REGISTRY_DIR") or raw.get("registry_dir")):
+        if not isinstance(host_id, str) or not lib.safe_dataset_id(host_id):
+            raise GrailError("host_id must be a single safe path component when using the default registry directory",
+                             exit_code=2, reason="invalid_config")
     registry_dir = (
         getattr(args, "registry_dir", None)
         or os.environ.get("GRAIL_REGISTRY_DIR")
@@ -3416,7 +3420,8 @@ def cmd_reconcile(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     import copy
     sdir = cfg["registry_dir"]
     wroot = os.path.join(sdir, "workspaces")
-    os.makedirs(wroot, exist_ok=True)
+    lib.ensure_registry_dir(sdir)
+    os.makedirs(wroot, mode=0o700, exist_ok=True)
     target_ids = [args.dataset] if args.dataset is not None else sorted(os.listdir(wroot))
 
     actions = []
