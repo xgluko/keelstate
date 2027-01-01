@@ -30,6 +30,8 @@ def _use_urlopen() -> bool:
         return True
     if not hasattr(urllib, "request"):
         return False
+    if getattr(urllib.request, "_opener", None) is not None:
+        return True
     opener = urllib.request.urlopen
     if _ORIG_URLOPEN is not None:
         return opener is not _ORIG_URLOPEN
