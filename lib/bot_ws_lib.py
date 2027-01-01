@@ -113,6 +113,16 @@ def normalize_ws_env_suffix(workspace: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", workspace.strip()).upper().strip("_")
 
 
+def _verify_legacy_password(dataset_id: str, password: str, s: str, expected: str) -> bool:
+    """Read existing v1 records only. Never return a fast verifier for storage."""
+    ver = hmac.new(
+        s.encode("utf-8"),
+        f"grail-pw-verify-v1:{dataset_id}:{password}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(ver, expected)
+
+
 _VERIFIER_ROUNDS = 600_000
 _VERIFIER_PREFIX = f"v2$pbkdf2-sha256${_VERIFIER_ROUNDS}$"
 
@@ -134,17 +144,13 @@ def make_password_verifier(dataset_id: str, password: str, salt: Optional[str] =
 def verify_password_verifier(dataset_id: str, password: str, salt: str, expected_verifier: str) -> bool:
     if not isinstance(salt, str) or not salt or not isinstance(expected_verifier, str):
         return False
-    if expected_verifier.startswith(_VERIFIER_PREFIX):
-        if not re.fullmatch(r"[0-9a-f]{64}", expected_verifier[len(_VERIFIER_PREFIX):]):
-            return False
-        _, actual = make_password_verifier(dataset_id, password, salt=salt)
-    elif re.fullmatch(r"[0-9a-f]{64}", expected_verifier):
-        # Legacy owner.json and local state, replaced after a successful mount.
-        actual = hmac.new(
-            salt.encode(), f"grail-pw-verify-v1:{dataset_id}:{password}".encode(), hashlib.sha256,
-        ).hexdigest()
-    else:
+    if re.fullmatch(r"[0-9a-f]{64}", expected_verifier):
+        return _verify_legacy_password(dataset_id, password, salt, expected_verifier)
+    if not expected_verifier.startswith(_VERIFIER_PREFIX):
         return False
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_verifier[len(_VERIFIER_PREFIX):]):
+        return False
+    _, actual = make_password_verifier(dataset_id, password, salt=salt)
     return hmac.compare_digest(actual, expected_verifier)
 
 
