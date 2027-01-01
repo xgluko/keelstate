@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-Per-host monthly R2 Class A / Class B operation ledger and budget enforcement.
-Persists counts in <registry_dir>/r2_usage.json under fcntl.flock + atomic write.
+Per-host monthly R2 operation ledger with durable batched spill journals.
 Counts are per host unless aggregated externally.
 """
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import re
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Dict, Iterator, Optional, Tuple
 
 DEFAULT_CLASS_A_WARN = 700_000
@@ -106,6 +107,10 @@ def _usage_paths(registry_dir: str) -> Tuple[str, str]:
     return os.path.join(registry_dir, "r2_usage.json"), os.path.join(locks_dir, "r2_usage.lock")
 
 
+def _spill_dir(registry_dir: str) -> str:
+    return os.path.join(registry_dir, ".r2_usage_spills")
+
+
 @contextlib.contextmanager
 def _usage_lock(lock_path: str) -> Iterator[None]:
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -194,16 +199,147 @@ def _add(ledger, month, dataset, deltas):
     }
 
 
+def _read_spill(path):
+    with open(path, "rb") as f:
+        contents = f.read()
+    if not contents:
+        return []
+    complete_lines = contents.split(b"\n")
+    if contents.endswith(b"\n"):
+        complete_lines.pop()
+    elif contents:
+        logging.warning("Ignoring torn final R2 usage spill record in %s", path)
+        complete_lines.pop()
+
+    records = []
+    for seq, line in enumerate(complete_lines, 1):
+        try:
+            record = json.loads(line.decode("utf-8"))
+            if (
+                not isinstance(record, dict)
+                or type(record.get("seq")) is not int
+                or record["seq"] != seq
+                or not isinstance(record.get("month"), str)
+                or not isinstance(record.get("dataset"), str)
+                or not isinstance(record.get("deltas"), dict)
+            ):
+                raise ValueError("invalid spill record shape or sequence")
+            for key, value in record["deltas"].items():
+                if key not in _empty_counters() or type(value) is not int:
+                    raise ValueError("invalid spill counter delta")
+        except Exception as e:
+            raise CorruptUsageLedgerError(
+                f"Corrupt R2 usage spill at {path} (fail-closed; file preserved): {e}"
+            ) from e
+        records.append(record)
+    return records
+
+
+def _merge_spills_locked(registry_dir, ledger):
+    """Merge complete journal records once; caller holds the ledger lock."""
+    spill_dir = _spill_dir(registry_dir)
+    offsets = ledger.get("_spill_offsets", {})
+    if not isinstance(offsets, dict) or any(
+        not isinstance(name, str) or type(seq) is not int or seq < 0
+        for name, seq in offsets.items()
+    ):
+        raise CorruptUsageLedgerError("Corrupt R2 usage ledger spill offsets (fail-closed)")
+
+    changed = False
+    removable = []
+    try:
+        names = sorted(
+            entry.name for entry in os.scandir(spill_dir)
+            if entry.name.startswith("batch-") and entry.name.endswith(".jsonl")
+        )
+    except FileNotFoundError:
+        return False, []
+    present = set(names)
+    for name in set(offsets) - present:
+        offsets.pop(name)
+
+    for name in names:
+        path = os.path.join(spill_dir, name)
+        records = _read_spill(path)
+        applied = offsets.get(name, 0)
+        if applied > len(records):
+            raise CorruptUsageLedgerError(
+                f"Corrupt R2 usage spill progress for {path} (fail-closed; file preserved)"
+            )
+        for record in records[applied:]:
+            _add(ledger, record["month"], record["dataset"], record["deltas"])
+        if len(records) > applied:
+            if "_spill_offsets" not in ledger:
+                ledger["_spill_offsets"] = offsets
+            offsets[name] = len(records)
+            changed = True
+
+        match = re.match(r"^batch-(\d+)-[0-9a-f]{32}\.jsonl$", name)
+        if match:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    pid = int(match.group(1))
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        removable.append(path)
+                    except PermissionError:
+                        pass
+                except BlockingIOError:
+                    pass
+            finally:
+                os.close(fd)
+    return changed, removable
+
+
+def _remove_spills(paths):
+    for path in paths:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
 def _commit(registry_dir, updates, now):
     upath, lpath = _usage_paths(registry_dir)
     with _usage_lock(lpath):
         ledger = _read_ledger(upath)
+        _, removable = _merge_spills_locked(registry_dir, ledger)
         for (month, dataset), deltas in updates.items():
             result = _add(ledger, month, dataset, deltas)
         ledger["timezone"] = "UTC"
         ledger["updated_at"] = _utc_iso(now=now)
         _write_ledger_atomic(upath, ledger)
+        _remove_spills(removable)
         return result
+
+
+def _commit_batch(batch, close):
+    upath, lpath = _usage_paths(batch.registry_dir)
+    try:
+        with _usage_lock(lpath):
+            ledger = _read_ledger(upath)
+            changed, removable = _merge_spills_locked(batch.registry_dir, ledger)
+            if changed:
+                ledger["timezone"] = "UTC"
+                ledger["updated_at"] = _utc_iso(now=batch.now)
+                _write_ledger_atomic(upath, ledger)
+            _remove_spills(removable)
+            if close and batch.spill_path is not None:
+                try:
+                    os.unlink(batch.spill_path)
+                except FileNotFoundError:
+                    pass
+    finally:
+        if close and batch.spill_fd is not None:
+            try:
+                fcntl.flock(batch.spill_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(batch.spill_fd)
+                batch.spill_fd = None
+                batch.spill_path = None
 
 
 class _Batch:
@@ -212,23 +348,63 @@ class _Batch:
         self.pending = {}
         self.snapshot = None
         self.now = None
+        self.spill_fd = None
+        self.spill_path = None
+        self.spill_seq = 0
+        self.spill_failed = False
+
+    def _append_spill(self, month, dataset, deltas):
+        if self.spill_failed:
+            raise OSError("R2 usage spill previously failed; refusing further records")
+        if self.spill_fd is None:
+            spill_dir = _spill_dir(self.registry_dir)
+            os.makedirs(spill_dir, exist_ok=True)
+            name = f"batch-{os.getpid()}-{uuid.uuid4().hex}.jsonl"
+            self.spill_path = os.path.join(spill_dir, name)
+            self.spill_fd = os.open(
+                self.spill_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_APPEND, 0o600
+            )
+            fcntl.flock(self.spill_fd, fcntl.LOCK_EX)
+        record = {
+            "seq": self.spill_seq + 1,
+            "month": month,
+            "dataset": dataset,
+            "deltas": deltas,
+        }
+        line = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            written = os.write(self.spill_fd, line)
+        except OSError:
+            self.spill_failed = True
+            raise
+        if written != len(line):
+            self.spill_failed = True
+            raise OSError(f"Short R2 usage spill write ({written} of {len(line)} bytes)")
+        self.spill_seq += 1
 
     def record(self, month, dataset, deltas, now):
         # Provisional return values only. Always merge deltas into the latest
         # locked ledger at commit so concurrent watchdog writes survive.
         if self.snapshot is None:
             self.snapshot = _read_ledger(_usage_paths(self.registry_dir)[0])
-        result = _add(self.snapshot, month, dataset, deltas)
-        counters = self.pending.setdefault((month, dataset), {})
-        for key, value in deltas.items():
-            if value and key in result["total"]:
-                counters[key] = counters.get(key, 0) + int(value)
+        normalized = {
+            key: int(value)
+            for key, value in deltas.items()
+            if value and key in _empty_counters()
+        }
+        if normalized:
+            self._append_spill(month, dataset, normalized)
+        result = _add(self.snapshot, month, dataset, normalized)
+        if normalized:
+            pending = self.pending.setdefault((month, dataset), {})
+            for key, value in normalized.items():
+                pending[key] = pending.get(key, 0) + value
         self.now = now
         return result
 
-    def flush(self):
-        if self.pending:
-            _commit(self.registry_dir, self.pending, self.now)
+    def flush(self, close=False):
+        if self.pending or (close and self.spill_path is not None):
+            _commit_batch(self, close)
             self.pending.clear()
             self.snapshot = None
 
@@ -247,7 +423,7 @@ def batch_ledger(registry_dir: str) -> Iterator[None]:
     try:
         yield
     finally:
-        batches.pop(key).flush()
+        batches.pop(key).flush(close=True)
 
 
 def flush_ledger(registry_dir: str) -> None:
@@ -288,6 +464,12 @@ def get_month_usage(
     upath, lpath = _usage_paths(registry_dir)
     with _usage_lock(lpath):
         ledger = _read_ledger(upath)
+        changed, removable = _merge_spills_locked(registry_dir, ledger)
+        if changed:
+            ledger["timezone"] = "UTC"
+            ledger["updated_at"] = _utc_iso(now=now)
+            _write_ledger_atomic(upath, ledger)
+        _remove_spills(removable)
     mdata = ledger.get("months", {}).get(m, {"total": _empty_counters(), "by_volume": {}})
     tot = dict(_empty_counters(), **mdata.get("total", {}))
     vmap = mdata.get("by_volume", {})

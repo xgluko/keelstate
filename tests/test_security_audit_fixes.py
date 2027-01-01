@@ -5,8 +5,11 @@ import hmac
 import http.client
 import json
 import os
+import select
 import sqlite3
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -20,6 +23,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import bot_ws_lib as ws  # noqa: E402
 import pitr_lib  # noqa: E402
+import r2_usage  # noqa: E402
 import s3_epoch  # noqa: E402
 import sqlite_lane as sl  # noqa: E402
 import sqlite_lane_gc as gc_mod  # noqa: E402
@@ -512,6 +516,100 @@ class TestReviewFollowups(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("invalid_dataset_id", r.stdout + r.stderr)
+
+
+class TestBatchLedgerVisibility(unittest.TestCase):
+    def _start_writer(self, root, count):
+        script = """
+import sys
+sys.path.insert(0, sys.argv[3] + "/lib")
+import r2_usage
+with r2_usage.batch_ledger(sys.argv[1]):
+    r2_usage.record_ops(sys.argv[1], "writer", {"class_a": int(sys.argv[2])}, month="2027-01")
+    print("ready", flush=True)
+    sys.stdin.readline()
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script, root, str(count), str(ROOT)],
+            cwd=ROOT,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready, _, _ = select.select([proc.stdout], [], [], 5)
+        if not ready:
+            proc.kill()
+            _, stderr = proc.communicate(timeout=5)
+            self.fail(f"batch writer did not become ready: {stderr}")
+        line = proc.stdout.readline().strip()
+        if line != "ready":
+            _, stderr = proc.communicate(timeout=5)
+            self.fail(f"batch writer exited before becoming ready: {stderr}")
+        return proc
+
+    def test_open_batch_is_visible_to_concurrent_budget_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc = self._start_writer(root, 3)
+            try:
+                state = r2_usage.get_month_usage(root, month="2027-01")
+                self.assertEqual(state["total"]["class_a"], 3)
+            finally:
+                proc.stdin.write("exit\n")
+                proc.stdin.flush()
+                _, stderr = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, stderr)
+
+    def test_sigkill_batch_spill_is_merged_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc = self._start_writer(root, 5)
+            proc.send_signal(signal.SIGKILL)
+            _, stderr = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, -signal.SIGKILL, stderr)
+            first = r2_usage.get_month_usage(root, month="2027-01")
+            self.assertEqual(first["total"]["class_a"], 5)
+            ledger, _ = r2_usage._usage_paths(root)
+            with open(ledger, encoding="utf-8") as f:
+                persisted = json.load(f)["months"]["2027-01"]["total"]["class_a"]
+            self.assertEqual(persisted, 5)
+            self.assertEqual(
+                r2_usage.get_month_usage(root, month="2027-01")["total"]["class_a"], 5
+            )
+            self.assertEqual(list((Path(root) / ".r2_usage_spills").glob("batch-*.jsonl")), [])
+
+    def test_read_merge_does_not_double_count_open_batch(self):
+        with tempfile.TemporaryDirectory() as root:
+            with r2_usage.batch_ledger(root):
+                r2_usage.record_ops(root, "writer", {"class_a": 4}, month="2027-01")
+                self.assertEqual(
+                    r2_usage.get_month_usage(root, month="2027-01")["total"]["class_a"], 4
+                )
+            self.assertEqual(
+                r2_usage.get_month_usage(root, month="2027-01")["total"]["class_a"], 4
+            )
+
+    def test_torn_tail_keeps_complete_spill_records(self):
+        with tempfile.TemporaryDirectory() as root:
+            spill_dir = Path(root) / ".r2_usage_spills"
+            spill_dir.mkdir()
+            path = spill_dir / f"batch-{os.getpid()}-{'a' * 32}.jsonl"
+            record = json.dumps(
+                {"seq": 1, "month": "2027-01", "dataset": "writer", "deltas": {"class_a": 2}},
+                separators=(",", ":"),
+            )
+            path.write_bytes((record + "\n{\"seq\":2").encode())
+            with self.assertLogs(level="WARNING"):
+                state = r2_usage.get_month_usage(root, month="2027-01")
+            self.assertEqual(state["total"]["class_a"], 2)
+
+    def test_corrupt_complete_spill_record_fails_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            spill_dir = Path(root) / ".r2_usage_spills"
+            spill_dir.mkdir()
+            path = spill_dir / f"batch-{os.getpid()}-{'b' * 32}.jsonl"
+            path.write_text("{bad json}\n", encoding="utf-8")
+            with self.assertRaises(r2_usage.CorruptUsageLedgerError):
+                r2_usage.get_month_usage(root, month="2027-01")
 
 
 if __name__ == "__main__":
