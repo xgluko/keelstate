@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -432,6 +433,44 @@ class TestSqliteGcAndPitrAuditFixes(unittest.TestCase):
 
 
 class TestReviewFollowups(unittest.TestCase):
+    def test_promote_rechecks_epoch_after_preflight_owner_read_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root, "config.json")
+            config.write_text(json.dumps({"mount_root": root}))
+            calls = Path(root, "calls")
+            stub = Path(root, "ctl")
+            stub.write_text("""#!/bin/bash
+echo "$*" >> "$CALLS"
+case "$1" in
+    preflight) echo '{"ok":true,"r2_ok":true,"r2_epoch":null,"r2_error":"timeout"}';;
+    status) echo "$STATUS_JSON"; exit "$STATUS_RC";;
+    promote) echo '{"ok":true}';;
+    *) exit 99;;
+esac
+""")
+            stub.chmod(0o700)
+            for ok, epoch, rc, valid in [(True, 7, 0, True), (True, 0, 0, True),
+                                         (False, None, 0, False), (True, 7, 5, False),
+                                         (False, 7, 0, False), (True, None, 0, False),
+                                         (True, True, 0, False), (True, -1, 0, False)]:
+                with self.subTest(ok=ok, epoch=epoch, rc=rc):
+                    calls.write_text("")
+                    env = dict(os.environ, KEELSTATE_CTL=str(stub), CALLS=str(calls),
+                               STATUS_JSON=json.dumps({"r2_ok": ok, "r2_epoch": epoch}),
+                               STATUS_RC=str(rc))
+                    result = subprocess.run([ROOT / "fleet/keelstate-failover.sh", "promote",
+                                             "--config", config, "--dataset", "ds"],
+                                            env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if valid else 4, result.stderr)
+                    commands = calls.read_text().splitlines()
+                    self.assertEqual([line.split()[0] for line in commands],
+                                     ["preflight", "status"] + (["promote"] if valid else []))
+                    if valid:
+                        self.assertIn(f"--expect-epoch {epoch} ", commands[-1])
+                    else:
+                        self.assertEqual(json.loads(result.stdout),
+                                         {"ok": False, "reason": "epoch_unknown_refuse_promote"})
+
     def test_rev06_legacy_single_component_dataset_ids_stay_valid(self):
         cli = s3_epoch.S3Client("http://127.0.0.1:9", "b", "ak", "sk")
         store = s3_epoch.EpochStore(cli, "grail/v1")

@@ -58,6 +58,25 @@ except Exception: print("")')
   echo "$out"; return "$rc"
 }
 
+read_epoch() {
+  python3 -c 'import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("r2_ok") is not True:
+    sys.exit(1)
+if "r2_error" in data or "r2_epoch" not in data:
+    if sys.argv[1] == "preflight":
+        print("retry_status")
+        sys.exit(0)
+    sys.exit(1)
+epoch = data["r2_epoch"]
+if type(epoch) is not int or epoch < 0:
+    sys.exit(1)
+print(epoch)' "$1"
+}
+
 unmount_safe() {
   local max_try=3 attempt=1 rc=0 out="" reason=""
   while (( attempt <= max_try )); do
@@ -99,17 +118,14 @@ case "$ACTION" in
     }
     echo "$PREFLIGHT" >&2
     echo "[keelstate-failover] 2/4 promote (CAS handover) $DATASET" >&2
-    if ! EXPECT_EPOCH=$(python3 -c 'import json, sys
-try:
-    data = json.load(sys.stdin)
-except ValueError:
-    sys.exit(1)
-if not isinstance(data, dict) or data.get("r2_ok") is not True:
-    sys.exit(1)
-epoch = data.get("r2_epoch")
-if type(epoch) is not int or epoch < 0:
-    sys.exit(1)
-print(epoch)' <<< "$PREFLIGHT"); then
+    # A successful bucket LIST can mask a failed owner GET. An explicit
+    # null epoch without an error means no owner, so still refuse it.
+    EXPECT_EPOCH=$(read_epoch preflight <<< "$PREFLIGHT") || EXPECT_EPOCH=""
+    if [[ "$EXPECT_EPOCH" == retry_status ]]; then
+      EXPECT_EPOCH=$(run_grailctl_retry status --config "$CONFIG" --dataset "$DATASET" --json |
+        read_epoch status) || EXPECT_EPOCH=""
+    fi
+    if [[ -z "$EXPECT_EPOCH" ]]; then
       echo '{"ok":false,"reason":"epoch_unknown_refuse_promote"}'
       exit 4
     fi
