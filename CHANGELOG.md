@@ -4,6 +4,9 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+- Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history.
+
 ## [0.1.2] - 2027-01-01
 
 ### Upgrade & Rollback Notes
