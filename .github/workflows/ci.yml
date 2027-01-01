@@ -104,6 +104,7 @@ jobs:
           python3 tests/test_pitr_r01_r04_races.py
           python3 tests/test_m9_lock_invariants.py
           python3 tests/test_promote_latency.py
+          python3 tests/test_parallel_reconcile.py
           python3 tests/test_orphan_sweeper.py
           python3 tests/test_orphan_sweeper_faults.py
 

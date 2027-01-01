@@ -68,7 +68,9 @@ Reference measurement: failback took 3.9 s, plus 11.3 s to pull the copy back to
 keelstate reconcile --config keelstate.json --autostart --json
 ```
 
-`reconcile` remounts only datasets where the bucket still names this host as owner and the epoch matches. Datasets taken over by another host are reported, not stolen. If a replication daemon reports `epoch_moved_externally` for a dataset whose owner is still this host, check `status`; if the owner is this host, resume the dataset.
+`reconcile` remounts only datasets where the bucket still names this host as owner and the epoch matches. Datasets taken over by another host are reported, not stolen.
+
+When several datasets need to restart, `reconcile --autostart` opens up to three at a time, limited by the CPUs available to the process. Each dataset keeps its own lock and ownership checks. Results are reported in dataset order. Add `--parallel N` (1–8) to change the concurrency, or `--parallel 1` to restart sequentially. The command also runs sequentially when the selected datasets overlap or may exceed mount, memory or request-budget limits. If a replication daemon reports `epoch_moved_externally` for a dataset whose owner is still this host, check `status`; if the owner is this host, resume the dataset.
 
 A replaced machine may lose background services. Check that the replication daemon and any watcher are running after a restart; in the reference deployment the daemon stayed down for about 10 minutes after a platform replacement until it was restarted by hand.
 
