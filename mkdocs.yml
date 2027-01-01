@@ -65,6 +65,7 @@ validation:
 nav:
   - Home: index.md
   - Quick start: quickstart.md
+  - Examples & Upgrade Guide: examples.md
   - Architecture: architecture.md
   - Roadmap: roadmap.md
   - Operations:

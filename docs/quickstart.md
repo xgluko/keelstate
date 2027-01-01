@@ -1,10 +1,12 @@
 # Quick start
 
+All commands below were verified on a clean Linux x86-64 install with an isolated `HOME` directory and stock ZeroFS 2.3.7.
+
 ## Local takeover demo
 
 The demo exercises promotion, writes, takeover, stale-writer fencing and failback against a temporary local S3-compatible server. It does not need cloud credentials.
 
-Requirements: Linux x86-64, Python 3.11+, `/dev/fuse`, `fusermount3`, and `rclone` with `serve s3` support. Have `rclone` on `PATH` or in `$HOME/bin`; alternatively set `RCLONE_BIN` to its path. A short temporary path is needed because ZeroFS uses Unix-domain sockets.
+Requirements: Linux x86-64, Python 3.11+, `/dev/fuse`, `fusermount3`, and `rclone` with `serve s3` support. Have `rclone` on `PATH` or in `$HOME/bin`; alternatively set `RCLONE_BIN` to its path. A short temporary path (`TMPDIR=/tmp`) is needed because ZeroFS opens Unix-domain sockets under its runtime directory.
 
 ```bash
 git clone https://github.com/xgluko/keelstate.git
@@ -15,7 +17,7 @@ scripts/install-keelstate.sh
 demo/takeover-failback-demo.sh --fast
 ```
 
-The installer verifies the pinned ZeroFS 2.3.7 binary. The demo starts `rclone serve s3` on a local port, uses demo-only credentials, and prints `DEMO PASS` when failback preserves the data and the old writer is fenced. For rclone outside the listed paths, use `RCLONE_BIN=/path/to/rclone`.
+The installer verifies the pinned stock ZeroFS 2.3.7 binary against its SHA-256 checksum (use `--local-zerofs /path/to/zerofs` if you already have a verified ZeroFS 2.3.7 binary locally). The demo starts `rclone serve s3` on a local port, uses demo-only credentials, and prints `DEMO PASS` when failback preserves the data and the old writer is fenced. For rclone outside the listed paths, use `RCLONE_BIN=/path/to/rclone`.
 
 ## Use an S3-compatible bucket
 
@@ -41,10 +43,14 @@ JSON
 keelstate preflight --config keelstate.json --dataset my-agent --json
 keelstate promote --config keelstate.json --dataset my-agent --json
 # Read and write files under the data_path returned by promote.
+keelstate status --config keelstate.json --dataset my-agent --json
 keelstate flush --config keelstate.json --dataset my-agent --json
 keelstate unmount --config keelstate.json --dataset my-agent --json
 ```
 
 The encryption password must be at least 8 characters and must not contain `$`. Credentials are read from the environment; optional `pass://` password references are supported through `--env-file`. Keep the bucket name, endpoint and credentials consistent with the access policy for the bucket.
 
-See [Troubleshooting](troubleshooting.md) for exit codes and common setup failures.
+## Next steps
+
+- See [Examples & Upgrade Guide](examples.md) for two-host takeover/failback, experimental PITR (`history snapshot`, `list`, `restore`, `pitr-check`), and `v0.1.1 → v0.1.2` upgrade/rollback procedures.
+- See [Troubleshooting](troubleshooting.md) for exit codes (`2–10`), FUSE guard modes, PITR diagnostics, and common setup failures.

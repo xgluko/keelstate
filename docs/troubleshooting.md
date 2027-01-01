@@ -6,20 +6,29 @@
 
 | Code | Meaning in `bin/grailctl` | What to check |
 |---|---|---|
-| `2` | Invalid arguments or configuration. | Check command help, option spelling, JSON syntax, dataset identifiers and config values. |
+| `2` | Invalid arguments or configuration. | Check command help, option spelling, JSON syntax, dataset identifiers, `host_id` safety, and config values. |
 | `3` | Missing/rejected credentials, invalid ZeroFS password, or missing prerequisites. | Check the S3 access key/secret and endpoint/bucket settings; use a ZeroFS password of at least 8 characters with no `$`; check `/dev/fuse`, `fusermount3`, the ZeroFS executable, and passwordless sudo if using `guard_mode=sudo`. |
 | `4` | Epoch conflict, fenced writer, or another host owns the dataset. | Check `status` and the S3 owner/epoch. A stale writer must not continue writing; promote only after the previous writer is fenced. |
 | `5` | S3/network error, timeout, or unknown remote outcome. | Check endpoint reachability, conditional-write support, bucket/prefix and provider response. A timeout can leave the result unknown: check `status` before retrying promotion or flush. |
-| `6` | Local mount or daemon failure; a requested mount may no longer be present. | Check `status`, the mount path and daemon logs. Resolve the mount state before retrying. |
-| `7` | Admission refused: mount limit, available-memory floor, or R2 Class A hard limit. | Check current mounts and available memory; inspect usage and the configured admission/budget limits before changing them. |
+| `6` | Local mount, daemon, restore destination, or storage-binding failure. | Check `status`, the mount path, `backend_changed` storage binding, and daemon logs. Resolve the local state before retrying. |
+| `7` | Admission refused: mount limit, available-memory floor, or R2 Class A hard limit. | Check current mounts and available memory; inspect `keelstate usage` and the configured admission/budget limits before changing them. |
+| `8` | PITR ring epoch is ahead of `owner.json`. | Run `keelstate promote` to catch up `owner.json` to the fenced ring epoch; PITR snapshots and pruning stay blocked until ownership catches up. |
+| `9` | `pitr-check` timed out. | Check S3 reachability or raise `--timeout` / adjust `--confirm` and `--interval`. |
+| `10` | PITR dataset is not initialized. | Promote the dataset and take an initial snapshot before running `history list`, `restore`, or `pitr-check`. |
 
 S3 HTTP 401/403 is mapped to exit code `3` by the epoch client. Other unexpected S3 responses and network/timeout failures are mapped to `5`; the exact message and HTTP status are printed on stderr.
 
 ## Installer and ZeroFS
 
-The installer installs the coordinator files and checks that ZeroFS is executable, reports version 2.3.7, and (for the official binary) matches the pinned SHA-256. If a download or checksum check fails, use a trusted ZeroFS 2.3.7 binary and pass it with `--local-zerofs /path/to/zerofs`; the installer validates its SHA-256 before copying it. Do not bypass the version or hash check. For permission errors writing the default install locations, choose writable locations with `--prefix DIR` and `--bin-dir DIR`.
+The installer installs the coordinator files and checks that ZeroFS is executable, reports version 2.3.7, and (for the official binary) matches the pinned SHA-256. Keelstate `v0.1.2` ships stock ZeroFS 2.3.7 only. If a download or checksum check fails, use a trusted ZeroFS 2.3.7 binary and pass it with `--local-zerofs /path/to/zerofs`; the installer validates its SHA-256 before copying it. Do not bypass the version or hash check. For permission errors writing the default install locations, choose writable locations with `--prefix DIR` and `--bin-dir DIR`.
 
 The installer does not install FUSE or `rclone`. `preflight` checks that `/dev/fuse` exists and `fusermount3` is discoverable in `PATH`. If either is missing, install the host's FUSE 3 package and make the device available to the process. If both checks pass but mounting still reports permission denied, check the device permissions and container/device passthrough for the user running Keelstate.
+
+## Registry permissions and child process environment
+
+Keelstate enforces `0700` permissions owned by the invoking user on `registry_dir` and rejects symlinks owned by another user or unsafe `host_id` values when using the default registry path. If a shared or group-writable directory was created externally, tighten it with `chmod 0700 <registry_dir>` or point `--registry-dir` to a private directory.
+
+Child processes (ZeroFS, watchdogs, checkpoint tools) run with a sanitized environment stripped of S3 keys, volume passwords, and `GRAIL_MASTER_KEY` — ZeroFS reads credentials only from its `0600` TOML config.
 
 ## FUSE guard mode and stale mounts
 
@@ -28,6 +37,20 @@ The installer does not install FUSE or `rclone`. `preflight` checks that `/dev/f
 For `rc=6`, first inspect `keelstate status` and the recorded mount path. Use `keelstate unmount --config <config> --dataset <dataset> --json` for a managed mount. If a mount remains stale, verify its owner and mount identity before using host-level FUSE cleanup; do not blindly lazy-unmount a live writer or delete its runtime state.
 
 The coordinator records the mount ID and checks it during cleanup, so a path alone is not enough to establish that a mount belongs to the current dataset process. Check the `status` result and daemon logs before manual cleanup.
+
+## PITR diagnostics
+
+- **`pitr_unavailable` / missing `cryptography`:** Encrypted PITR operations (`pitr.enabled: true`, `history snapshot`, `history restore`) require the Python `cryptography` package and `GRAIL_MASTER_KEY`. Taking over a dataset with PITR **disabled** on a host without `cryptography` still succeeds and safely fences any existing `ring.json`.
+- **`backend_changed` (`rc=6`):** Local state records the S3 endpoint, bucket, and prefix bound to a dataset so a host cannot silently promote against a different backend. If you intentionally moved a dataset to a new bucket/endpoint (or reused a `host_id` in a test harness), unmount first and run `keelstate pitr-reset-storage --config <config> --dataset <dataset> --json` (or use a fresh `--registry-dir`).
+- **`Destination ... already exists; refusing to overwrite without --promote` (`rc=6`):** `history restore --to <dir>` is restore-to-path only by default and requires `<dir>` not to exist yet so it never overwrites live data. Pass a new target directory path.
+- **`ring_epoch_ahead` (`rc=8`):** A previous handover fenced `ring.json` to a higher epoch than `owner.json`. Run `keelstate promote` on the intended owner to reconcile `owner.json`.
+
+## Upgrade and rollback caveats (`v0.1.1 ↔ v0.1.2`)
+
+- **Always unmount before upgrading** from `v0.1.1` to `v0.1.2` (especially in experimental lease mode `fencing_poll_secs > 0`) so no `v0.1.1` writer or watchdog stays active.
+- **Never roll PITR datasets back to `v0.1.1`:** `v0.1.1` lacks `R-01..R-04` ring fencing and `pitr_ring` handover coordination.
+- **Merge usage journals before rolling back non-PITR datasets:** Stop active workloads and run `keelstate usage` (or `keelstate status`) on every host before downgrading; `v0.1.1` does not read the separate `r2_usage.spill.jsonl` journals.
+- **SEC-03 rollback caveat:** Promoting on `v0.1.1` overwrites `owner.json` with the weaker legacy v1 HMAC password verifier.
 
 ## S3 errors and clock skew
 
