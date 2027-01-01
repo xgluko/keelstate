@@ -45,8 +45,8 @@ mkdir -p "$PREFIX/bin" "$PREFIX/lib" "$PREFIX/scripts" "$BIN_LINK_DIR"
 for f in bin/grailctl bin/keelstate bin/bot-ws; do
   install -m 755 "$SRC_DIR/$f" "$PREFIX/$f"
 done
-for f in lib/bot_ws_lib.py lib/s3_epoch.py lib/r2_usage.py; do
-  install -m 644 "$SRC_DIR/$f" "$PREFIX/$f"
+for f in "$SRC_DIR"/lib/*.py; do
+  install -m 644 "$f" "$PREFIX/lib/$(basename "$f")"
 done
 if [[ -f "$SRC_DIR/scripts/keelstate-restore-hook.sh" ]]; then
   install -m 755 "$SRC_DIR/scripts/keelstate-restore-hook.sh" "$PREFIX/scripts/keelstate-restore-hook.sh"
@@ -150,6 +150,9 @@ ln -sfn "$PREFIX/bin/bot-ws" "$BIN_LINK_DIR/bot-ws"
 ln -sfn "$PREFIX/bin/zerofs" "$BIN_LINK_DIR/zerofs"
 
 # 4. Smoke verification
+"$PREFIX/bin/keelstate" --help >/dev/null
+"$PREFIX/bin/grailctl" --help >/dev/null
+"$PREFIX/bin/bot-ws" --help >/dev/null
 "$PREFIX/bin/zerofs" --version
 python3 -m py_compile "$PREFIX/bin/grailctl" "$PREFIX/bin/bot-ws" "$PREFIX/lib/bot_ws_lib.py" "$PREFIX/lib/s3_epoch.py" "$PREFIX/lib/r2_usage.py"
 echo "[install-keelstate] OK: installed to $PREFIX (symlinks in $BIN_LINK_DIR)"

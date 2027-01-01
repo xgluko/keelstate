@@ -46,6 +46,24 @@ jobs:
           scripts/install-keelstate.sh
           test -x "$HOME/.local/share/keelstate/bin/zerofs"
 
+      - name: Install into a clean home and run installed commands
+        shell: bash
+        run: |
+          set -euo pipefail
+          clean="$(mktemp -d "$RUNNER_TEMP/keelstate-clean.XXXXXX")"
+          trap 'rm -rf "$clean"' EXIT
+          mkdir -p "$clean/home" "$clean/tmp"
+          installer="$(pwd)/scripts/install-keelstate.sh"
+          zerofs="$HOME/.local/share/keelstate/bin/zerofs"
+          cd "$clean"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$clean/home" TMPDIR="$clean/tmp" \
+            "$installer" --prefix "$clean/prefix" --bin-dir "$clean/home/.local/bin" --local-zerofs "$zerofs"
+          for cmd in keelstate grailctl bot-ws; do
+            test -L "$clean/home/.local/bin/$cmd"
+            env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$clean/home" TMPDIR="$clean/tmp" \
+              "$clean/home/.local/bin/$cmd" --help
+          done
+
       - name: Fresh-clone ZeroFS lookup
         run: |
           test ! -e bin/zerofs
