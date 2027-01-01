@@ -177,6 +177,19 @@ class ParallelReconcileTests(unittest.TestCase):
         self.assertEqual(outcome, ["admitted"])
         admission.release("ds-2")
 
+    def test_interrupt_stops_scheduling_remaining_datasets(self):
+        called = []
+
+        def run(d):
+            called.append(d)
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            with self.assertRaises(KeyboardInterrupt):
+                ctl._run_parallel_reconcile(self.ids, run, 3)
+        self.assertEqual(called, ["ds-1"])
+        self.assertIsNone(getattr(ctl._reconcile_parallel, "admission", None))
+
     def test_invalid_parallel_arguments(self):
         with self.assertRaises(ctl.GrailError):
             self.config.write_text(json.dumps(self.raw))

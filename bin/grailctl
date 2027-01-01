@@ -3593,8 +3593,13 @@ def _run_parallel_reconcile(candidates, run, workers):
                 try:
                     # Each worker owns distinct dataset keys.
                     results[dsid] = run(dsid)
-                except BaseException as exc:
+                except Exception as exc:
                     failures[dsid] = exc
+                except BaseException as exc:
+                    # Stop scheduling immediately on interruption or worker termination.
+                    stopped.set()
+                    failures[dsid] = exc
+                    return
                 finally:
                     admission.release(dsid)
         finally:
