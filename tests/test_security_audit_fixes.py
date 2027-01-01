@@ -72,6 +72,27 @@ with usage.batch_ledger(root):
             self.assertEqual(view["total"]["class_a"], 8)
             self.assertEqual(view["dataset"]["class_a"], 8)
 
+    def test_sigkill_torn_batch_merges_complete_records_once_and_removes_file(self):
+        writer = self.child("""
+import os, signal
+from pathlib import Path
+with usage.batch_ledger(root):
+    usage.record_ops(root, "vol", {"class_a": 5}, month="2026-12")
+    usage.record_ops(root, "vol", {"class_a": 2}, month="2026-12")
+    journal, = Path(root, usage._SPILL_NAME + ".parts").glob("batch-*")
+    with journal.open("ab") as stream:
+        stream.write(b'{"seq":3,"id":')
+    os.kill(os.getpid(), signal.SIGKILL)
+""")
+        self.assertEqual(writer.returncode, -signal.SIGKILL, writer.stderr)
+        journal, = Path(self.root, usage._SPILL_NAME + ".parts").glob("batch-*")
+        for _ in range(2):
+            view = usage.get_month_usage(self.root, "vol", month="2026-12")
+            self.assertEqual(view["dataset"]["class_a"], 7)
+            self.assertFalse(journal.exists())
+            ledger = json.loads(Path(self.root, "r2_usage.json").read_text())
+            self.assertEqual(ledger["months"]["2026-12"]["total"]["class_a"], 7)
+
     def test_body_error_survives_failed_flush_and_journal_replays(self):
         with mock.patch.object(usage, "_write_ledger_atomic", side_effect=OSError("disk full")) as write:
             with self.assertRaisesRegex(ValueError, "body") as err:

@@ -367,12 +367,16 @@ def _merge(path, spill, now):
             continue
         with journal:
             fd = journal.fileno()
-            # Leave partial journals on their original inode for completion.
-            # Published IDs make rereading their intact prefix idempotent.
-            cleanup = _try_lock_journal(fd) and not _has_tail(fd)
-            if not cleanup and os.path.basename(batch).startswith("batch-"):
-                # Overlay live or incomplete groups only in the read view.
-                continue
+            cleanup = _try_lock_journal(fd)
+            if os.path.basename(batch).startswith("batch-"):
+                # A private writer holds the lock until close. Once claimed,
+                # its complete records are final and _events ignores any tail.
+                if not cleanup:
+                    continue
+            else:
+                # Shared journals may still have their torn tail completed.
+                # Published IDs make rereading the intact prefix idempotent.
+                cleanup = cleanup and not _has_tail(fd)
             # A torn .merging from an older release must also stay in place.
             # Locked overflow files can be drained directly after publication.
             if cleanup and batch == spill and not os.path.exists(pending):
