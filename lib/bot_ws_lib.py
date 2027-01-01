@@ -623,6 +623,8 @@ def get_mount_info(mnt: str) -> Optional[Dict[str, Any]]:
     try:
         with open("/proc/self/mountinfo", "r", encoding="utf-8") as f:
             for line in f:
+                if target not in line and " " not in target:
+                    continue
                 parts = line.strip().split(" - ")
                 if len(parts) != 2:
                     continue
@@ -681,7 +683,7 @@ def _wait_until(ready: Callable[[], bool], timeout: float, proc: Optional[subpro
         now = time.monotonic()
         if now >= deadline:
             return False
-        time.sleep(min(0.001 if now - start < 0.05 else delay, deadline - now))
+        time.sleep(min(0.001 if now - start < 0.20 else delay, deadline - now))
         if now - start >= 0.4:
             delay = min(delay * 2, 0.05)
 
@@ -889,14 +891,25 @@ def check_invalid_password_in_log(log_path: str) -> bool:
     ))
 
 
-def write_json_atomic(path: str, data: Dict[str, Any], *, fsync_dir: bool = True) -> None:
+def is_tmpfs(path: str) -> bool:
+    try:
+        dev = os.stat(path).st_dev
+        device = f"{os.major(dev)}:{os.minor(dev)}"
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as mounts:
+            return any(" - tmpfs " in line and line.split()[2] == device for line in mounts)
+    except (OSError, IndexError):
+        return False
+
+
+def write_json_atomic(path: str, data: Dict[str, Any], *, fsync_file: bool = True, fsync_dir: bool = True) -> None:
     parent = os.path.dirname(path)
     os.makedirs(parent, exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.flush()
-        getattr(os, "fdatasync", os.fsync)(f.fileno())
+        if fsync_file:
+            getattr(os, "fdatasync", os.fsync)(f.fileno())
     os.replace(tmp, path)
     if not fsync_dir:
         return

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline promote ordering, optional dependencies and lifecycle waits."""
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -304,9 +305,64 @@ class PromoteTests(unittest.TestCase):
     def test_lifecycle_parser_matches_full_parser(self):
         full = ctl.build_parser()
         for cmd, options in (("promote", ["--expect-epoch", "2", "--reuse-if-owner"]),
-                             ("status", []), ("flush", ["--pitr-force"]), ("unmount", ["--epoch", "4"])):
-            argv = [cmd, "--dataset", "ds", "--json", *options]
+                             ("preflight", []), ("status", []), ("flush", ["--pitr-force"]),
+                             ("unmount", ["--epoch", "4"])):
+            argv = [cmd, "--dataset", "ds", "--json", "--guard-mode", "rootless",
+                    "--config", "cfg", "--r2-config", "none", *options]
+            self.assertEqual(vars(ctl._fast_parse(argv)), vars(full.parse_args(argv)))
             self.assertEqual(ctl.build_parser(cmd).parse_args(argv), full.parse_args(argv))
+
+    def test_cli_imports(self):
+        argv = ["promote", "--guard-mode", "rootless", "--expect-epoch", "2", "--reuse-if-owner",
+                "--json", "--config", "/missing/keelstate-test-config", "--r2-config", "none", "--dataset", "ds"]
+        for command, expected, site in [(argv, 2, False), (["history", "--help"], 0, True)]:
+            proc = subprocess.run([str(ROOT / "bin/keelstate"), *command], text=True,
+                                  env=dict(os.environ, PYTHONPROFILEIMPORTTIME="1"), capture_output=True)
+            self.assertEqual(proc.returncode, expected, proc.stderr)
+            imports = {line.split("|")[-1].strip() for line in proc.stderr.splitlines()
+                       if line.startswith("import time:")}
+            self.assertIn("bot_ws_lib", imports)
+            self.assertEqual("site" in imports, site)
+            self.assertEqual("argparse" in imports, site)
+
+    def test_lifecycle_fallback(self):
+        for flag in ("-h", "--help", "--unknown", "--epoch", "--guard_mode", "--expect-epoch=bad",
+                     "--guard-mode=invalid", "--reuse-if-owner=false", "--config"):
+            self.assertIsNone(ctl._fast_parse(["promote", "--dataset", "ds", flag]))
+
+    def test_session_worker_overlaps_mount_and_joins_on_failure(self):
+        self.cold_session()
+        started = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def save(*args):
+            workers.append(threading.current_thread())
+            started.set()
+            release.wait(3)
+
+        def mount(*args, **kwargs):
+            self.assertTrue(started.wait(1))
+            release.set()
+            raise RuntimeError("mount failed")
+
+        self.store.last_replaced_rec = None
+        with mock.patch.object(ws, "save_password_session", side_effect=save), \
+                mock.patch.object(ctl, "_mount_internal", side_effect=mount):
+            with self.assertRaisesRegex(RuntimeError, "mount failed"):
+                ctl.cmd_promote(self.args, self.cfg, {})
+        self.assertEqual(len(workers), 1)
+        self.assertFalse(workers[0].is_alive())
+
+    def test_volatile_atomic_update(self):
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as root:
+            path = os.path.join(root, "state.json")
+            self.assertTrue(ws.is_tmpfs(root))
+            with mock.patch.object(os, "fdatasync") as data_sync, mock.patch.object(os, "fsync") as sync:
+                ws.write_json_atomic(path, {"watchdog_pid": 42}, fsync_file=False, fsync_dir=False)
+                data_sync.assert_not_called()
+                sync.assert_not_called()
+            self.assertEqual(ws.read_json_safe(path), {"watchdog_pid": 42})
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -481,7 +537,7 @@ class LedgerTests(unittest.TestCase):
             with self.subTest(fail=fail), tempfile.TemporaryDirectory() as root, \
                     mock.patch.object(usage, "_write_ledger_atomic", wraps=usage._write_ledger_atomic) as write, \
                     mock.patch.object(os, "fsync", wraps=os.fsync) as sync:
-                with self.assertRaisesRegex(ValueError, "stop") if fail else ctl.nullcontext():
+                with self.assertRaisesRegex(ValueError, "stop") if fail else nullcontext():
                     with usage.batch_ledger(root):
                         for _ in range(5):
                             with usage.batch_ledger(root):
