@@ -115,13 +115,101 @@ _VERIFIER_ROUNDS = 600_000
 _VERIFIER_PREFIX = f"v2$pbkdf2-sha256${_VERIFIER_ROUNDS}$"
 
 
-def make_password_verifier(dataset_id: str, password: str, salt: Optional[str] = None) -> Tuple[str, str]:
+def _session_paths(runtime_dir: str, dataset_id: str) -> Tuple[str, str]:
+    # A configured runtime_dir may be persistent. Never put a fast password
+    # check there, even if it is private. Check the actual mounted device.
+    root = os.lstat(runtime_dir)
+    if root.st_uid != os.getuid() or root.st_mode != stat.S_IFDIR | 0o700:
+        raise ValueError("unsafe runtime directory")
+    device = f"{os.major(root.st_dev)}:{os.minor(root.st_dev)}"
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as mounts:
+        if not any(line.split()[2] == device and " - tmpfs " in line for line in mounts):
+            raise ValueError("persistent runtime directory")
+    workspace = os.path.join(runtime_dir, "workspaces", dataset_id)
+    for directory in (os.path.dirname(workspace), workspace):
+        info = os.lstat(directory)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_dev != root.st_dev
+                or info.st_uid != os.getuid() or info.st_mode & 0o022):
+            raise ValueError("unsafe session directory")
+    return os.path.join(runtime_dir, ".pw_session_key"), os.path.join(workspace, "pw_session.json")
+
+
+def _session_read(path: str, limit: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode != stat.S_IFREG | 0o600 or info.st_size > limit:
+            raise ValueError("unsafe session file")
+        return f.read(limit + 1)
+
+
+def _session_mac(key: bytes, dataset_id: str, password: str, salt: str, verifier: str) -> str:
+    if len(key) != 32:
+        raise ValueError("invalid session key")
+    msg = bytearray()
+    for field in ("v2-ok", dataset_id, salt, verifier):
+        data = field.encode("utf-8")
+        msg.extend(len(data).to_bytes(8, "big"))
+        msg.extend(data)
+    session_salt = hmac.digest(key, msg, "sha256")
+    return hashlib.scrypt(
+        password.encode("utf-8"), salt=session_salt, n=2048, r=8, p=1, dklen=32,
+    ).hex()
+
+
+def password_session_matches(runtime_dir: str, dataset_id: str, password: str, salt: str, verifier: str) -> bool:
+    if not is_v2_password_verifier(verifier) or not isinstance(salt, str) or not salt or ":" in salt:
+        return False
+    try:
+        key_path, path = _session_paths(runtime_dir, dataset_id)
+        proof = json.loads(_session_read(path, 4096))
+        if not isinstance(proof, dict) or proof.get("pw_salt") != salt or proof.get("pw_verifier") != verifier:
+            return False
+        expected = _session_mac(_session_read(key_path, 32), dataset_id, password, salt, verifier)
+        return hmac.compare_digest(expected, proof.get("mac"))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return False
+
+
+def save_password_session(runtime_dir: str, dataset_id: str, password: str, salt: str, verifier: str) -> None:
+    """Best effort only. Caller has already verified this exact tuple."""
+    if not is_v2_password_verifier(verifier) or not isinstance(salt, str) or not salt or ":" in salt:
+        return
+    try:
+        ensure_runtime_dir(runtime_dir, dataset_id)
+        key_path, path = _session_paths(runtime_dir, dataset_id)
+        try:
+            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            key = _session_read(key_path, 32)
+        else:
+            with os.fdopen(fd, "wb") as f:
+                key = secrets.token_bytes(32)
+                f.write(key)
+        mac = _session_mac(key, dataset_id, password, salt, verifier)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".pw-")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(dict(pw_salt=salt, pw_verifier=verifier, mac=mac), f)
+            os.replace(tmp, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+    except (OSError, ValueError):
+        pass
+
+
+def derive_pbkdf2_verifier(dataset_id: str, password: str, salt: Optional[str] = None) -> Tuple[str, str]:
     """Store only the slow verifier, tagged in the existing owner/state field."""
     s = salt or os.urandom(16).hex()
     digest = hashlib.pbkdf2_hmac(
         "sha256", password.encode(), f"grail-pw-verify-v2:{dataset_id}:{s}".encode(), _VERIFIER_ROUNDS,
     )
     return s, _VERIFIER_PREFIX + digest.hex()
+
+
+# Compatibility for existing callers of the v2 verifier API.
+make_password_verifier = derive_pbkdf2_verifier
 
 
 def is_v2_password_verifier(expected_verifier: str) -> bool:
@@ -136,7 +224,7 @@ def is_v2_password_verifier(expected_verifier: str) -> bool:
 def verify_password_verifier(dataset_id: str, password: str, salt: str, expected_verifier: str) -> bool:
     if not isinstance(salt, str) or not salt or not is_v2_password_verifier(expected_verifier):
         return False
-    _, actual = make_password_verifier(dataset_id, password, salt=salt)
+    _, actual = derive_pbkdf2_verifier(dataset_id, password, salt=salt)
     return hmac.compare_digest(actual, expected_verifier)
 
 
@@ -295,13 +383,32 @@ def workspace_lock(state_dir: str, workspace: str) -> Iterator[None]:
             os.close(fd)
 
 
-def ensure_runtime_dir(runtime_dir: str) -> str:
-    os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+def _ensure_private_dir(path: str) -> None:
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    # Check and chmod the same directory, even if the path is replaced.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.chmod(runtime_dir, 0o700)
-    except OSError:
-        pass
-    return runtime_dir
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            raise PermissionError(f"Runtime directory owned by another user: {path}")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def ensure_runtime_dir(runtime_dir: str, dataset_id: Optional[str] = None) -> str:
+    """Create each private level explicitly. makedirs only sets the leaf mode."""
+    if dataset_id is not None and (dataset_id in ("", ".", "..") or "/" in dataset_id):
+        raise ValueError("invalid runtime workspace")
+    _ensure_private_dir(os.fspath(runtime_dir).rstrip(os.sep))
+    workspaces = os.path.join(runtime_dir, "workspaces")
+    _ensure_private_dir(workspaces)
+    if dataset_id is None:
+        return runtime_dir
+    workspace = os.path.join(workspaces, dataset_id)
+    _ensure_private_dir(workspace)
+    return workspace
 
 
 def write_zerofs_toml(
@@ -574,7 +681,7 @@ def _wait_until(ready: Callable[[], bool], timeout: float, proc: Optional[subpro
         now = time.monotonic()
         if now >= deadline:
             return False
-        time.sleep(min(delay, deadline - now))
+        time.sleep(min(0.001 if now - start < 0.05 else delay, deadline - now))
         if now - start >= 0.4:
             delay = min(delay * 2, 0.05)
 
@@ -782,15 +889,17 @@ def check_invalid_password_in_log(log_path: str) -> bool:
     ))
 
 
-def write_json_atomic(path: str, data: Dict[str, Any]) -> None:
+def write_json_atomic(path: str, data: Dict[str, Any], *, fsync_dir: bool = True) -> None:
     parent = os.path.dirname(path)
     os.makedirs(parent, exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.flush()
-        os.fsync(f.fileno())
+        getattr(os, "fdatasync", os.fsync)(f.fileno())
     os.replace(tmp, path)
+    if not fsync_dir:
+        return
     try:
         dfd = os.open(parent, os.O_RDONLY)
         try:

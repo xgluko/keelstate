@@ -128,7 +128,7 @@ def main():
             # Poison owner.json with WRONG_PW's verifier
             st_ep = s3_epoch.EpochStore(s3c, "grail/r302")
             rec, _ = st_ep.get_owner("ds")
-            bad_salt, bad_ver = lib.make_password_verifier("ds", WRONG_PW)
+            bad_salt, bad_ver = lib.derive_pbkdf2_verifier("ds", WRONG_PW)
             rec["pw_salt"], rec["pw_verifier"] = bad_salt, bad_ver
             s3c.request("PUT", "grail/r302/_grail_meta/ds/owner.json", body=json.dumps(rec).encode())
             # RIGHT_PW must fall back to RO check, succeed, and heal owner.json!
