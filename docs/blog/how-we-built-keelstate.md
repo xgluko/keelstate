@@ -152,7 +152,7 @@ These are the limits stated in the repository, plus the ones the drill exposed.
 
 - **Recovery point.** In replication mode, changes since the last sync can be lost. The comparison page says this is usually up to about 5 minutes, and longer under budget backoff.
 - **Failover is manual.** An operator starts it. Agent processes are not restarted on the standby. The primary watcher only alerts.
-- **History.** v0.1.1 keeps one rollback generation as the released behavior. Point-in-time history (`keelstate history`) is experimental, off by default, and restore-to-path only. The known-issues page says snapshots can drop out of history under a concurrent or delayed handover of more than 30 seconds, and that PITR should not be the only backup. Several handover races remain open in v0.1.1.
+- **History.** v0.1.1 keeps one rollback generation as the released behavior. Point-in-time history (`keelstate history`) is experimental, off by default, and restore-to-path only. The known-issues page says snapshots can drop out of history under a concurrent or delayed handover of more than 30 seconds, and that PITR should not be the only backup. Several handover races remain open in v0.1.1; fixes are planned for v0.1.2.
 - **Stale reads.** A writer that lost ownership can serve cached reads for about 25 seconds in the n = 2 measurement above.
 - **Stale-writer exit code.** A stale flush usually returns 4. In one measured direction it returned 6, because the watchdog had already stopped ZeroFS. Both mean the writer lost ownership.
 - **Live-mount latency.** Direct writes to a ZeroFS mount over R2 are much slower than local disk for durable SQLite commits, as measured above. That is why production uses replication mode.
@@ -164,7 +164,7 @@ These are the limits stated in the repository, plus the ones the drill exposed.
 
 An unpublished launch blog draft lists what comes next: automatic restart after host replacement, frequent health checks, direct-mount mode for selected agents, automatic failover driven by an always-on watcher, and point-in-time restore.
 
-The known-issues page says the PITR handover races remain open in v0.1.1, and that enabling history on all volumes was postponed until after the v0.1.0 release.
+The known-issues page says the PITR handover races remain open in v0.1.1 and that fixes are planned for v0.1.2. Enabling history on all volumes was postponed until after the v0.1.0 release.
 
 
 ## Try it

@@ -22,7 +22,7 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
   - Retry `http.client.IncompleteRead` and detect prematurely closed response bodies.
 
 ### Known limitations
-- PITR remains experimental and off by default. The handover races listed in `docs/known-issues.md` remain open.
+- PITR remains experimental and off by default. The handover races listed in `docs/known-issues.md` remain open. Fixes for the PITR handover races are planned for v0.1.2.
 
 ## [0.1.0] - 2026-12-31
 

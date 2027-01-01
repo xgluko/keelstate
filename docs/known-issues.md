@@ -15,7 +15,7 @@ This page lists known issues of the v0.1.1 release, including experimental featu
 
 PITR is experimental in v0.1.1, restore-to-path only. Known issue: snapshots can drop out of history under a concurrent or delayed (>30 s) handover. Don't rely on PITR as the only backup.
 
-PITR is off by default. The races below apply when PITR is enabled. They remain open in v0.1.1, and enabling history on all volumes remains postponed.
+PITR is off by default. The races below apply when PITR is enabled. They remain open in v0.1.1. Fixes for these races (R-01 through R-04) are planned for v0.1.2. Enabling history on all volumes remains postponed.
 
 - **R-01.** A live handover that pauses for more than 30 s before saving its baseline can resume and drop newer snapshots.
 - **R-02.** Snapshots committed during a handover can be removed by the ring fence. This was found with mixed old and new writers, or with a writer that has PITR off in the early window of a handover.
