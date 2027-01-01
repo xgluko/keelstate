@@ -215,18 +215,23 @@ class S3Client:
                 with exc:
                     return self._read_error(exc)
 
-        # Hold the lock through the body read. A short or capped read must
-        # never leave bytes on the socket for the next signed request.
+        # A pooled socket must remain exclusive through the body read. If
+        # another thread owns it, use a temporary connection rather than wait.
         origin = (endpoint.scheme, endpoint.netloc)
-        with self._connection_lock:
-            conn = self._connection
-            if conn is None or self._origin != origin:
-                if conn is not None:
-                    conn.close()
-                cls = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
+        owns_pool = self._connection_lock.acquire(blocking=False)
+        conn = None
+        try:
+            cls = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
+            if owns_pool:
+                conn = self._connection
+                if conn is None or self._origin != origin:
+                    if conn is not None:
+                        conn.close()
+                    conn = cls(endpoint.netloc, timeout=timeout)
+                    self._connection = conn
+                    self._origin = origin
+            else:
                 conn = cls(endpoint.netloc, timeout=timeout)
-                self._connection = conn
-                self._origin = origin
             try:
                 conn.timeout = timeout
                 if conn.sock is not None:
@@ -236,15 +241,22 @@ class S3Client:
                     if not 200 <= resp.status < 300:
                         # Error bodies can exceed the diagnostic read limit.
                         result = self._read_error(resp)
-                        self._connection = None
-                        conn.close()
+                        if owns_pool:
+                            self._connection = None
+                            conn.close()
                         return result
                     data = self._read_capped(resp, check_length=(method != "HEAD"))
                     return resp.status, resp.headers.get("ETag"), data
             except BaseException:
-                self._connection = None
-                conn.close()
+                if owns_pool:
+                    self._connection = None
+                    conn.close()
                 raise
+        finally:
+            if owns_pool:
+                self._connection_lock.release()
+            elif conn is not None:
+                conn.close()
 
     def request(
         self,

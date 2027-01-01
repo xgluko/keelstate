@@ -6,9 +6,12 @@ import http.client
 import json
 import os
 import sqlite3
+import socket
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -120,6 +123,93 @@ class FakeResponse:
 
 
 class TestS3EpochAuditFixes(unittest.TestCase):
+    def test_s3_07_busy_pool_uses_independent_connection(self):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests.append(self.client_address)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server_thread = threading.Thread(target=server.serve_forever)
+        server_thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server_thread.join)
+        self.addCleanup(server.shutdown)
+        client = s3_epoch.S3Client(
+            f"http://busy.test:{server.server_port}", "bucket", "ak", "sk"
+        )
+        self.addCleanup(client.close)
+        original_getaddrinfo = socket.getaddrinfo
+        loopback_getaddrinfo = lambda host, *args, **kwargs: original_getaddrinfo(
+            "127.0.0.1", *args, **kwargs
+        )
+        with mock.patch.object(s3_epoch, "_use_urlopen", return_value=False), \
+                mock.patch("socket.getaddrinfo", side_effect=loopback_getaddrinfo):
+            self.assertEqual(client.request("GET", "first")[2], b"ok")
+            pooled = client._connection
+            self.assertEqual(client.request("GET", "second")[2], b"ok")
+        self.assertIs(client._connection, pooled)
+        self.assertEqual(len({address for address in requests}), 1)
+        client.close()
+
+        dns_entered = threading.Event()
+        release_dns = threading.Event()
+        replacement_done = threading.Event()
+        results = {}
+
+        def delayed_getaddrinfo(host, *args, **kwargs):
+            if host == "busy.test":
+                if threading.current_thread().name == "blocked-s3-request":
+                    dns_entered.set()
+                    release_dns.wait(10)
+                host = "127.0.0.1"
+            return original_getaddrinfo(host, *args, **kwargs)
+
+        def request(name, done=None):
+            try:
+                results[name] = client.request("GET", name)[2]
+            except BaseException as exc:
+                results[name] = exc
+            finally:
+                if done is not None:
+                    done.set()
+
+        with mock.patch.object(s3_epoch, "_use_urlopen", return_value=False), \
+                mock.patch("socket.getaddrinfo", side_effect=delayed_getaddrinfo):
+            first = threading.Thread(target=request, args=("blocked",), name="blocked-s3-request")
+            first.start()
+            replacement = None
+            completed_without_dns = False
+            try:
+                self.assertTrue(dns_entered.wait(2), "first request did not reach blocked DNS")
+                replacement = threading.Thread(
+                    target=request, args=("replacement", replacement_done), name="replacement-s3-request"
+                )
+                replacement.start()
+                completed_without_dns = replacement_done.wait(2)
+            finally:
+                release_dns.set()
+                if replacement is not None:
+                    replacement.join(5)
+                first.join(5)
+
+        self.assertTrue(completed_without_dns, "replacement waited for the busy pooled connection")
+        self.assertFalse(first.is_alive())
+        self.assertIsNotNone(replacement)
+        self.assertFalse(replacement.is_alive())
+        self.assertEqual(results, {"blocked": b"ok", "replacement": b"ok"})
+        self.assertNotEqual(requests[2], requests[3])
+
     def test_sec01_owner_key_and_usage_prefix_reject_traversal(self):
         cli = s3_epoch.S3Client("http://127.0.0.1:9", "b", "ak", "sk")
         store = s3_epoch.EpochStore(cli, "grail/v1")
