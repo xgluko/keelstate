@@ -523,6 +523,7 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(self.client.request("GET", "x")[2], b"ok")
             opener.assert_called_once()
         with mock.patch.dict(os.environ, {"https_proxy": "http://proxy.invalid", "no_proxy": "*"}), \
+                mock.patch("urllib.request._opener", None), \
                 mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError) as fallback:
             with self.assertRaises(ctl.s3_epoch.S3RemoteTimeoutError):
                 self.client.request("PUT")

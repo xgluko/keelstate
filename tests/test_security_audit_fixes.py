@@ -233,6 +233,20 @@ class TestS3EpochAuditFixes(unittest.TestCase):
             with self.assertRaises(s3_epoch.S3RemoteTimeoutError):
                 store.get_owner("ds1")
 
+    def test_installed_opener_overrides_default_pool(self):
+        import urllib.request
+
+        cli = s3_epoch.S3Client("https://127.0.0.1:9", "bucket", "ak", "sk")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with mock.patch.dict(os.environ, clear=True), mock.patch.object(urllib.request, "_opener", None), \
+                mock.patch.object(opener, "open", return_value=FakeResponse(200, b"ok")) as opened:
+            self.assertFalse(s3_epoch._use_urlopen())
+            urllib.request.install_opener(opener)
+            self.assertTrue(s3_epoch._use_urlopen())
+            self.assertEqual(cli.request("GET", "key")[2], b"ok")
+            opened.assert_called_once()
+            self.assertEqual(opened.call_args.args[0].full_url, "https://127.0.0.1:9/bucket/key")
+
     def test_s3_01_transmitted_url_matches_signed_canonical_uri(self):
         cli = s3_epoch.S3Client("http://127.0.0.1:9000/base", "bucket", "ak", "sk")
         captured = {}
