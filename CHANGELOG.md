@@ -23,14 +23,14 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ### Changed
 - **Performance (10× AB/BA interleaved vs `v0.1.1` on stock ZeroFS 2.3.7 PGO — 47/47 metrics pass, 0 regressions):**
-  - `cold_promote_ms`: **-22.3%** (534.2 → 414.9 ms), S3 Class A **-31.8%** (177.5 → 121), Class B **-3.9%** (52 → 50) (#15, #16, #24).
-  - `handover_warm_ms` (preflighted standby, `fleet/keelstate-failover.sh`): **-20.4%** (456.2 → 363.3 ms), S3 Class B **-2.3%** (89 → 87) (#16, #24).
-  - `failback_ms` (returning host): **-20.1%** (458.2 → 366.3 ms), S3 Class B **-2.3%** (89 → 87) (#16, #24).
-  - `handover_ms` (cold unpreflighted host): parity within noise (+0.79%, 455.1 → 458.7 ms) despite +100 ms mandatory SEC-03 PBKDF2-600k, S3 Class B **-2.3%** (88 → 86) (#16, #24).
-  - `status_ms`: **-36.7%** (119.4 → 75.6 ms); `flush_ms`: **-27.2%** (165.2 → 120.2 ms); `unmount_ms`: **-28.9%** (415.3 → 295.4 ms) (#15, #24).
-  - `seq_write_mb_s`: **+21.2%** (59.4 → 72.0 MiB/s); `small_files_ops_s`: **+11.2%** (441.5 → 490.8 ops/s) (#15, #24).
-  - `peak_rss_mib`: **-11.1%** (376.1 → 334.2 MiB); `peak_zerofs_rss_mib`: **-7.1%** via Linux `_RJEM_MALLOC_CONF=dirty_decay_ms:100` (#15).
-  - `fsync_4k_ms_p50` (-0.75%, NOISE/TIE) and `seq_read_mb_s` (-2.12%, NOISE/TIE) are engine-bound on stock ZeroFS 2.3.7.
+  - `cold_promote_ms`: **-22.3%** (534.7 → 415.4 ms), S3 Class A **-29.9%** (177 → 124), Class B **-3.9%** (52 → 50) (#15, #16, #24).
+  - `handover_warm_ms` (preflighted standby, `fleet/keelstate-failover.sh`): **-21.1%** (456.2 → 359.9 ms), S3 Class B **-2.3%** (89 → 87) (#16, #24).
+  - `failback_ms` (returning host): **-20.9%** (458.5 → 362.8 ms), S3 Class B **-2.3%** (89 → 87) (#16, #24).
+  - `handover_ms` (cold unpreflighted host): parity within noise (+0.26%, 457.3 → 458.5 ms) despite +100 ms mandatory SEC-03 PBKDF2-600k, S3 Class B **-1.1%** (88 → 87) (#16, #24).
+  - `status_ms`: **-35.0%** (118.1 → 76.8 ms); `flush_ms`: **-27.3%** (165.7 → 120.5 ms); `unmount_ms`: **-29.0%** (415.2 → 295.0 ms) (#15, #24).
+  - `seq_write_mb_s`: **+22.4%** (58.3 → 71.4 MiB/s); `small_files_ops_s`: **+10.7%** (443.5 → 491.1 ops/s) (#15, #24).
+  - `peak_rss_mib`: **-10.7%** (373.8 → 334.0 MiB); `peak_zerofs_rss_mib`: **-9.7%** via Linux `_RJEM_MALLOC_CONF=dirty_decay_ms:100` (#15).
+  - `fsync_4k_ms_p50` (+1.10%, NOISE/TIE) and `seq_read_mb_s` (-0.15%, NOISE/TIE) are engine-bound on stock ZeroFS 2.3.7.
   - Per-client S3 HTTP/HTTPS connection reuse, batched per-command usage ledger with live spill-journal visibility, `python3 -S` startup with lazy `site` for `history`, fast-path lifecycle CLI parsing, and tighter readiness/unmount polling (#15, #16, #24, #28).
 - Deterministic R10 regression gate in `experiments/run_regressions.py` (#14).
 
