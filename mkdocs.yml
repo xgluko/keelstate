@@ -75,6 +75,8 @@ nav:
       - How we built Keelstate: blog/how-we-built-keelstate.md
   - Reference:
       - Known Issues: known-issues.md
+  - Experimental:
+      - ZFS over ZeroFS NBD: experimental/zfs-over-nbd.md
 
 extra:
   social:
