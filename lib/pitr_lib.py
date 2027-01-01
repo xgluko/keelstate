@@ -1008,11 +1008,11 @@ class PitrStore:
         ring.pop("handover_pending", None)
         ring.pop("handover_id", None)
         ring.pop("handover_started_at", None)
+        ring["sha256"] = compute_canonical_sha256(ring)
+        body = canonical_json_bytes(ring, omit_sha256=False)
         # Set only once the conditional PUT is about to be sent; an interrupt before this point
         # (e.g. during the lease read) is a confirmed non-commit.
         self._ring_put_dispatched = True
-        ring["sha256"] = compute_canonical_sha256(ring)
-        body = canonical_json_bytes(ring, omit_sha256=False)
         if prev_etag is None:
             st, new_etag, err = self.s3.put(
                 self.ring_key(), body, if_none_match="*", content_type="application/json"
@@ -1704,7 +1704,7 @@ class PitrStore:
                         signal.signal(signal.SIGTERM, prev_term)
                     except ValueError:
                         pass
-        except Exception:
+        except BaseException:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 
@@ -1712,33 +1712,24 @@ class PitrStore:
         self, dest, stage_dir, ring, prev_etag, ub, manifest, epoch, warnings,
         reconstructed_entries, actual_merkle, sqlite_verified, pack_cache,
     ) -> Dict[str, Any]:
+        # Re-read the ring under the lock: verify unfrozen, intact, and lease/epoch monotonic BEFORE swap.
+        epoch = self._verify_epoch_lease(epoch)
+        ring2, etag2, warns2 = self._read_unfrozen_ring_for_write("restore --promote")
+        if ring2 is None:
+            raise SelectorError(f"No PITR ring found for {self.dataset}")
+        self._assert_ring_epoch_monotonic(ring2, epoch)
+        ring, prev_etag = ring2, etag2
+        # Forward-promoting restore: swap live dir + commit new forward TXG (0 duplicate chunk uploads!)
+        backup_old = f"{dest}.pre-restore.{os.getpid()}.{int(time.time()*1000)}"
+        had_old = os.path.exists(dest)
+        cas_state = "not_started"
+        pending_marker = None
         try:
-            # Re-read the ring under the lock: verify unfrozen, intact, and lease/epoch monotonic BEFORE swap.
-            epoch = self._verify_epoch_lease(epoch)
-            ring2, etag2, warns2 = self._read_unfrozen_ring_for_write("restore --promote")
-            if ring2 is None:
-                raise SelectorError(f"No PITR ring found for {self.dataset}")
-            self._assert_ring_epoch_monotonic(ring2, epoch)
-            ring, prev_etag = ring2, etag2
-            # Forward-promoting restore: swap live dir + commit new forward TXG (0 duplicate chunk uploads!)
-            backup_old = f"{dest}.pre-restore.{os.getpid()}.{int(time.time()*1000)}"
-            had_old = os.path.exists(dest)
             try:
                 if had_old:
                     os.rename(dest, backup_old)
                 os.rename(stage_dir, dest)
-            except BaseException:
-                if had_old and os.path.exists(backup_old) and not os.path.exists(dest):
-                    os.rename(backup_old, dest)
-                raise
-            # history-fix: keep backup_old until the forward ring CAS commit succeeds (see below).
 
-            # history-fix review: any failure after the local swap and before the forward ring CAS is
-            # resolved must roll the target back (previously only a CAS exception did).
-            unknown = False
-            cas_state = "not_started"
-            pending_marker = None
-            try:
                 # Commit forward Uberblock reusing all existing chunks (manifest-only delta pack)
                 valid, _ = self._valid_entries(ring)
                 head_ub = valid[-1]
@@ -1819,9 +1810,9 @@ class PitrStore:
                 # confirmed non-commit. BaseException (KeyboardInterrupt) goes through reconciliation too.
                 # Before dispatch the outcome of the CAS is unknown until proven otherwise, so an
                 # interrupt anywhere between dispatch and recording the result keeps both copies.
-                cas_state = "unknown"
                 self._ring_put_dispatched = False
                 try:
+                    cas_state = "unknown"
                     self._put_ring_cas(new_ring, prev_etag, prev_ring=ring)
                     cas_state = "committed"
                 except BaseException as cas_err:
@@ -1844,7 +1835,6 @@ class PitrStore:
                         raise
                     else:
                         cas_state = "unknown"
-                        unknown = True
                         if not isinstance(cas_err, Exception):
                             raise
                         raise PromoteOutcomeUnknownError(
@@ -1854,20 +1844,11 @@ class PitrStore:
                             + (f"; pre-restore content kept at {backup_old}" if had_old else "")
                             + ". Inspect 'history list' before retrying."
                         ) from cas_err
-            except BaseException as post_err:
+            finally:
                 if cas_state == "committed":
-                    # The forward TXG is committed: keep the promoted content whatever happened afterwards.
+                    self._clear_pending(pending_marker)
                     if had_old:
                         shutil.rmtree(backup_old, ignore_errors=True)
-                    self._clear_pending(pending_marker)
-                    raise
-                if cas_state == "unknown" or unknown:
-                    raise
-                self._rollback_failed_promote(dest, backup_old, had_old)
-                raise
-            self._clear_pending(pending_marker)
-            if had_old:
-                shutil.rmtree(backup_old, ignore_errors=True)
 
             return {
                 "restored": True,
@@ -1882,8 +1863,14 @@ class PitrStore:
                 "warnings": warnings,
                 "metrics": self.s3.metrics(),
             }
-        except Exception:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        except BaseException:
+            if cas_state in ("not_started", "not_committed"):
+                # SIGTERM can arrive after rename succeeds but before it returns.
+                # The stage still exists only if the swap did not complete.
+                if not os.path.exists(stage_dir):
+                    self._rollback_failed_promote(dest, backup_old, had_old)
+                elif had_old and os.path.exists(backup_old) and not os.path.exists(dest):
+                    os.rename(backup_old, dest)
             raise
 
     # ---- GFS Prune & Fail-Closed 3-Phase Pack GC ----

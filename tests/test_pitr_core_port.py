@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Core PITR, local fencing and usage tests without mounts or network access."""
+import io
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ class RingTests(TemporaryRegistry):
         self.objects = {}
         self.serial = 0
         s3 = mock.Mock()
-        s3.get.side_effect = lambda key: self.objects.get(key, (404, None, b""))
+        s3.get.side_effect = lambda key, byte_range=None: self.objects.get(key, (404, None, b""))
         s3.put.side_effect = self.put
         self.owner = mock.Mock()
         self.owner.get_owner.return_value = ({"epoch": 3, "owner": "a"}, "owner-tag")
@@ -53,6 +54,47 @@ class RingTests(TemporaryRegistry):
         ring, tag, warnings = self.store.read_ring()
         self.assertFalse(warnings)
         return ring, tag
+
+    def test_termination_at_swap_restores_previous_live_directory(self):
+        before, tag = self.snapshot()
+        live = Path(self.root, "live")
+        live.mkdir()
+        (live / "note").write_text("current")
+        rename = os.rename
+        terminated = pitr.PromoteTerminatedError("after swap")
+
+        def interrupt_after_swap(src, dst):
+            rename(src, dst)
+            if Path(src).name.startswith(".keelstate-partial-"):
+                self.assertEqual((live / "note").read_text(), "baseline")
+                raise terminated
+
+        with mock.patch.object(os, "rename", side_effect=interrupt_after_swap), \
+                self.assertRaises(pitr.PromoteTerminatedError) as caught:
+            self.store.restore("txg:1", promote=True, target_dir=str(live), expected_epoch=3)
+        self.assertIs(caught.exception, terminated)
+        self.assertEqual((live / "note").read_text(), "current")
+        self.assertEqual(list(Path(self.root).glob("live.*")), [])
+        self.assertEqual(self.store.read_ring()[:2], (before, tag))
+
+    def test_termination_before_cas_dispatch_removes_new_target(self):
+        before, tag = self.snapshot()
+        live = Path(self.root, "live")
+        with mock.patch.object(self.store, "_put_ring_cas", side_effect=pitr.PromoteTerminatedError), \
+                self.assertRaises(pitr.PromoteTerminatedError):
+            self.store.restore("txg:1", promote=True, target_dir=str(live), expected_epoch=3)
+        self.assertFalse(live.exists())
+        self.assertEqual(self.store.read_ring()[:2], (before, tag))
+
+    def test_termination_waiting_for_promote_lock_cleans_stage(self):
+        self.snapshot()
+        terminated = pitr.PromoteTerminatedError("before swap")
+        with mock.patch.object(pitr, "bounded_lock", side_effect=terminated), \
+                self.assertRaises(pitr.PromoteTerminatedError) as caught:
+            self.store.restore("txg:1", promote=True, target_dir=os.path.join(self.root, "live"),
+                               expected_epoch=3)
+        self.assertIs(caught.exception, terminated)
+        self.assertEqual(list(Path(self.root).glob(".keelstate-partial-*")), [])
 
     def test_freeze_fences_inflight_cas_and_preserves_committed_entries(self):
         before, tag = self.snapshot()
@@ -197,6 +239,25 @@ class UsageTests(TemporaryRegistry):
         super().setUp()
         _, self.lock = usage._usage_paths(self.root)
         self.spill = Path(self.root, usage._SPILL_NAME)
+
+    def test_s3_dispatch_survives_failed_spill_and_counts_successful_spill(self):
+        client = s3_epoch.S3Client("https://example.org", "bucket", "access", "secret",
+                                  usage_registry_dir=self.root, usage_dataset="vol")
+        response = (200, "etag", b"")
+        with mock.patch.object(client, "_request_once", return_value=response) as send, \
+                mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr, \
+                ws.bounded_lock(self.lock, timeout=0):
+            with mock.patch.object(usage, "_append_spill", side_effect=OSError("disk full")):
+                self.assertEqual(client.request("GET", "note"), response)
+            self.assertIn("disk full", stderr.getvalue())
+            stderr.seek(0)
+            stderr.truncate()
+            self.assertEqual(client.request("PUT", "note"), response)
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(send.call_count, 2)
+            self.assertTrue(self.spill.exists())
+        counts = usage.get_month_usage(self.root, "vol")["dataset"]
+        self.assertEqual((counts["class_a"], counts["put"]), (1, 1))
 
     def test_batch_timeout_and_replay_after_publication_before_unlink(self):
         with ws.bounded_lock(self.lock, timeout=0), usage.batch_ledger(self.root):

@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import re
+import sys
 import threading
 import time
 import urllib
@@ -332,11 +333,18 @@ class S3Client:
         for attempt in range(max_attempts):
             self.cap_tracker.reserve(len(body))
             if r2_usage is not None and self.usage_registry_dir and self.usage_dataset:
-                r2_cls, sub_op = r2_usage.classify_http_op(method, key=key, query=query)
-                deltas = {r2_cls: 1}
-                if sub_op in ("put", "list", "multipart"):
-                    deltas[sub_op] = 1
-                r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas)
+                try:
+                    r2_cls, sub_op = r2_usage.classify_http_op(method, key=key, query=query)
+                    deltas = {r2_cls: 1}
+                    if sub_op in ("put", "list", "multipart"):
+                        deltas[sub_op] = 1
+                    r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas)
+                except Exception as exc:
+                    # record_ops handles lock contention via the local spill first.
+                    try:
+                        print(f"WARNING: R2 usage accounting failed: {exc}", file=sys.stderr)
+                    except (OSError, ValueError):
+                        pass  # stderr may also be unavailable
             if self.write_binding is not None and method.upper() not in ("GET", "HEAD"):
                 self.write_binding.check_write(self.endpoint, self.bucket, key,
                                                allow_ring_repair=self.allow_ring_repair)
