@@ -1419,7 +1419,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         _ensure_compat_verified(cfg, store)
     spath = _state_path(cfg, dataset_id)
 
-    with lib.workspace_lock(cfg["registry_dir"], dataset_id):
+    with lib.workspace_lock(cfg["registry_dir"], dataset_id), r2_usage.batch_ledger(cfg["registry_dir"]):
         local = _recover_rollback_before_command(spath, dataset_id, cfg, lib.read_json_safe(spath))
         _check_admission_and_budget(cfg, dataset_id)
 
@@ -1504,6 +1504,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                         f"Cannot reuse mount of '{dataset_id}': active profile is '{active_profile}', requested '{cfg.get('sync_profile', 'default')}'. Flush and unmount first to change profile.",
                         exit_code=2, reason="profile_mismatch",
                     )
+                r2_usage.flush_ledger(cfg["registry_dir"])
                 _emit({
                     "ok": True,
                     "dataset": dataset_id,
@@ -1804,8 +1805,9 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     r2_err = None
     if cfg["s3_endpoint"] and cfg["bucket"] and cfg["access_key"] and cfg["secret_key"]:
         try:
-            store = _make_epoch_store(cfg, dataset_id)
-            rec, _ = store.get_owner(dataset_id)
+            with r2_usage.batch_ledger(cfg["registry_dir"]):
+                store = _make_epoch_store(cfg, dataset_id)
+                rec, _ = store.get_owner(dataset_id)
             r2_ok = True
             if rec:
                 r2_epoch = rec.get("epoch")
@@ -1893,7 +1895,7 @@ def cmd_flush(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     store = _make_epoch_store(cfg, dataset_id)
     spath = _state_path(cfg, dataset_id)
 
-    with lib.workspace_lock(cfg["registry_dir"], dataset_id):
+    with lib.workspace_lock(cfg["registry_dir"], dataset_id), r2_usage.batch_ledger(cfg["registry_dir"]):
         st = lib.read_json_safe(spath)
         if not st or st.get("status") in ("unmounted", "idle_unmounted", "budget_stopped"):
             raise GrailError(f"Dataset '{dataset_id}' is not mounted locally", exit_code=6, reason="not_mounted")

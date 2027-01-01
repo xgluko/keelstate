@@ -12,13 +12,31 @@ import datetime
 import hashlib
 import hmac
 import json
+import os
 import re
-import socket
 import threading
 import time
+import urllib
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlsplit
+
+# Keep HTTP/TLS imports off local commands and overlap them with the
+# returning host's speculative derivation on its first S3 request.
+_ORIG_URLOPEN = getattr(getattr(urllib, "request", None), "urlopen", None)
+
+
+def _use_urlopen() -> bool:
+    if any(os.environ.get(k) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")):
+        return True
+    if not hasattr(urllib, "request"):
+        return False
+    opener = urllib.request.urlopen
+    if _ORIG_URLOPEN is not None:
+        return opener is not _ORIG_URLOPEN
+    # urllib.request was imported later, possibly by a caller installing a hook.
+    return getattr(opener, "__globals__", None) is not vars(urllib.request)
+
 
 try:
     import r2_usage
@@ -142,6 +160,9 @@ class S3Client:
             raise S3ConfigError("S3 endpoint is required for S3Client")
         if not access_key or not secret_key:
             raise S3AuthError("Missing S3 access_key or secret_key")
+        self._connection_lock = threading.Lock()
+        self._connection = None
+        self._origin = None
         self.endpoint = endpoint.rstrip("/")
         self.bucket = bucket
         self.access_key = access_key
@@ -163,6 +184,71 @@ class S3Client:
     def bytes_transferred(self) -> int:
         return self.cap_tracker.bytes_transferred
 
+    def close(self) -> None:
+        with self._connection_lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+
+    def __del__(self):
+        conn = getattr(self, "_connection", None)
+        if conn is not None:
+            conn.close()
+
+    def _read_error(self, resp):
+        try:
+            data = self._read_capped(resp, limit=512, check_length=False)
+        except Exception:
+            data = b""
+        return resp.code, resp.headers.get("ETag"), data
+
+    def _request_once(self, endpoint, target, method, body, headers, timeout):
+        import http.client
+
+        if _use_urlopen() or endpoint.scheme not in ("http", "https"):
+            import urllib.request
+
+            url = f"{endpoint.scheme}://{endpoint.netloc}{target}"
+            req = urllib.request.Request(url, data=body, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = self._read_capped(resp, check_length=(method != "HEAD"))
+                    return resp.status, resp.headers.get("ETag"), data
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    return self._read_error(exc)
+
+        # Hold the lock through the body read. A short or capped read must
+        # never leave bytes on the socket for the next signed request.
+        origin = (endpoint.scheme, endpoint.netloc)
+        with self._connection_lock:
+            conn = self._connection
+            if conn is None or self._origin != origin:
+                if conn is not None:
+                    conn.close()
+                cls = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
+                conn = cls(endpoint.netloc, timeout=timeout)
+                self._connection = conn
+                self._origin = origin
+            try:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                conn.request(method, target, body, headers)
+                with conn.getresponse() as resp:
+                    if not 200 <= resp.status < 300:
+                        # Error bodies can exceed the diagnostic read limit.
+                        result = self._read_error(resp)
+                        self._connection = None
+                        conn.close()
+                        return result
+                    data = self._read_capped(resp, check_length=(method != "HEAD"))
+                    return resp.status, resp.headers.get("ETag"), data
+            except BaseException:
+                self._connection = None
+                conn.close()
+                raise
+
     def request(
         self,
         method: str,
@@ -174,8 +260,6 @@ class S3Client:
         max_attempts_override: Optional[int] = None,
     ) -> Tuple[int, Optional[str], bytes]:
         import http.client
-        import urllib.error
-        import urllib.request
 
         u = urlsplit(self.endpoint)
         host = u.netloc
@@ -220,13 +304,8 @@ class S3Client:
             f"SignedHeaders={signed}, Signature={sig}"
         )
 
-        url = f"{u.scheme}://{u.netloc}{canon_uri}" + (f"?{canon_query}" if canon_query else "")
-        req = urllib.request.Request(
-            url,
-            data=body if method in ("PUT", "POST") else None,
-            method=method,
-            headers=headers,
-        )
+        target = canon_uri + (f"?{canon_query}" if canon_query else "")
+        payload = body if method in ("PUT", "POST") else None
         req_timeout = self.timeout if timeout_override is None else max(0.2, float(timeout_override))
         if max_attempts_override is not None:
             max_attempts = max(1, int(max_attempts_override))
@@ -245,24 +324,12 @@ class S3Client:
                 except Exception:
                     pass
             try:
-                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                    data = self._read_capped(resp, check_length=(method != "HEAD"))
-                    return resp.status, resp.headers.get("ETag"), data
-            except urllib.error.HTTPError as e:
-                try:
-                    err_body = self._read_capped(e, limit=512, check_length=False)
-                except Exception:
-                    err_body = b""
-                finally:
-                    try:
-                        e.close()
-                    except Exception:
-                        pass
-                if e.code in (500, 502, 503, 504) and attempt + 1 < max_attempts:
+                result = self._request_once(u, target, method, payload, headers, req_timeout)
+                if result[0] in (500, 502, 503, 504) and attempt + 1 < max_attempts:
                     time.sleep(0.25 * (3 ** attempt))
                     continue
-                return e.code, e.headers.get("ETag"), err_body
-            except (urllib.error.URLError, http.client.HTTPException, socket.timeout, TimeoutError, OSError) as e:
+                return result
+            except (http.client.HTTPException, OSError) as e:
                 last_err = e
                 if attempt + 1 < max_attempts:
                     time.sleep(0.25 * (3 ** attempt))
@@ -277,6 +344,8 @@ class S3Client:
         connection closes early, so the received length is compared with Content-Length.
         Consumed bytes are charged to the cap tracker even when the cap is exceeded.
         """
+        import http.client
+
         claim = self.cap_tracker.claim_read_budget()
         chunks: List[bytes] = []
         got = 0
@@ -295,8 +364,10 @@ class S3Client:
                         break
                     chunks.append(chunk)
                     got += len(chunk)
-        except BaseException:
-            self.cap_tracker.finish_read(claim, sum(len(c) for c in chunks))
+        except BaseException as exc:
+            # IncompleteRead can carry bytes that read() never returned.
+            partial = exc.partial if isinstance(exc, http.client.IncompleteRead) else b""
+            self.cap_tracker.finish_read(claim, sum(len(c) for c in chunks) + len(partial))
             raise
         data = b"".join(chunks)
         over = self.cap_tracker.finish_read(claim, len(data))
@@ -313,7 +384,6 @@ class S3Client:
                     expected = None
                 stopped_at_limit = allowed is not None and len(data) >= allowed
                 if expected is not None and len(data) < expected and not stopped_at_limit:
-                    import http.client
                     raise http.client.IncompleteRead(data, expected - len(data))
         if over or (claim is not None and len(data) > claim):
             raise S3RemoteTimeoutError(f"S3 byte cap exceeded ({self.cap_tracker.max_bytes})")

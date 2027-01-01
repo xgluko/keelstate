@@ -757,26 +757,29 @@ def terminate_pid(
             _send(signal.SIGKILL)
 
 
-def check_fenced_in_log(log_path: str) -> bool:
-    if not log_path or not os.path.exists(log_path):
-        return False
+def _log_tail(log_path: str, chars: int) -> str:
+    if not log_path:
+        return ""
     try:
-        with open(log_path, "r", errors="replace") as f:
-            tail = f.read()[-16384:]
-        return ("Fenced" in tail) or ("error=Fenced" in tail) or ("writer fenced" in tail.lower())
+        with open(log_path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - 65536))
+            data = f.read(65536)
+        return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")[-chars:]
     except OSError:
-        return False
+        return ""
+
+
+def check_fenced_in_log(log_path: str) -> bool:
+    tail = _log_tail(log_path, 16384)
+    return "Fenced" in tail or "writer fenced" in tail.lower()
 
 
 def check_invalid_password_in_log(log_path: str) -> bool:
-    if not log_path or not os.path.exists(log_path):
-        return False
-    try:
-        with open(log_path, "r", errors="replace") as f:
-            tail = f.read()[-8192:]
-        return ("Invalid password" in tail) or ("Failed to unwrap DEK" in tail) or ("decryption failed" in tail) or ("Password validation failed" in tail)
-    except OSError:
-        return False
+    tail = _log_tail(log_path, 8192)
+    return any(marker in tail for marker in (
+        "Invalid password", "Failed to unwrap DEK", "decryption failed", "Password validation failed",
+    ))
 
 
 def write_json_atomic(path: str, data: Dict[str, Any]) -> None:

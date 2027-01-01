@@ -92,10 +92,24 @@ case "$ACTION" in
       exit 0
     fi
     echo "[keelstate-failover] 1/4 preflight $DATASET" >&2
-    run_grailctl_retry preflight --config "$CONFIG" --dataset "$DATASET" --json >&2
+    PREFLIGHT=$(run_grailctl_retry preflight --config "$CONFIG" --dataset "$DATASET" --json) || {
+      RC=$?
+      echo "$PREFLIGHT" >&2
+      exit "$RC"
+    }
+    echo "$PREFLIGHT" >&2
     echo "[keelstate-failover] 2/4 promote (CAS handover) $DATASET" >&2
-    EXPECT_EPOCH=$(run_grailctl_retry status --config "$CONFIG" --dataset "$DATASET" --json | python3 -c 'import json,sys; v=json.load(sys.stdin).get("r2_epoch"); print("" if v is None else int(v))')
-    if [[ -z "$EXPECT_EPOCH" ]]; then
+    if ! EXPECT_EPOCH=$(python3 -c 'import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("r2_ok") is not True:
+    sys.exit(1)
+epoch = data.get("r2_epoch")
+if type(epoch) is not int or epoch < 0:
+    sys.exit(1)
+print(epoch)' <<< "$PREFLIGHT"); then
       echo '{"ok":false,"reason":"epoch_unknown_refuse_promote"}'
       exit 4
     fi
