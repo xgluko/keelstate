@@ -179,7 +179,8 @@ class ChildEnvironment(unittest.TestCase):
     SECRETS = {"GRAIL_BUNDLE": "x", "GRAIL_MASTER_KEY": "x", "ZEROFS_PASSWORD": "x", "BOT_WS_PASSWORD": "x",
                "BOT_WS_PASSWORD_VOL": "x", "ZEROFS_PASSWORD_OTHER": "x", "BOT_WS_ACCESS_KEY": "x",
                "BOT_WS_SECRET_KEY": "x", "AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x",
-               "AWS_SESSION_TOKEN": "x", "AWS_SECURITY_TOKEN": "x"}
+               "AWS_SESSION_TOKEN": "x", "AWS_SECURITY_TOKEN": "x",
+               "AWS_CONTAINER_AUTHORIZATION_TOKEN": "x"}
 
     def test_sanitized_env_drops_keys_and_passwords_keeps_the_rest(self):
         with mock.patch.dict(os.environ, dict(self.SECRETS, PATH="/bin", HOME="/h", AWS_REGION="auto")):
@@ -446,6 +447,23 @@ class SecondReview(PitrFixture):
         self.assertTrue(res["restored"])
         self.assertTrue(any("syncing its parent directory failed" in w for w in res["warnings"]))
         self.assertEqual((out / "f1.txt").read_text(), "1" * 50)
+
+    def test_promoted_restore_reports_parent_sync_failure_as_warning(self):
+        self.snap("1")
+        dest = Path(self.enterContext(tempfile.TemporaryDirectory())) / "live"
+        dest.mkdir()
+        (dest / "old").write_text("old")
+        real = pl._fsync_dir
+        def sync(path):
+            if os.path.abspath(path) == str(dest.parent):
+                raise OSError(errno.EIO, "I/O error")
+            return real(path)
+        with mock.patch.object(pl, "_fsync_dir", sync):
+            res = self.ps.restore("latest", promote=True, target_dir=str(dest))
+        self.assertTrue(res["restored"])
+        self.assertTrue(any("syncing its parent directory failed" in w for w in res["warnings"]))
+        self.assertEqual((dest / "f1.txt").read_text(), "1" * 50)
+        self.assertEqual(len(self.ps.list_history()["entries"]), 2)
 
     def test_direct_usage_access_validates_existing_registry(self):
         reg = Path(self.enterContext(tempfile.TemporaryDirectory())) / "reg"

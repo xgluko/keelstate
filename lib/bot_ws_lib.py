@@ -261,6 +261,10 @@ _CHILD_SECRET_NAMES = frozenset({
 _CHILD_SECRET_PREFIXES = ("ZEROFS_PASSWORD_", "BOT_WS_PASSWORD_")
 
 
+_CHILD_SECRET_SUFFIXES = ("_PASSWORD", "_SECRET", "_SECRET_KEY", "_SECRET_ACCESS_KEY",
+                          "_ACCESS_KEY_ID", "_MASTER_KEY", "_PRIVATE_KEY", "_TOKEN", "_AUTHORIZATION_TOKEN")
+
+
 def sanitized_child_env() -> Dict[str, str]:
     """Return an environment copy without master secrets, S3 keys or volume passwords.
 
@@ -269,7 +273,8 @@ def sanitized_child_env() -> Dict[str, str]:
     """
     return {
         k: v for k, v in os.environ.items()
-        if k not in _CHILD_SECRET_NAMES and not k.startswith(_CHILD_SECRET_PREFIXES)
+        if (k not in _CHILD_SECRET_NAMES and not k.startswith(_CHILD_SECRET_PREFIXES)
+                and not k.upper().endswith(_CHILD_SECRET_SUFFIXES))
     }
 
 

@@ -1810,7 +1810,13 @@ class PitrStore:
                 if had_old:
                     os.rename(dest, backup_old)
                 os.rename(stage_dir, dest)
-                _fsync_dir(os.path.dirname(dest))
+                try:
+                    _fsync_dir(os.path.dirname(dest))
+                except OSError as exc:
+                    warnings.append(
+                        f"Restored files to {dest}, but syncing its parent directory failed: {exc}; "
+                        "the published restore may not survive a crash"
+                    )
 
                 # Commit forward Uberblock reusing all existing chunks (manifest-only delta pack)
                 valid, _ = self._valid_entries(ring)
