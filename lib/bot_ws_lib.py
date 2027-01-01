@@ -176,6 +176,7 @@ def save_password_session(runtime_dir: str, dataset_id: str, password: str, salt
     if not is_v2_password_verifier(verifier) or not isinstance(salt, str) or not salt or ":" in salt:
         return
     try:
+        ensure_runtime_dir(runtime_dir, dataset_id)
         key_path, path = _session_paths(runtime_dir, dataset_id)
         try:
             fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -198,13 +199,17 @@ def save_password_session(runtime_dir: str, dataset_id: str, password: str, salt
         pass
 
 
-def make_password_verifier(dataset_id: str, password: str, salt: Optional[str] = None) -> Tuple[str, str]:
+def derive_pbkdf2_verifier(dataset_id: str, password: str, salt: Optional[str] = None) -> Tuple[str, str]:
     """Store only the slow verifier, tagged in the existing owner/state field."""
     s = salt or os.urandom(16).hex()
     digest = hashlib.pbkdf2_hmac(
         "sha256", password.encode(), f"grail-pw-verify-v2:{dataset_id}:{s}".encode(), _VERIFIER_ROUNDS,
     )
     return s, _VERIFIER_PREFIX + digest.hex()
+
+
+# Compatibility for existing callers of the v2 verifier API.
+make_password_verifier = derive_pbkdf2_verifier
 
 
 def is_v2_password_verifier(expected_verifier: str) -> bool:
@@ -219,7 +224,7 @@ def is_v2_password_verifier(expected_verifier: str) -> bool:
 def verify_password_verifier(dataset_id: str, password: str, salt: str, expected_verifier: str) -> bool:
     if not isinstance(salt, str) or not salt or not is_v2_password_verifier(expected_verifier):
         return False
-    _, actual = make_password_verifier(dataset_id, password, salt=salt)
+    _, actual = derive_pbkdf2_verifier(dataset_id, password, salt=salt)
     return hmac.compare_digest(actual, expected_verifier)
 
 
@@ -378,13 +383,32 @@ def workspace_lock(state_dir: str, workspace: str) -> Iterator[None]:
             os.close(fd)
 
 
-def ensure_runtime_dir(runtime_dir: str) -> str:
-    os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+def _ensure_private_dir(path: str) -> None:
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    # Check and chmod the same directory, even if the path is replaced.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.chmod(runtime_dir, 0o700)
-    except OSError:
-        pass
-    return runtime_dir
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            raise PermissionError(f"Runtime directory owned by another user: {path}")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def ensure_runtime_dir(runtime_dir: str, dataset_id: Optional[str] = None) -> str:
+    """Create each private level explicitly. makedirs only sets the leaf mode."""
+    if dataset_id is not None and (dataset_id in ("", ".", "..") or "/" in dataset_id):
+        raise ValueError("invalid runtime workspace")
+    _ensure_private_dir(os.fspath(runtime_dir).rstrip(os.sep))
+    workspaces = os.path.join(runtime_dir, "workspaces")
+    _ensure_private_dir(workspaces)
+    if dataset_id is None:
+        return runtime_dir
+    workspace = os.path.join(workspaces, dataset_id)
+    _ensure_private_dir(workspace)
+    return workspace
 
 
 def write_zerofs_toml(

@@ -25,7 +25,7 @@ class PromoteTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir="/dev/shm")
         self.addCleanup(tmp.cleanup)
         self.cfg.update(runtime_dir=tmp.name, password="correct-password")
-        salt, verifier = ws.make_password_verifier("ds", self.cfg["password"])
+        salt, verifier = ws.derive_pbkdf2_verifier("ds", self.cfg["password"])
         owner = dict(epoch=1, pw_salt=salt, pw_verifier=verifier)
         self.store.get_owner.return_value = owner, "initial"
         return owner, Path(tmp.name) / ".pw_session_key", Path(tmp.name) / "workspaces/ds/pw_session.json"
@@ -49,10 +49,60 @@ class PromoteTests(unittest.TestCase):
         self.addCleanup(sudo.stop)
         return proof
 
+    def test_private_session_under_group_writable_umask(self):
+        self.preflight_session()
+        base = Path(self.cfg["runtime_dir"])
+        old_umask = os.umask(0o002)
+        try:
+            for command in (ctl.cmd_preflight, ctl.cmd_promote):
+                runtime = base / command.__name__
+                self.cfg["runtime_dir"] = str(runtime)
+                workspace = runtime / "workspaces" / "ds"
+                with self.subTest(command=command.__name__), mock.patch.object(ctl, "_mount_internal", return_value={}):
+                    self.assertEqual(command(self.args, self.cfg, {}), 0)
+                    for directory in (runtime, workspace.parent, workspace):
+                        self.assertEqual(directory.stat().st_mode & 0o7777, 0o700)
+                    self.assertTrue((workspace / "pw_session.json").is_file())
+                    with mock.patch.object(ws, "verify_password_verifier", side_effect=AssertionError), \
+                            mock.patch.object(ws, "verify_zerofs_password_ro", side_effect=AssertionError):
+                        self.assertEqual(command(self.args, self.cfg, {}), 0)
+        finally:
+            os.umask(old_umask)
+
+    def test_save_repairs_owned_directories_and_rejects_symlinks(self):
+        owner, key, proof = self.cold_session()
+        args = (str(key.parent), "ds", self.cfg["password"], owner["pw_salt"], owner["pw_verifier"])
+        proof.parent.mkdir(parents=True)
+        for directory in (key.parent, proof.parent.parent, proof.parent):
+            directory.chmod(0o775)
+        ws.save_password_session(*args)
+        self.assertTrue(ws.password_session_matches(*args))
+        for directory in (key.parent, proof.parent.parent, proof.parent):
+            self.assertEqual(directory.stat().st_mode & 0o7777, 0o700)
+
+        target = key.parent / "target"
+        target.mkdir()
+        target.chmod(0o755)
+        proof.parent.parent.rename(key.parent / "old")
+        proof.parent.parent.symlink_to(target)
+        ws.save_password_session(*args)
+        self.assertEqual(target.stat().st_mode & 0o7777, 0o755)
+        self.assertFalse(list(target.iterdir()))
+
+    def test_runtime_rejects_foreign_owner_before_chmod(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            os.chmod(runtime, 0o775)
+            with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+                with self.assertRaises(PermissionError):
+                    ws.ensure_runtime_dir(runtime, "ds")
+            self.assertEqual(Path(runtime).stat().st_mode & 0o7777, 0o775)
+            self.assertFalse(os.listdir(runtime))
+
     def test_preflight_warms_session_for_cold_promote(self):
         proof = self.preflight_session()
         self.assertEqual(ctl.cmd_preflight(self.args, self.cfg, {}), 0)
         self.assertTrue(proof.is_file())
+        self.assertIs(ctl._emit.call_args.args[0]["secrets_ok"], True)
         self.args.expect_epoch = ctl._emit.call_args.args[0]["r2_epoch"]
         with mock.patch.object(ws.hashlib, "pbkdf2_hmac", side_effect=AssertionError), \
                 mock.patch.object(ws, "verify_zerofs_password_ro", side_effect=AssertionError), \
@@ -65,7 +115,7 @@ class PromoteTests(unittest.TestCase):
         self.cfg["password"] = "wrong-password"
         self.assertEqual(ctl.cmd_preflight(self.args, self.cfg, {}), 3)
         payload = ctl._emit.call_args.args[0]
-        self.assertFalse(payload["secrets_ok"])
+        self.assertIs(payload["secrets_ok"], False)
         self.assertFalse(payload["ok"])
         self.assertTrue(payload["r2_ok"])
         self.assertFalse(proof.exists())
@@ -117,7 +167,7 @@ class PromoteTests(unittest.TestCase):
 
     def test_rotation_with_valid_new_salt_refreshes_session(self):
         owner, _, proof = self.session()
-        salt, verifier = ws.make_password_verifier("ds", self.cfg["password"])
+        salt, verifier = ws.derive_pbkdf2_verifier("ds", self.cfg["password"])
         self.store.get_owner.return_value = dict(owner, pw_salt=salt, pw_verifier=verifier), "rotated"
         with mock.patch.object(ws.hashlib, "pbkdf2_hmac", wraps=ws.hashlib.pbkdf2_hmac) as derive, \
                 mock.patch.object(ws, "verify_zerofs_password_ro", side_effect=AssertionError), \
@@ -171,7 +221,7 @@ class PromoteTests(unittest.TestCase):
     def test_worker_failure_cannot_authorize(self):
         owner = dict(pw_salt="a" * 32, pw_verifier=ws._VERIFIER_PREFIX + "b" * 64)
         self.store.get_owner.return_value = owner, "etag"
-        with mock.patch.object(ws, "make_password_verifier", side_effect=RuntimeError("failed")):
+        with mock.patch.object(ws, "derive_pbkdf2_verifier", side_effect=RuntimeError("failed")):
             with self.assertRaisesRegex(RuntimeError, "failed"):
                 ctl.cmd_promote(self.args, self.cfg, {})
         self.store.promote_epoch.assert_not_called()
@@ -277,7 +327,7 @@ class PromoteTests(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def test_rejected_ro_check_prevents_cas_and_mount(self):
-        salt, digest = ws.make_password_verifier("ds", "correct-password")
+        salt, digest = ws.derive_pbkdf2_verifier("ds", "correct-password")
         for record in [None, {"pw_salt": salt, "pw_verifier": "legacy"},
                        {"pw_salt": salt, "pw_verifier": digest}]:
             self.store.get_owner.return_value = record, None
@@ -309,7 +359,7 @@ class PromoteTests(unittest.TestCase):
             return {}
 
         with mock.patch.object(ws, "verify_zerofs_password_ro") as ro, \
-                mock.patch.object(ws, "make_password_verifier", derive), \
+                mock.patch.object(ws, "derive_pbkdf2_verifier", derive), \
                 mock.patch.object(ctl, "_mount_internal", mount):
             self.store.promote_epoch.side_effect = lambda *a, **kw: (
                 ro.assert_called_once() or self.store.promote_epoch.return_value)

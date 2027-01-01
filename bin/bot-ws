@@ -114,8 +114,7 @@ def cmd_mount(args, cfg: dict, is_handover: bool = False) -> int:
     wdir = ws_dir(cfg, args.workspace)
     rdir = ws_runtime_dir(cfg, args.workspace)
     os.makedirs(wdir, exist_ok=True)
-    lib.ensure_runtime_dir(cfg["runtime_dir"])
-    lib.ensure_runtime_dir(rdir)
+    lib.ensure_runtime_dir(cfg["runtime_dir"], args.workspace)
     state_path = os.path.join(wdir, "state.json")
 
     guard_mode = getattr(args, "guard_mode", "none")

@@ -769,9 +769,7 @@ def _build_zerofs_cost_env(cfg: Dict[str, Any], store: Optional[s3_epoch.EpochSt
 
 
 def _mount_paths(cfg, dataset_id, guard_mode):
-    lib.ensure_runtime_dir(cfg["runtime_dir"])
-    rdir = os.path.join(cfg["runtime_dir"], "workspaces", dataset_id)
-    lib.ensure_runtime_dir(rdir)
+    rdir = lib.ensure_runtime_dir(cfg["runtime_dir"], dataset_id)
     public = os.path.join(cfg["mount_root"], dataset_id)
     actual = os.path.join(rdir, "mnt") if guard_mode == "rootless" else public
     token = secrets.token_hex(4)
@@ -1224,11 +1222,6 @@ def _preflight_password_ok(cfg, dataset_id, owner):
         return True
     if not lib.verify_password_verifier(dataset_id, password, salt, verifier):
         return False
-    # A cold standby has not yet created the runtime workspace in _mount_paths.
-    try:
-        os.makedirs(os.path.join(runtime_dir, "workspaces", dataset_id), mode=0o700, exist_ok=True)
-    except OSError:
-        return True  # Caching is optional.
     lib.save_password_session(runtime_dir, dataset_id, password, salt, verifier)
     return True
 
@@ -1244,17 +1237,17 @@ def cmd_preflight(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     reg_ok = False
     try:
         os.makedirs(cfg["registry_dir"], exist_ok=True)
-        lib.ensure_runtime_dir(cfg["runtime_dir"])
+        lib.ensure_runtime_dir(cfg["runtime_dir"], dataset_id)
         reg_ok = os.access(cfg["registry_dir"], os.W_OK)
     except OSError:
         reg_ok = False
 
-    secrets_ok = bool(cfg["access_key"] and cfg["secret_key"] and cfg["password"] and len(cfg["password"]) >= 8)
+    auth_ok = bool(cfg["access_key"]) and bool(cfg["secret_key"]) and len(cfg["password"] or "") >= 8
     r2_ok = False
     r2_epoch = None
     r2_owner = None
     r2_err = None
-    if secrets_ok and cfg["s3_endpoint"] and cfg["bucket"]:
+    if auth_ok and cfg["s3_endpoint"] and cfg["bucket"]:
         try:
             store = _make_epoch_store(cfg, dataset_id)
             r2_ok = store.client.check_bucket_access(prefix=cfg["prefix"] or None)
@@ -1262,8 +1255,8 @@ def cmd_preflight(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             if rec:
                 r2_epoch = rec.get("epoch")
                 r2_owner = rec.get("owner")
-                if r2_ok and reg_ok:
-                    secrets_ok = _preflight_password_ok(cfg, dataset_id, rec)
+                if r2_ok and reg_ok and not _preflight_password_ok(cfg, dataset_id, rec):
+                    auth_ok = False
         except s3_epoch.S3EpochError as e:
             r2_err = str(e)
 
@@ -1276,7 +1269,7 @@ def cmd_preflight(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         per_volume_hard_limit=bud.get("per_volume_class_a_hard_limit"),
     ) if reg_ok else None
 
-    ok = bool(fuse_ok and zerofs_ok and guard_ok and reg_ok and secrets_ok and r2_ok)
+    ok = bool(fuse_ok and zerofs_ok and guard_ok and reg_ok and auth_ok and r2_ok)
     payload = {
         "ok": ok,
         "dataset": dataset_id,
@@ -1288,7 +1281,7 @@ def cmd_preflight(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         "sudo_nopass": sudo_ok,
         "registry_dir": cfg["registry_dir"],
         "registry_ok": reg_ok,
-        "secrets_ok": secrets_ok,
+        "secrets_ok": auth_ok,
         "r2_ok": r2_ok,
         "r2_epoch": r2_epoch,
         "r2_owner": r2_owner,
@@ -1300,7 +1293,7 @@ def cmd_preflight(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     _emit(payload, cfg)
     if ok:
         return 0
-    if not secrets_ok or not fuse_ok or not zerofs_ok or not guard_ok or not r2_ok:
+    if not auth_ok or not fuse_ok or not zerofs_ok or not guard_ok or not r2_ok:
         return 3
     return 6
 
@@ -1500,7 +1493,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 if not owner_pw_ok:
                     _verify_pw_ro_fail_closed()
                     # Password verified by ZeroFS RO -> heal/persist verifier in owner.json & state.json
-                    pw_salt, pw_ver = lib.make_password_verifier(dataset_id, cfg["password"])
+                    pw_salt, pw_ver = lib.derive_pbkdf2_verifier(dataset_id, cfg["password"])
                     try:
                         store.update_password_verifier(dataset_id, cfg["host_id"], int(prev_rec["epoch"]), pw_salt, pw_ver)
                     except s3_epoch.S3EpochError:
@@ -1693,7 +1686,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 worker = nullcontext()
             with worker as pool:
                 if pool is not None:
-                    verifier = pool.submit(lib.make_password_verifier, dataset_id, cfg["password"])
+                    verifier = pool.submit(lib.derive_pbkdf2_verifier, dataset_id, cfg["password"])
                 res = _mount_internal(
                     cfg,
                     dataset_id,
