@@ -4,6 +4,9 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Changed
+- `keelstate reconcile --autostart` restarts independent datasets concurrently (up to three by default) on stock ZeroFS 2.3.7, preserving per-dataset locks, ownership checks and output order. Use `--parallel N` to set the limit or `--parallel 1` for sequential restarts.
+
 ## [0.1.2] - 2027-01-01
 
 ### Upgrade & Rollback Notes
