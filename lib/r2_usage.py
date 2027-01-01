@@ -2,8 +2,8 @@
 """
 Per-host monthly R2 Class A / Class B operation ledger and budget enforcement.
 Persists counts in <registry_dir>/r2_usage.json under fcntl.flock + atomic write.
-On lock timeout, append to r2_usage.spill.jsonl. The journals and ledger form
-one per-host view until the next locked read or write drains the spill.
+Batches append to private journals and lock timeouts spill to r2_usage.spill.jsonl.
+The journals and ledger form one per-host view until a locked merge.
 """
 import contextlib
 import json
@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from functools import lru_cache
+from itertools import chain
 from typing import Any, Dict, Iterator, Optional, Tuple
 
 from bot_ws_lib import LockTimeout, bounded_lock, read_json_safe, read_proc_starttime, safe_dataset_id
@@ -196,11 +197,11 @@ def _write_ledger_atomic(path: str, data: Dict[str, Any]) -> None:
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
-        dfd = os.open(d, os.O_RDONLY)
+        # The rename committed the counts. Never invite a retry after it.
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            _sync_directory(path)
+        except OSError:
+            pass
     finally:
         if os.path.exists(tmp):
             try:
@@ -231,8 +232,8 @@ def _has_tail(fd):
     return size > 0 and os.pread(fd, 1, size - 1) != b"\n"
 
 
-def _append_spill(path, month, dataset, deltas):
-    event = {"id": uuid.uuid4().hex, "month": month, "dataset": dataset, "deltas": deltas}
+def _append_spill(path, month, dataset, deltas, event_id=None):
+    event = {"id": event_id or uuid.uuid4().hex, "month": month, "dataset": dataset, "deltas": deltas}
     line = (json.dumps(event, separators=(",", ":")) + "\n").encode()
     # Serialize the boundary check with writes and rotation. Never wait on
     # another writer or concatenate an independent event to a torn record.
@@ -260,6 +261,17 @@ def _append_spill(path, month, dataset, deltas):
             return
         finally:
             os.close(fd)
+
+
+def _batch_journals(spill):
+    directory = spill + ".parts"
+    try:
+        entries = os.listdir(directory)
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if re.fullmatch(r"batch-[0-9a-f]{32}", entry):
+            yield os.path.join(directory, entry)
 
 
 def _journals(spill):
@@ -292,11 +304,31 @@ def _events(journal):
             ) from exc
 
 
+def _journal_events(journal):
+    if not os.path.basename(journal.name).startswith("batch-"):
+        yield from _events(journal)
+        return
+    # Each group has one stable ID across the private log, timeout spill
+    # and ledger. Only a sealed batch can publish these sums to the ledger.
+    groups = {}
+    last_seq = 0
+    for event in _events(journal):
+        if event["seq"] <= last_seq:
+            continue
+        last_seq = event["seq"]
+        group = groups.setdefault(event["id"], dict(event, deltas={}))
+        totals = group["deltas"]
+        for key, value in event["deltas"].items():
+            totals[key] = totals.get(key, 0) + int(value)
+    yield from groups.values()
+
+
 def _unmerged_events(spill):
-    for batch in (*_journals(spill), spill + ".merging"):
+    # List overflow slots only after reading the batches that may move there.
+    for batch in chain(_batch_journals(spill), _journals(spill), [spill + ".merging"]):
         try:
             with open(batch, "rb") as journal:
-                yield from _events(journal)
+                yield from _journal_events(journal)
         except FileNotFoundError:
             continue
 
@@ -328,7 +360,7 @@ def _merge(path, spill, now):
     """Under the ledger lock, finish any interrupted batch before rotating."""
     ledger = _read_ledger(path)
     pending = spill + ".merging"
-    for batch in (pending, *_journals(spill)):
+    for batch in chain([pending], _batch_journals(spill), _journals(spill)):
         try:
             journal = open(batch, "rb")
         except FileNotFoundError:
@@ -338,13 +370,16 @@ def _merge(path, spill, now):
             # Leave partial journals on their original inode for completion.
             # Published IDs make rereading their intact prefix idempotent.
             cleanup = _try_lock_journal(fd) and not _has_tail(fd)
+            if not cleanup and os.path.basename(batch).startswith("batch-"):
+                # Overlay live or incomplete groups only in the read view.
+                continue
             # A torn .merging from an older release must also stay in place.
             # Locked overflow files can be drained directly after publication.
             if cleanup and batch == spill and not os.path.exists(pending):
                 os.replace(batch, pending)
                 _sync_directory(path)
                 batch = pending
-            changed = _overlay(ledger, _events(journal))
+            changed = _overlay(ledger, _journal_events(journal))
             if changed or cleanup:
                 ledger["updated_at"] = _utc_iso(now)
                 _write_ledger_atomic(path, ledger)
@@ -387,42 +422,77 @@ def _commit(registry_dir, updates, now):
             _write_ledger_atomic(upath, ledger)
             return result
     except LockTimeout:
-        # Build the result before spilling. Remove each durable delta from
-        # the batch so a later flush can retry only the unwritten remainder.
+        # Build the result before spilling so the new delta is counted once.
         ledger = _snapshot(upath, spill)
-        for (month, dataset), deltas in list(updates.items()):
+        for (month, dataset), deltas in updates.items():
             result = _add(ledger, month, dataset, deltas)
             _append_spill(spill, month, dataset, deltas)
-            del updates[month, dataset]
         return result
 
 
 class _Batch:
     def __init__(self, registry_dir):
         self.registry_dir = registry_dir
-        self.pending = {}
-        self.snapshot = None
+        self.spill = os.path.join(registry_dir, _SPILL_NAME)
+        self.fd = None
+        self.ids = {}
         self.now = None
 
+    def _open(self):
+        directory = self.spill + ".parts"
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        while True:
+            path = os.path.join(directory, "batch-" + uuid.uuid4().hex)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+            # A merger can claim the empty file between creation and flock.
+            if _try_lock_journal(fd) and os.fstat(fd).st_nlink:
+                self.fd, self.path = fd, path
+                self.seq = 0
+                return
+            os.close(fd)
+
     def record(self, month, dataset, deltas, now):
-        # Provisional return values only. Always merge deltas into the latest
-        # locked ledger at commit so concurrent watchdog writes survive.
-        if self.snapshot is None:
-            self.snapshot = _snapshot(_usage_paths(self.registry_dir)[0],
-                                      os.path.join(self.registry_dir, _SPILL_NAME))
-        result = _add(self.snapshot, month, dataset, deltas)
-        counters = self.pending.setdefault((month, dataset), {})
-        for key, value in deltas.items():
-            if value and key in result["total"]:
-                counters[key] = counters.get(key, 0) + int(value)
+        if self.fd is None:
+            self.snapshot = _snapshot(_usage_paths(self.registry_dir)[0], self.spill)
+            self._open()
+        counters = _empty_counters()
+        deltas = {k: int(v) for k, v in deltas.items() if v and k in counters}
+        key = (month, dataset)
+        if key not in self.ids:
+            self.ids[key] = uuid.uuid4().hex
+        self.seq += 1
+        event = {"id": self.ids[key], "seq": self.seq, "month": month,
+                 "dataset": dataset, "deltas": deltas}
+        line = (json.dumps(event, separators=(",", ":")) + "\n").encode()
+        if os.write(self.fd, line) != len(line):
+            self._close()
+            raise OSError("Short R2 usage batch write")
         self.now = now
-        return result
+        return _add(self.snapshot, month, dataset, deltas)
+
+    def _close(self):
+        fd, self.fd = self.fd, None
+        self.ids.clear()
+        os.close(fd)
 
     def flush(self):
-        if self.pending:
-            _commit(self.registry_dir, self.pending, self.now)
-            self.pending.clear()
-            self.snapshot = None
+        if self.fd is None:
+            return
+        try:
+            path, lock = _usage_paths(self.registry_dir)
+            with _usage_lock(lock):
+                self._close()
+                _merge(path, self.spill, self.now)
+        except LockTimeout:
+            # Keep the original locked until every group is durably copied.
+            with open(self.path, "rb") as journal:
+                for event in _journal_events(journal):
+                    _append_spill(self.spill, event["month"], event["dataset"],
+                                  event["deltas"], event["id"])
+            os.unlink(self.path)
+        finally:
+            if self.fd is not None:
+                self._close()
 
 
 @contextlib.contextmanager
@@ -435,11 +505,19 @@ def batch_ledger(registry_dir: str) -> Iterator[None]:
     if key in batches:
         yield
         return
-    batches[key] = _Batch(key)
+    batch = batches[key] = _Batch(key)
     try:
         yield
+    except BaseException as body_error:
+        try:
+            batch.flush()
+        except Exception as flush_error:
+            body_error.add_note(f"R2 usage ledger flush failed: {flush_error}")
+        raise
+    else:
+        batch.flush()
     finally:
-        batches.pop(key).flush()
+        batches.pop(key, None)
 
 
 def flush_ledger(registry_dir: str) -> None:

@@ -5,7 +5,10 @@ import hmac
 import http.client
 import json
 import os
+import signal
 import sqlite3
+import stat
+import subprocess
 import socket
 import sys
 import tempfile
@@ -20,9 +23,84 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import bot_ws_lib as ws  # noqa: E402
 import pitr_lib  # noqa: E402
+import r2_usage as usage  # noqa: E402
 import s3_epoch  # noqa: E402
 import sqlite_lane as sl  # noqa: E402
 import sqlite_lane_gc as gc_mod  # noqa: E402
+
+
+class TestUsageLedger(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def child(self, code):
+        return subprocess.run(
+            [sys.executable, "-c", "import json, sys, r2_usage as usage\nroot = sys.argv[1]\n" + code,
+             self.root], cwd=ROOT / "lib", capture_output=True, text=True, timeout=10,
+        )
+
+    def test_concurrent_budget_read_sees_live_batch(self):
+        with usage.batch_ledger(self.root):
+            usage.record_ops(self.root, "vol", {"class_a": 5}, month="2026-12")
+            reader = self.child(
+                'print(json.dumps(usage.get_month_usage(root, "vol", month="2026-12", hard_limit=5)))'
+            )
+            reader.check_returncode()
+            view = json.loads(reader.stdout)
+            self.assertEqual(view["dataset"]["class_a"], 5)
+            self.assertEqual(view["budget_state"], "hard_limit")
+            usage.record_ops(self.root, "vol", {"class_a": 2}, month="2026-12")
+        ledger = json.loads(Path(self.root, "r2_usage.json").read_text())
+        self.assertEqual(ledger["months"]["2026-12"]["total"]["class_a"], 7)
+        self.assertEqual(usage.get_month_usage(self.root, month="2026-12")["total"]["class_a"], 7)
+
+    def test_sigkill_batch_replayed_once(self):
+        writer = self.child("""
+import os, signal
+with usage.batch_ledger(root):
+    usage.record_ops(root, "vol", {"class_a": 7}, month="2026-12")
+    os.kill(os.getpid(), signal.SIGKILL)
+""")
+        self.assertEqual(writer.returncode, -signal.SIGKILL, writer.stderr)
+        view = usage.get_month_usage(self.root, month="2026-12")
+        self.assertEqual(view["total"]["class_a"], 7)
+        usage.record_ops(self.root, "vol", {"class_a": 1}, month="2026-12")
+        for _ in range(2):
+            view = usage.get_month_usage(self.root, "vol", month="2026-12")
+            self.assertEqual(view["total"]["class_a"], 8)
+            self.assertEqual(view["dataset"]["class_a"], 8)
+
+    def test_body_error_survives_failed_flush_and_journal_replays(self):
+        with mock.patch.object(usage, "_write_ledger_atomic", side_effect=OSError("disk full")) as write:
+            with self.assertRaisesRegex(ValueError, "body") as err:
+                with usage.batch_ledger(self.root):
+                    usage.record_ops(self.root, "vol", {"class_b": 3}, month="2026-12")
+                    raise ValueError("body")
+        write.assert_called_once()
+        self.assertIn("disk full", err.exception.__notes__[0])
+        view = usage.get_month_usage(self.root, month="2026-12")
+        self.assertEqual(view["total"]["class_b"], 3)
+
+    def test_post_rename_directory_fsync_does_not_retry_batch(self):
+        fsync = os.fsync
+        failures = []
+
+        def fail_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                self.assertTrue(Path(self.root, "r2_usage.json").exists())
+                failures.append(fd)
+                raise OSError("directory fsync failed")
+            return fsync(fd)
+
+        with mock.patch.object(os, "fsync", side_effect=fail_directory):
+            with usage.batch_ledger(self.root):
+                usage.record_ops(self.root, "vol", {"class_a": 1}, month="2026-12")
+                usage.flush_ledger(self.root)
+        self.assertEqual(len(failures), 1)
+        view = usage.get_month_usage(self.root, month="2026-12")
+        self.assertEqual(view["total"]["class_a"], 1)
 
 
 class TestRemainingAuditFindings(unittest.TestCase):
