@@ -1,10 +1,10 @@
-# Known issues in Keelstate v0.1.1
+# Known issues in Keelstate v0.1.2
 
-This page lists known issues of the v0.1.1 release, including experimental features that are off by default. General limitations are in the [README](https://github.com/xgluko/keelstate#limitations).
+This page lists known issues of the v0.1.2 release, including experimental features that are off by default. General limitations are in the [README](https://github.com/xgluko/keelstate#limitations).
 
 ## Defaults
 
-| Feature | v0.1.1 default |
+| Feature | v0.1.2 default |
 |---|---|
 | Point-in-time history (PITR), `keelstate history` | Off (`pitr_enabled=false`) |
 | SQLite WAL lane, `keelstate sqlite-lane` | Off (needs `--enable-sqlite-lane` or `sqlite_lane.enabled=true`) |
@@ -27,7 +27,7 @@ postponed.
 - **R-03 — resolved in v0.1.2.** Ring migration or repair requires explicit `pitr-check` confirmation and matching storage identity and instance lifetime, in either PITR mode.
 - **R-04 — resolved in v0.1.2.** Freeze changes the ring ETag before owner CAS, fencing stale conditional writes; repeated fences and committed return-promotion retries preserve committed history.
 - Lower severity: the string `"false"` in `pitr_enabled` is treated as enabled. Use a JSON boolean.
-- In-place `restore --promote` is refused with exit code 2 unless both `--experimental-promote` and `KEELSTATE_EXPERIMENTAL_PROMOTE=1` are set. That code is experimental and not part of v0.1.1.
+- In-place `restore --promote` is refused with exit code 2 unless both `--experimental-promote` and `KEELSTATE_EXPERIMENTAL_PROMOTE=1` are set. That code is experimental and not supported.
 - History needs the Python package `cryptography>=41`. Without it, the other `keelstate` commands still work.
 - Without pruning, the history index grows: at a 5-minute snapshot cadence, one month is 8,928 entries (6.4 MB); after pruning it is 302 entries (218 KB). Run `scripts/keelstate-pitr-maintenance.py` daily when history is enabled. Keep the prune grace at 3,600 s or more, and do not snapshot from a paused or suspended host.
 

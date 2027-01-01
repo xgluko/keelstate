@@ -1,6 +1,6 @@
 # How Keelstate compares
 
-Keelstate is disaster recovery for the working directories of AI agents: files, SQLite databases and git trees. In production it runs in copy-only replication mode. Agents keep writing to local folders, and the sync daemon in [`fleet/`](../fleet/) copies changed datasets into independent ZeroFS volumes on Cloudflare R2. A standby host can take a dataset over in seconds, with epoch fencing and verification.
+Keelstate is disaster recovery for the working directories of AI agents: files, SQLite databases and git trees. In production it runs in copy-only replication mode. Agents keep writing to local folders, and the sync daemon in [`fleet/`](https://github.com/xgluko/keelstate/tree/main/fleet/) copies changed datasets into independent ZeroFS volumes on Cloudflare R2. A standby host can take a dataset over in seconds, with epoch fencing and verification.
 
 Comparisons use vendor documentation as of December 2026 and our own measurements for Keelstate. Vendor figures are vendor claims.
 

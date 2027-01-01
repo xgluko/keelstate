@@ -14,7 +14,7 @@
 | `7` | Admission refused: mount limit, available-memory floor, or R2 Class A hard limit. | Check current mounts and available memory; inspect `keelstate usage` and the configured admission/budget limits before changing them. |
 | `8` | PITR ring epoch is ahead of `owner.json`. | Run `keelstate promote` to catch up `owner.json` to the fenced ring epoch; PITR snapshots and pruning stay blocked until ownership catches up. |
 | `9` | `pitr-check` timed out. | Check S3 reachability or raise `--timeout` / adjust `--confirm` and `--interval`. |
-| `10` | PITR dataset is not initialized. | Promote the dataset and take an initial snapshot before running `history list`, `restore`, or `pitr-check`. |
+| `10` | `pitr-check`: the PITR dataset is not initialized (it has never been promoted, so neither `owner.json` nor `ring.json` exists). | Run `keelstate promote` to initialize it. `history list` on such a dataset returns an empty list with exit code 0, and `history restore` fails with exit code 2 (`No PITR ring found`). |
 
 S3 HTTP 401/403 is mapped to exit code `3` by the epoch client. Other unexpected S3 responses and network/timeout failures are mapped to `5`; the exact message and HTTP status are printed on stderr.
 
@@ -40,7 +40,7 @@ The coordinator records the mount ID and checks it during cleanup, so a path alo
 
 ## PITR diagnostics
 
-- **`pitr_unavailable` / missing `cryptography`:** Encrypted PITR operations (`pitr.enabled: true`, `history snapshot`, `history restore`) require the Python `cryptography` package and `GRAIL_MASTER_KEY`. Taking over a dataset with PITR **disabled** on a host without `cryptography` still succeeds and safely fences any existing `ring.json`.
+- **`pitr_unavailable` / missing `cryptography`:** Encrypted PITR operations (`"pitr_enabled": true`, `history snapshot`, `history restore`) require the Python `cryptography` package and `GRAIL_MASTER_KEY`. Taking over a dataset with PITR **disabled** on a host without `cryptography` still succeeds and safely fences any existing `ring.json`.
 - **`backend_changed` (`rc=6`):** Local state records the S3 endpoint, bucket, and prefix bound to a dataset so a host cannot silently promote against a different backend. If you intentionally moved a dataset to a new bucket/endpoint (or reused a `host_id` in a test harness), unmount first and run `keelstate pitr-reset-storage --config <config> --dataset <dataset> --json` (or use a fresh `--registry-dir`).
 - **`Destination ... already exists; refusing to overwrite without --promote` (`rc=6`):** `history restore --to <dir>` is restore-to-path only by default and requires `<dir>` not to exist yet so it never overwrites live data. Pass a new target directory path.
 - **`ring_epoch_ahead` (`rc=8`):** A previous handover fenced `ring.json` to a higher epoch than `owner.json`. Run `keelstate promote` on the intended owner to reconcile `owner.json`.
@@ -60,6 +60,6 @@ The SigV4 client signs requests using the machine's current UTC time. If the pro
 
 ## Local S3 testing
 
-`demo/takeover-failback-demo.sh --fast` starts a local `rclone serve s3` server automatically and uses temporary demo credentials, so it needs no cloud account. If rclone is not found, put it on `PATH` or set `RCLONE_BIN=/path/to/rclone`. Use `DEMO_S3_ENDPOINT` and the corresponding demo environment variables only when intentionally targeting an external S3-compatible test bucket; use a dedicated bucket or prefix.
+`demo/takeover-failback-demo.sh --fast` starts a local `rclone serve s3` server automatically and uses temporary demo credentials, so it needs no cloud account. If rclone is not found, put it on `PATH` or set `RCLONE_BIN=/path/to/rclone`. `rclone` is not installed by the installer and is not part of a default Ubuntu install. The Ubuntu 24.04 package is rclone 1.60, which lacks the `serve s3` command the demo uses, so install a current release without sudo: `mkdir -p "$HOME/bin" && curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q -o /tmp/rclone.zip -d /tmp && cp /tmp/rclone-*-linux-amd64/rclone "$HOME/bin/"`. The demo finds `rclone` on `PATH` (the commands above put `$HOME/bin` there) or in `$HOME/.local/bin`; otherwise set `RCLONE_BIN`. Without it the demo exits with code 3 and `rclone not found (needed for the local S3 server)`. Use `DEMO_S3_ENDPOINT` and the corresponding demo environment variables only when intentionally targeting an external S3-compatible test bucket; use a dedicated bucket or prefix.
 
 For a reproducible local run, use a short temp directory (`export TMPDIR=/tmp`) before starting Keelstate. ZeroFS opens Unix-domain sockets under its runtime directory, and a deeply nested temporary path can prevent the socket from being created.

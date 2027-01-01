@@ -55,11 +55,7 @@ cat > keelstate-pitr.json <<'JSON'
   "datasets": [
     {
       "id": "my-agent",
-      "pitr": {
-        "enabled": true,
-        "snapshot_interval_secs": 300,
-        "retention": {"hourly": 24, "daily": 7, "weekly": 4}
-      }
+      "pitr_enabled": true
     }
   ]
 }
@@ -114,7 +110,7 @@ keelstate history prune --config keelstate-pitr.json --dataset my-agent --json
    keelstate promote   --config keelstate.json --dataset <DATASET> --json
    ```
    - On the first `v0.1.2` takeover of a `v0.1.1` dataset, `promote` upgrades the `owner.json` password verifier from legacy HMAC to PBKDF2-HMAC-SHA256 (600,000 iterations, SEC-03) and performs a one-time `GET ring.json` probe to cache `pitr_ring` participation (subsequent `v0.1.2+` handovers incur zero extra S3 requests when PITR is off).
-   - **Legacy PITR datasets:** For each dataset that used PITR on `v0.1.1`, run a one-time `keelstate promote` with `pitr.enabled: true` after upgrading so its `pitr_ring` coordination marker is published in `owner.json`.
+   - **Legacy PITR datasets:** For each dataset that used PITR on `v0.1.1`, run a one-time `keelstate promote` with `"pitr_enabled": true` for that dataset after upgrading so its `pitr_ring` coordination marker is published in `owner.json`.
 
 ## 4. Rolling back from `v0.1.2` to `v0.1.1`
 
