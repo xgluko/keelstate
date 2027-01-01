@@ -32,9 +32,9 @@ def req(method, path, body=b"", extra=None):
     r = urllib.request.Request(endpoint + path, data=body if method in ("PUT", "POST") else None, method=method, headers=headers)
     try:
         with urllib.request.urlopen(r, timeout=20) as resp:
-            return resp.status, resp.headers.get("ETag"), resp.read()
+            return resp.status, resp.headers, resp.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.headers.get("ETag"), e.read()[:300]
+        return e.code, e.headers, e.read()[:300]
 
 def main():
     out = {}
@@ -42,12 +42,15 @@ def main():
     key = f"/{bucket}/cas/probe-{os.getpid()}"
     out["put_if_none_match_star_new"] = req("PUT", key, b"v1", {"If-None-Match": "*"})[0]
     out["put_if_none_match_star_existing"] = req("PUT", key, b"v2", {"If-None-Match": "*"})[0]
-    st, etag, body = req("GET", key)
+    st, headers, body = req("GET", key)
     out["get_after"] = (st, body[:10])
-    etag_clean = (etag or "").strip('"')
+    head_status, head_headers, _ = req("HEAD", key)
+    out["head_matches_get"] = (st == head_status == 200 and len(body) > 0
+                               and head_headers.get("Content-Length") == str(len(body)))
+    etag_clean = (headers.get("ETag") or "").strip('"')
     out["put_if_match_correct_etag"] = req("PUT", key, b"v3", {"If-Match": f'"{etag_clean}"'})[0]
     out["put_if_match_wrong_etag"] = req("PUT", key, b"v4", {"If-Match": '"deadbeef"'})[0]
-    st, etag, body = req("GET", key)
+    st, _, body = req("GET", key)
     out["final_content"] = body[:10]
     # concurrency: N threads race to create the same new key with If-None-Match: *
     for trial in range(3):
