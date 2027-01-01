@@ -229,8 +229,15 @@ def _unpack_blob(blob: bytes, enc_key: Optional[bytes], aad_context: str = "") -
 
 
 def _safe_db_id(db_path: str, db_id: Optional[str] = None) -> str:
-    raw = db_id or os.path.basename(db_path)
-    return re.sub(r"[^a-zA-Z0-9._-]", "_", raw)
+    # Never silently select another database's state file or remote history.
+    raw = os.path.basename(db_path) if db_id is None else db_id
+    if raw in (".", "..") or not re.fullmatch(r"[a-zA-Z0-9._-]+", raw):
+        raise SqliteLaneError(
+            "Use a unique --db-id containing only ASCII letters, digits, dot, underscore or hyphen "
+            "(except '.' and '..'). For legacy backups specify the stored ID explicitly.",
+            exit_code=2, reason="invalid_args",
+        )
+    return raw
 
 
 def _consistent_sqlite_backup(db_path: str, tmp_out: str) -> None:

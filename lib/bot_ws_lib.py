@@ -113,22 +113,39 @@ def normalize_ws_env_suffix(workspace: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", workspace.strip()).upper().strip("_")
 
 
+_VERIFIER_ROUNDS = 600_000
+_VERIFIER_PREFIX = f"v2$pbkdf2-sha256${_VERIFIER_ROUNDS}$"
+
+
+def password_verifier_needs_upgrade(verifier: str) -> bool:
+    """Call only after verifying the password."""
+    return not verifier.startswith(_VERIFIER_PREFIX)
+
+
 def make_password_verifier(dataset_id: str, password: str, salt: Optional[str] = None) -> Tuple[str, str]:
-    """Create salted one-way HMAC-SHA256 verifier for owner.json (0-S3-op password pre-check)."""
+    """Store only the slow verifier, tagged in the existing owner/state field."""
     s = salt or os.urandom(16).hex()
-    ver = hmac.new(
-        s.encode("utf-8"),
-        f"grail-pw-verify-v1:{dataset_id}:{password}".encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    return s, ver
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode(), f"grail-pw-verify-v2:{dataset_id}:{s}".encode(), _VERIFIER_ROUNDS,
+    )
+    return s, _VERIFIER_PREFIX + digest.hex()
 
 
 def verify_password_verifier(dataset_id: str, password: str, salt: str, expected_verifier: str) -> bool:
-    if not salt or not expected_verifier:
+    if not isinstance(salt, str) or not salt or not isinstance(expected_verifier, str):
         return False
-    _, actual = make_password_verifier(dataset_id, password, salt=salt)
-    return hmac.compare_digest(actual, str(expected_verifier))
+    if expected_verifier.startswith(_VERIFIER_PREFIX):
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_verifier[len(_VERIFIER_PREFIX):]):
+            return False
+        _, actual = make_password_verifier(dataset_id, password, salt=salt)
+    elif re.fullmatch(r"[0-9a-f]{64}", expected_verifier):
+        # Legacy owner.json and local state, replaced after a successful mount.
+        actual = hmac.new(
+            salt.encode(), f"grail-pw-verify-v1:{dataset_id}:{password}".encode(), hashlib.sha256,
+        ).hexdigest()
+    else:
+        return False
+    return hmac.compare_digest(actual, expected_verifier)
 
 
 def derive_volume_password(master_key: str, dataset_id: str) -> str:
@@ -1009,6 +1026,19 @@ def fsync_tree(root: str) -> None:
             pass
 
 
+def _walk_overlay(root: str) -> Iterator[Tuple[str, List[str]]]:
+    """Visit directory links as leaf entries even when their targets exist."""
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        directories = []
+        for name in dirnames:
+            if os.path.islink(os.path.join(dirpath, name)):
+                filenames.append(name)
+            else:
+                directories.append(name)
+        dirnames[:] = directories
+        yield dirpath, filenames
+
+
 def export_overlay_upper(upper_dir: str, dest_delta_dir: str) -> Dict[str, Any]:
     """Serialize OverlayFS upperdir (files, symlinks, 0:0 whiteouts, opaque dirs) into a portable ZeroFS dir."""
     files_dir = os.path.join(dest_delta_dir, "files")
@@ -1021,7 +1051,7 @@ def export_overlay_upper(upper_dir: str, dest_delta_dir: str) -> Dict[str, Any]:
     exported_files: List[str] = []
     file_modes: Dict[str, int] = {}
 
-    for dirpath, dirnames, filenames in os.walk(upper_dir, followlinks=False):
+    for dirpath, filenames in _walk_overlay(upper_dir):
         rel_dir = os.path.relpath(dirpath, upper_dir)
         try:
             val = os.getxattr(dirpath, b"trusted.overlay.opaque")
@@ -1075,7 +1105,7 @@ def restore_overlay_upper(src_delta_dir: str, upper_dir: str, use_sudo: bool = T
 
     files_dir = os.path.join(src_delta_dir, "files")
     if os.path.exists(files_dir):
-        for dirpath, _, filenames in os.walk(files_dir, followlinks=False):
+        for dirpath, filenames in _walk_overlay(files_dir):
             rel_dir = os.path.relpath(dirpath, files_dir)
             if rel_dir != ".":
                 os.makedirs(os.path.join(upper_dir, rel_dir), exist_ok=True)

@@ -7,6 +7,11 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 ### Added
 - Experimental plan for v0.1.2: real ZFS on a ZeroFS NBD export backed by S3. Proof-of-concept results and limitations are in `docs/experimental/zfs-over-nbd.md`; the prototype script is `experiments/zfs_nbd_poc.sh`. Not supported and off by default.
 
+### Fixed
+- SQLite lane commands reject IDs that would silently share backup history and local state after character replacement. Use `--db-id` to select a legacy stored ID explicitly (SQL-02).
+- Branch export and restore preserve directory symlinks without following them (CLI-01).
+- New password verifiers use salted PBKDF2-HMAC-SHA256 with 600,000 iterations. Existing HMAC verifiers remain readable (SEC-03).
+
 ## [0.1.1] - 2027-01-01
 
 ### Added
