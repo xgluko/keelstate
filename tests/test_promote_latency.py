@@ -21,19 +21,62 @@ ws = ctl.lib
 
 
 class PromoteTests(unittest.TestCase):
-    def session(self):
+    def cold_session(self):
         tmp = tempfile.TemporaryDirectory(dir="/dev/shm")
         self.addCleanup(tmp.cleanup)
         self.cfg.update(runtime_dir=tmp.name, password="correct-password")
         salt, verifier = ws.make_password_verifier("ds", self.cfg["password"])
         owner = dict(epoch=1, pw_salt=salt, pw_verifier=verifier)
         self.store.get_owner.return_value = owner, "initial"
+        return owner, Path(tmp.name) / ".pw_session_key", Path(tmp.name) / "workspaces/ds/pw_session.json"
+
+    def session(self):
+        owner, key, proof = self.cold_session()
         with mock.patch.object(ctl, "_mount_internal", return_value={}):
             self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {}), 0)
         self.store.promote_epoch.assert_called_once_with(
             "ds", "a", expect_epoch=None, initial_owner=(owner, "initial"))
         self.store.reset_mock()
-        return owner, Path(tmp.name) / ".pw_session_key", Path(tmp.name) / "workspaces/ds/pw_session.json"
+        return owner, key, proof
+
+    def preflight_session(self):
+        _, _, proof = self.cold_session()
+        self.cfg.update(access_key="ak", secret_key="sk", s3_endpoint="https://example.test",
+                        bucket="test", prefix="", budget=dict(class_a_warn=10, class_a_hard_limit=20))
+        self.store.client.check_bucket_access.return_value = True
+        sudo = mock.patch.object(ctl, "_sudo_nopass_available", return_value=False)
+        sudo.start()
+        self.addCleanup(sudo.stop)
+        return proof
+
+    def test_preflight_warms_session_for_cold_promote(self):
+        proof = self.preflight_session()
+        self.assertEqual(ctl.cmd_preflight(self.args, self.cfg, {}), 0)
+        self.assertTrue(proof.is_file())
+        self.args.expect_epoch = ctl._emit.call_args.args[0]["r2_epoch"]
+        with mock.patch.object(ws.hashlib, "pbkdf2_hmac", side_effect=AssertionError), \
+                mock.patch.object(ws, "verify_zerofs_password_ro", side_effect=AssertionError), \
+                mock.patch.object(ctl, "_mount_internal", return_value={}):
+            self.assertEqual(ctl.cmd_preflight(self.args, self.cfg, {}), 0)
+            self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {}), 0)
+
+    def test_preflight_wrong_password_does_not_write_proof(self):
+        proof = self.preflight_session()
+        self.cfg["password"] = "wrong-password"
+        self.assertEqual(ctl.cmd_preflight(self.args, self.cfg, {}), 3)
+        payload = ctl._emit.call_args.args[0]
+        self.assertFalse(payload["secrets_ok"])
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["r2_ok"])
+        self.assertFalse(proof.exists())
+
+    def test_preflight_leaves_missing_and_legacy_verifiers_to_promote(self):
+        proof = self.preflight_session()
+        for owner in (dict(epoch=1), dict(epoch=1, pw_salt="salt", pw_verifier="legacy")):
+            self.store.get_owner.return_value = owner, "initial"
+            with self.subTest(owner=owner), mock.patch.object(ws, "verify_password_verifier", side_effect=AssertionError):
+                self.assertEqual(ctl.cmd_preflight(self.args, self.cfg, {}), 0)
+                self.assertFalse(proof.exists())
 
     def test_session_hit_uses_remote_and_skips_derivation(self):
         owner, key, proof = self.session()
