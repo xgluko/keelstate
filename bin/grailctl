@@ -4476,6 +4476,8 @@ def _run_history(args, cfg):
         raise GrailError(str(e), exit_code=5, reason="promote_outcome_unknown") from e
     except pitr_lib.PitrError as e:
         raise GrailError(str(e), exit_code=6, reason="pitr_error") from e
+    except pitr_lib.PitrUnavailableError as e:
+        raise GrailError(str(e), exit_code=3, reason="pitr_unavailable") from e
 
     _emit({"ok": True, "action": f"history.{action}", "dataset": dataset_id, **res}, cfg)
     return 0

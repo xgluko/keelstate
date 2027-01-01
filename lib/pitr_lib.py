@@ -31,8 +31,17 @@ import xml.etree.ElementTree as ET
 import zlib
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
+class PitrUnavailableError(RuntimeError):
+    """The optional `cryptography` package needed for pack encryption is missing."""
+
+
 def _get_aesgcm():
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as e:
+        raise PitrUnavailableError(
+            f"PITR library unavailable (install cryptography>=41): {e}"
+        ) from e
     return AESGCM
 
 # ---------------- Constants & Exceptions ----------------
@@ -217,8 +226,9 @@ def _decrypt_blob(key: bytes, blob: bytes, aad: bytes) -> bytes:
     if len(blob) < NONCE_SIZE + 16:
         raise VerificationError("Encrypted blob truncated")
     nonce, ct = blob[:NONCE_SIZE], blob[NONCE_SIZE:]
+    aesgcm = _get_aesgcm()
     try:
-        return _get_aesgcm()(key).decrypt(nonce, ct, aad)
+        return aesgcm(key).decrypt(nonce, ct, aad)
     except Exception as e:
         raise VerificationError(f"AES-256-GCM authentication failed: {e}") from e
 
