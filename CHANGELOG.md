@@ -4,6 +4,15 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Changed
+- `promote` reports a missing S3 bucket found by the read-only ZeroFS check as `bucket_missing` with exit code `3` (previously `ro_password_check_failed`, exit `5`), without printing the raw log XML.
+- `pitr-check` returns exit code `2` when unknown or missing datasets are the only errors (apart from uninitialized datasets), matching the nested result.
+- `status` warns on stderr when S3/R2 state is unavailable and adds `--fail-on-remote-error` for a nonzero exit code. Default exit codes are unchanged.
+- The CLI warns on stderr about ignored `pitr` configuration and misplaced top-level `pitr_enabled` settings.
+- Restoring with an incorrect master key, and automatic snapshots that fail because `cryptography` is missing, now produce actionable diagnostics.
+- Documentation and CLI messages now consistently specify `cryptography>=51.0.1`, matching `requirements.txt` and `pyproject.toml`.
+
+
 ## [0.1.2] - 2027-01-01
 
 ### Upgrade & Rollback Notes

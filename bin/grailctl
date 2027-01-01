@@ -130,6 +130,45 @@ def _json_config_object(pairs):
     return obj
 
 
+_config_warnings: Dict[str, None] = {}
+_emitted_config_warnings = set()
+
+
+def _collect_pitr_config_warnings(raw: Dict[str, Any]) -> None:
+    """Queue warnings for commonly mistaken PITR settings; never print config values."""
+    if "pitr" in raw or "pitr_enabled" in raw:
+        for key in ("pitr", "pitr_enabled"):
+            if key in raw:
+                _config_warnings[
+                    f"[grailctl] WARN config: top-level {key!r} is ignored; "
+                    'set "pitr_enabled": true or false inside each dataset'
+                ] = None
+    datasets = raw.get("datasets")
+    if isinstance(datasets, dict):
+        for dsid, d in datasets.items():
+            if "pitr" in d:
+                _queue_dataset_pitr_warning(dsid)
+    elif isinstance(datasets, list):
+        for d in datasets:
+            if "pitr" in d:
+                _queue_dataset_pitr_warning(d.get("id"))
+
+
+def _queue_dataset_pitr_warning(dsid) -> None:
+    _config_warnings[
+        f"[grailctl] WARN config: dataset {dsid!r} key 'pitr' is ignored; "
+        'use "pitr_enabled": true or false inside this dataset'
+    ] = None
+
+
+def _emit_config_warnings(cfg: Optional[Dict[str, Any]]) -> None:
+    for warning in _config_warnings:
+        if warning not in _emitted_config_warnings:
+            print(lib.redact_secrets(warning, cfg), file=sys.stderr)
+            _emitted_config_warnings.add(warning)
+    _config_warnings.clear()
+
+
 def _load_raw_config(config_path: Optional[str]) -> Dict[str, Any]:
     cpath = config_path or os.environ.get("GRAIL_CONFIG")
     if not cpath:
@@ -149,6 +188,7 @@ def _load_raw_config(config_path: Optional[str]) -> Dict[str, Any]:
     if not isinstance(loaded, dict):
         raise GrailError(f"Config '{cpath}' must be an object", exit_code=2, reason="invalid_config")
     _validate_dataset_inventory(loaded, cpath)
+    _collect_pitr_config_warnings(loaded)
     return loaded
 
 
@@ -1663,6 +1703,8 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 )
             except lib.InvalidPasswordError as e:
                 raise GrailError(str(e), exit_code=3, reason="invalid_password") from e
+            except lib.ROBucketMissingError as e:
+                raise GrailError(str(e), exit_code=3, reason="bucket_missing") from e
             except lib.ROPasswordCheckError as e:
                 raise GrailError(str(e), exit_code=5, reason="ro_password_check_failed") from e
 
@@ -2159,6 +2201,7 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     r2_generation = None
     r2_ok = False
     r2_err = None
+    r2_exit_code = 3
     if cfg["s3_endpoint"] and cfg["bucket"] and cfg["access_key"] and cfg["secret_key"]:
         try:
             with r2_usage.batch_ledger(cfg["registry_dir"]):
@@ -2171,6 +2214,7 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 r2_generation = rec.get("generation")
         except s3_epoch.S3EpochError as e:
             r2_err = str(e)
+            r2_exit_code = e.exit_code
 
     actual_mnt = st.get("mnt", "")
     srv_alive = lib.pid_matches(st.get("srv_pid"), st.get("srv_starttime"))
@@ -2242,6 +2286,7 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     }
     if r2_err:
         payload["r2_error"] = r2_err
+    rc = 0
     if _is_pitr_enabled(ds):
         health = _check_pitr_epochs(cfg, dataset_id)
         payload["pitr_health"] = health
@@ -2256,11 +2301,21 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             payload["reason"] = health["reason"]
             payload["message"] = health["message"]
             payload["exit_code"] = health["exit_code"]
-            _emit(payload, cfg)
-            return int(health["exit_code"])
+            rc = int(health["exit_code"])
+    if not r2_ok:
+        if r2_err:
+            detail = "S3/R2 state is unavailable; see r2_error in the JSON output and check endpoint, bucket, and credentials"
+        else:
+            detail = "S3/R2 state is unavailable because the endpoint, bucket, or credentials are not configured"
+        print(f"[grailctl] WARN status dataset={dataset_id}: {detail}; local status is still reported", file=sys.stderr)
+        if getattr(args, "fail_on_remote_error", False):
+            # Keep an existing PITR failure code consistent with its reported reason.
+            if rc == 0:
+                rc = r2_exit_code
+            payload["ok"] = False
+            payload["exit_code"] = rc
     _emit(payload, cfg)
-    return 0
-
+    return rc
 
 
 def _same_flush_instance(spath, original, generation, cfg):
@@ -2491,8 +2546,23 @@ def cmd_flush(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                             _merge_flush_state(spath, _flush_base, updated)
                 pitr_result = {"ok": True, **snap_res}
             except Exception as exc:
-                print(f"[grailctl] WARN pitr_post_sync_failed dataset={dataset_id}: {lib.redact_secrets(str(exc), cfg)}", file=sys.stderr)
-                pitr_result = {"ok": False, "error": str(exc)}
+                unavailable = (
+                    (pitr_lib is not None and isinstance(exc, pitr_lib.PitrUnavailableError))
+                    or (isinstance(exc, GrailError) and exc.reason == "pitr_unavailable")
+                )
+                if unavailable:
+                    message = (
+                        "PITR snapshot was not created because the Python cryptography package is unavailable "
+                        "(install cryptography>=51.0.1). The data flush succeeded. "
+                        "Install or repair cryptography in the Python environment used by Keelstate, "
+                        "then run history snapshot"
+                    )
+                    print(f"[grailctl] WARN pitr_post_sync_failed dataset={dataset_id} reason=pitr_unavailable: {message}",
+                          file=sys.stderr)
+                    pitr_result = {"ok": False, "reason": "pitr_unavailable", "exit_code": 3, "error": message}
+                else:
+                    print(f"[grailctl] WARN pitr_post_sync_failed dataset={dataset_id}: {lib.redact_secrets(str(exc), cfg)}", file=sys.stderr)
+                    pitr_result = {"ok": False, "error": str(exc)}
 
     out_payload: Dict[str, Any] = {
         "ok": True,
@@ -3198,6 +3268,12 @@ def cmd_pitr_check(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
     rc = _pitr_health_rc(results)
     alerts = [h for h in results if h.get("alert")]
+    # Unknown datasets are configuration errors. Retain the generic failure code
+    # when other, different PITR failures are also present.
+    if any(h.get("reason") in ("dataset_unknown", "dataset_missing") for h in alerts) and all(
+        h.get("reason") in ("dataset_unknown", "dataset_missing", "not_initialized") for h in alerts
+    ):
+        rc = 2
     transient = [h for h in results if h.get("transient_mismatch")]
     if alerts:
         message = "; ".join(h["message"] for h in alerts)
@@ -4368,7 +4444,7 @@ def _refuse_unmounted_snapshot_source(cfg: Dict[str, Any], dataset_id: str, sour
 def _make_pitr_store(cfg: Dict[str, Any], dataset_id: str, check_epoch: bool = True, *, allow_ring_repair=False):
     if not _pitr_available():
         raise GrailError(
-            f"PITR library unavailable (install cryptography>=41): {_PITR_IMPORT_ERR}",
+            f"PITR library unavailable (install cryptography>=51.0.1): {_PITR_IMPORT_ERR}",
             exit_code=3,
             reason="pitr_unavailable",
         )
@@ -4673,7 +4749,10 @@ def build_parser(command: Optional[str] = None) -> "argparse.ArgumentParser":
     if command == "promote":
         return p
 
-    add_common(sub.add_parser("status", help="Show S3 authoritative owner/epoch, local mount, and R2 usage"))
+    sp_st = sub.add_parser("status", help="Show S3 authoritative owner/epoch, local mount, and R2 usage")
+    add_common(sp_st)
+    sp_st.add_argument("--fail-on-remote-error", action="store_true",
+                       help="Still print status JSON, but exit nonzero if S3/R2 state is unavailable")
 
     if command == "status":
         return p
@@ -4818,6 +4897,8 @@ def _fast_parse(argv):
         values.update(expect_epoch=None, reuse_if_owner=False, profile=None, cost_tuning=False,
                       fencing_poll_secs=None, lease_ttl_secs=None, takeover_hook=None,
                       takeover_hook_timeout_secs=None)
+    elif cmd == "status":
+        values.update(fail_on_remote_error=False)
     elif cmd == "flush":
         values.update(epoch=None, skip_owner_update=False, pitr_source=None, pitr_tier=None,
                       pitr_full=False, pitr_force=False, pitr_interval_secs=None)
@@ -4939,6 +5020,8 @@ def _main_dispatch() -> int:
     try:
         cfg, ds = _resolve_config(args)
         _maybe_reexec_via_pp(args, cfg, ds)
+        if _config_warnings:
+            _emit_config_warnings(cfg)
         # SEC-01: reject unsafe dataset identifiers before any command builds local or S3 paths.
         if getattr(args, "dataset", None) is not None:
             _validate_dataset_id(args.dataset)
