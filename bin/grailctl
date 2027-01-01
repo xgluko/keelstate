@@ -1391,8 +1391,12 @@ def _prepare_promote(cfg, dataset_id, guard_mode, owner):
             failures.append(exc)
 
     if not verified and lib.is_v2_password_verifier(verifier):
-        worker = threading.Thread(target=verify)
-        worker.start()
+        try:
+            worker = threading.Thread(target=verify)
+            worker.start()
+        except RuntimeError:
+            # Thread limits must not fail promote; verify synchronously below.
+            worker = None
     try:
         _check_admission_and_budget(cfg, dataset_id)
         paths = _mount_paths(cfg, dataset_id, guard_mode)
@@ -1401,6 +1405,8 @@ def _prepare_promote(cfg, dataset_id, guard_mode, owner):
             worker.join()
     if failures:
         raise failures[0]
+    if worker is None and not verified and lib.is_v2_password_verifier(verifier):
+        verified = lib.verify_password_verifier(dataset_id, password, salt, verifier)
     return verified, paths
 
 
