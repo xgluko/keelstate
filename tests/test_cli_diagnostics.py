@@ -205,7 +205,7 @@ class CLI(unittest.TestCase):
                 rc, data, err = self.run_cli("pitr-check", dataset=None)
                 self.assertEqual(rc, 0, (data, err))
                 self.assertEqual(err.count("WARN config"), 2, err)
-                self.assertNotIn(marker, err)
+                self.assertNotIn(marker, json.dumps(data) + err)
                 self.assertIn("pitr_enabled", err)
                 self.assertEqual(data["datasets"][0]["skipped"], "pitr_off")
 
