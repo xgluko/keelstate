@@ -27,7 +27,7 @@ class PromoteTests(unittest.TestCase):
             ("wrong-password", local, False),
             ("correct-password", dict(local, pw_verifier="legacy"), False),
             ("correct-password", dict(local, pw_verifier="é"), False),
-            ("correct-password", dict(local, pw_salt="different"), None),
+            ("correct-password", dict(local, pw_salt="different"), False),
             ("correct-password", None, None),
         ]:
             with self.subTest(remote=remote, password=password):
@@ -50,7 +50,42 @@ class PromoteTests(unittest.TestCase):
 
         store = mock.Mock(get_owner=get_owner)
         with mock.patch.object(ws, "make_password_verifier", derive):
-            self.assertTrue(ctl._read_promote_owner(store, "ds", "password", {"pw_salt": "a" * 32, "pw_verifier": expected})[1])
+            self.assertTrue(ctl._read_promote_owner(store, "ds", "password", {"pw_salt": "a" * 32})[1])
+
+    def test_changed_salt_restarts_before_stale_worker_joins(self):
+        old, new = "a" * 32, "b" * 32
+        expected = ws._VERIFIER_PREFIX + "c" * 64
+        owner = dict(pw_salt=new, pw_verifier=expected)
+        store = mock.Mock()
+        store.get_owner.return_value = owner, "etag"
+        restarted, finished = threading.Event(), threading.Event()
+
+        def derive(dataset, password, salt):
+            if salt == old:
+                if restarted.wait(2):
+                    finished.set()
+                return old, "discarded"
+            self.assertEqual(salt, new)
+            restarted.set()
+            return new, expected
+
+        with mock.patch.object(ws, "make_password_verifier", derive):
+            result = ctl._read_promote_owner(store, "ds", "password", {"pw_salt": old})
+        self.assertEqual(result, (owner, True))
+        self.assertTrue(finished.is_set())
+
+    def test_worker_failure_cannot_authorize(self):
+        owner = dict(pw_salt="a" * 32, pw_verifier=ws._VERIFIER_PREFIX + "b" * 64)
+        self.store.get_owner.return_value = owner, "etag"
+        with mock.patch.object(ws, "make_password_verifier", side_effect=RuntimeError("failed")):
+            self.assertEqual(ctl._read_promote_owner(self.store, "ds", "password", owner), (owner, None))
+
+    def test_lifecycle_parser_matches_full_parser(self):
+        full = ctl.build_parser()
+        for cmd, options in (("promote", ["--expect-epoch", "2", "--reuse-if-owner"]),
+                             ("status", []), ("flush", ["--pitr-force"]), ("unmount", ["--epoch", "4"])):
+            argv = [cmd, "--dataset", "ds", "--json", *options]
+            self.assertEqual(ctl.build_parser(cmd).parse_args(argv), full.parse_args(argv))
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

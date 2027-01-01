@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -983,6 +984,10 @@ def _mount_internal(
         lib.write_json_atomic(spath, cur_st)
 
     zerofs_extra_env = _build_zerofs_cost_env(cfg, store)
+    # Stock Linux ZeroFS uses prefixed jemalloc. Return idle pages from
+    # startup and short write bursts sooner, respecting operator settings.
+    if sys.platform == "linux" and "_RJEM_MALLOC_CONF" not in os.environ:
+        zerofs_extra_env["_RJEM_MALLOC_CONF"] = "dirty_decay_ms:100"
     try:
         srv_pid, mnt_pid = lib.start_zerofs_pair(
             zerofs_bin=cfg["zerofs_bin"],
@@ -1145,6 +1150,10 @@ def _mount_internal(
         "budget_per_volume_limit": bud.get("per_volume_class_a_hard_limit"),
         "started_at": lib.now_iso(),
     }
+    # Preserve only the public salt hint on subsequent mounts. The owner GET
+    # above is authoritative. Never record a local password-check result.
+    if store is not None and not used_ro_pw_check and lib.is_v2_password_verifier(cur_post.get("pw_verifier")):
+        state["pw_salt"] = cur_post.get("pw_salt")
     lib.write_json_atomic(spath, state)
 
     _srv_head = ""
@@ -1350,21 +1359,38 @@ def _read_promote_owner(
     or authorize against the local record. None means verify normally.
     """
     salt = (local or {}).get("pw_salt")
-    if (not isinstance(salt, str) or len(salt) != 32 or not salt.isascii()
-            or not lib.is_v2_password_verifier(local.get("pw_verifier"))):
+    if not isinstance(salt, str) or len(salt) != 32 or not salt.isascii():
         return store.get_owner(dataset_id)[0], None
 
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(lib.make_password_verifier, dataset_id, password, salt)
+    # Keep the common returning-host path free of the executor/logging
+    # imports. A failed speculative computation cannot authorize a promote.
+    derived = None
+
+    def derive() -> None:
+        nonlocal derived
+        try:
+            _, derived = lib.make_password_verifier(dataset_id, password, salt)
+        except Exception:
+            pass  # Retry synchronously against the authoritative record.
+
+    worker = threading.Thread(target=derive)
+    worker.start()
+    try:
         owner, _ = store.get_owner(dataset_id)
-        if not owner or owner.get("pw_salt") != salt:
+        if not owner:
             return owner, None
         expected = owner.get("pw_verifier")
         if not lib.is_v2_password_verifier(expected):
             return owner, False
-        _, actual = pending.result()
-        return owner, hmac.compare_digest(actual, expected)
+        if owner.get("pw_salt") != salt:
+            # A changed salt invalidates the hint. Start over immediately,
+            # without serializing two full derivations on the caller.
+            return owner, lib.verify_password_verifier(
+                dataset_id, password, owner.get("pw_salt"), expected,
+            )
+    finally:
+        worker.join()
+    return owner, hmac.compare_digest(derived, expected) if derived is not None else None
 
 
 def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
@@ -3217,7 +3243,8 @@ def cmd_provision_password(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int
 
 # ---------------- Parser ----------------
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(command: Optional[str] = None) -> argparse.ArgumentParser:
+    """Stop after the selected lifecycle command. Help and unknown commands get the full CLI."""
     p = argparse.ArgumentParser(prog="grailctl", description="Keelstate coordinator contract CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -3250,7 +3277,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pr.add_argument("--takeover-hook", default=None, help="Optional command/script run on OLD host when fenced (off by default)")
     sp_pr.add_argument("--takeover-hook-timeout-secs", type=float, default=None, help="Timeout in seconds for takeover hook (default 15.0)")
 
+    if command == "promote":
+        return p
+
     add_common(sub.add_parser("status", help="Show S3 authoritative owner/epoch, local mount, and R2 usage"))
+
+    if command == "status":
+        return p
 
     sp_fl = sub.add_parser("flush", help="Durability barrier to S3 and confirm generation")
     add_common(sp_fl)
@@ -3262,9 +3295,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_fl.add_argument("--pitr-force", action="store_true", help="Bypass PITR zero-delta and cadence suppression")
     sp_fl.add_argument("--pitr-interval-secs", type=int, default=None, help="Minimum seconds between PITR snapshots (cadence gate)")
 
+    if command == "flush":
+        return p
+
     sp_un = sub.add_parser("unmount", help="Idempotently unmount matching local mount")
     add_common(sp_un)
     sp_un.add_argument("--epoch", type=int, default=None)
+
+    if command == "unmount":
+        return p
 
     sp_rc = sub.add_parser("reconcile", help="Reconcile local registry after restart/VM replacement")
     add_common(sp_rc, require_dataset=False)
@@ -3364,7 +3403,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    parser = build_parser()
+    parser = build_parser(sys.argv[1] if len(sys.argv) > 1 else None)
     try:
         args = parser.parse_args()
     except SystemExit as e:
