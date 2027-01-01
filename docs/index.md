@@ -21,12 +21,18 @@ Keelstate keeps AI agent workspaces — files, SQLite databases, and git trees �
 ```bash
 git clone https://github.com/xgluko/keelstate.git
 cd keelstate
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+export TMPDIR=/tmp
 ./scripts/install-keelstate.sh
 ./demo/takeover-failback-demo.sh --fast
 ```
 
+The local demo needs Linux x86-64, `/dev/fuse`, `fusermount3`, Python 3.11+ and `rclone` (on `PATH`, in `$HOME/bin`, or set `RCLONE_BIN`). `TMPDIR=/tmp` avoids overlong ZeroFS Unix-socket paths on hosts with deeply nested temp directories. See the full [Quick start](quickstart.md) for a real bucket and [Troubleshooting](troubleshooting.md) for common failures.
+
 ## Documentation Map
 
+- **[Quick start](quickstart.md)** — Verified local takeover demo and real S3 setup.
+- **[Troubleshooting](troubleshooting.md)** — CLI exit codes, installer, FUSE, S3 and mount issues.
 - **[Architecture](architecture.md)** — Components, S3 epoch fencing protocol, encryption, and ZeroFS/SlateDB layout.
 - **[Fleet Mode](fleet-mode.md)** — Running copy-only replication across dozens of agent workspaces with budget guards.
 - **[Failover Runbook](failover-runbook.md)** — Step-by-step standby takeover, verification, and failback procedures.

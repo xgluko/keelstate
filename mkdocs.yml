@@ -64,6 +64,7 @@ validation:
 
 nav:
   - Home: index.md
+  - Quick start: quickstart.md
   - Architecture: architecture.md
   - Roadmap: roadmap.md
   - Operations:
@@ -76,6 +77,7 @@ nav:
       - How we built Keelstate: blog/how-we-built-keelstate.md
   - Reference:
       - Known Issues: known-issues.md
+      - Troubleshooting: troubleshooting.md
   - Experimental:
       - ZFS over ZeroFS NBD: experimental/zfs-over-nbd.md
       - ZFS crash recovery and replication: experimental/zfs-replication.md

@@ -1,0 +1,50 @@
+# Quick start
+
+## Local takeover demo
+
+The demo exercises promotion, writes, takeover, stale-writer fencing and failback against a temporary local S3-compatible server. It does not need cloud credentials.
+
+Requirements: Linux x86-64, Python 3.11+, `/dev/fuse`, `fusermount3`, and `rclone` with `serve s3` support. Have `rclone` on `PATH` or in `$HOME/bin`; alternatively set `RCLONE_BIN` to its path. A short temporary path is needed because ZeroFS uses Unix-domain sockets.
+
+```bash
+git clone https://github.com/xgluko/keelstate.git
+cd keelstate
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+export TMPDIR=/tmp
+scripts/install-keelstate.sh
+demo/takeover-failback-demo.sh --fast
+```
+
+The installer verifies the pinned ZeroFS 2.3.7 binary. The demo starts `rclone serve s3` on a local port, uses demo-only credentials, and prints `DEMO PASS` when failback preserves the data and the old writer is fenced. For rclone outside the listed paths, use `RCLONE_BIN=/path/to/rclone`.
+
+## Use an S3-compatible bucket
+
+Requirements: Linux x86-64, Python 3.11+, `/dev/fuse`, `fusermount3`, and an S3-compatible bucket that supports conditional writes (`If-Match` and `If-None-Match`).
+
+```bash
+git clone https://github.com/xgluko/keelstate.git
+cd keelstate
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+export TMPDIR=/tmp
+scripts/install-keelstate.sh
+
+export GRAIL_R2_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+export GRAIL_R2_BUCKET="<BUCKET>"
+export AWS_ACCESS_KEY_ID="<ACCESS_KEY_ID>"
+export AWS_SECRET_ACCESS_KEY="<SECRET_ACCESS_KEY>"
+export ZEROFS_PASSWORD="<DATASET_ENCRYPTION_PASSWORD>"
+
+cat > keelstate.json <<'JSON'
+{"schema_version": 1, "host_id": "host-a", "r2": {"prefix": "keelstate/v1", "region": "auto"}}
+JSON
+
+keelstate preflight --config keelstate.json --dataset my-agent --json
+keelstate promote --config keelstate.json --dataset my-agent --json
+# Read and write files under the data_path returned by promote.
+keelstate flush --config keelstate.json --dataset my-agent --json
+keelstate unmount --config keelstate.json --dataset my-agent --json
+```
+
+The encryption password must be at least 8 characters and must not contain `$`. Credentials are read from the environment; optional `pass://` password references are supported through `--env-file`. Keep the bucket name, endpoint and credentials consistent with the access policy for the bucket.
+
+See [Troubleshooting](troubleshooting.md) for exit codes and common setup failures.
