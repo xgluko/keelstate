@@ -49,6 +49,45 @@ To reproduce on an isolated disposable pool, run `python3 experiments/zfs_slog_l
 
 ## Replication decision
 
+## Round 2 control and SLOG findings (2027-01-01)
+
+The kernel-NBD interruption campaign used Ubuntu 24.04, kernel 6.8.0-155,
+OpenZFS 2.2.2 and the same mid-write cut. The partial trace was extended
+with a plain local-file nbdkit export:
+
+| Case | Repeats in evidence | Pool suspended/I/O fault | Permanent ZFS data/metadata errors after reconnect and clear |
+|---|---:|---:|---:|
+| Plain local-file nbdkit | 5 accumulated trials | 5/5 | I/O suspension and permanent live/metadata errors; 1 direct trial reported 8 data errors |
+| ZeroFS `sync_writes=true` | 1 R2 trace | 1/1 | 1/1 permanent `<metadata>` class errors in the prior recovery trace |
+| ZeroFS default with FUA | 2 accumulated traces | 2/2 | pool suspended; no successful acked-write readback in those traces |
+
+The plain-file control does not prove which layer lies. It proves that a
+kernel-NBD disconnect with a wait-mode ZFS pool can suspend and permanently
+record I/O/data errors even when the backend is a normal local file. Restart
+storage before reconnecting, then clear is the only usable recovery order;
+the operation is not a clean rerun of the interrupted write. Export/import
+does not add durability and must not be used as a consistency claim.
+
+SLOG measurements were 200 x 4 KiB write+fsync operations where available:
+
+| SLOG configuration | p50 ms | p95 ms | Disconnect behavior |
+|---|---:|---:|---|
+| DRBD 8.4 protocol C + `on-no-data-accessible=suspend-io` | 2.209 ms (connected repeat) | 2.489 ms | after peer loss, state was `WFConnection`/`Outdated`, local I/O stalled; suspend-io prevents hidden local-only ACKs |
+| Plain mirror, peer online | 8.308 ms (50-sample repeat) | 11.545 ms | peer loss not preconditioned: fsync must be prohibited or fenced |
+| Plain mirror, peer OFFLINE | 1.169 ms (50-sample repeat) | 1.470 ms | 50/50 fsync calls returned while both block counters remained unchanged, demonstrating the degraded ACK gap |
+| NVMe/TCP leaf | not claimed | not claimed | no durable peer-fencing prototype was completed in this round |
+
+The recommendation for experimental mode is epoch-fenced protocol C DRBD
+only as a transport below the SLOG, with `suspend-io`, external fencing and
+no Solo/fallback ACK. DRBD alone cannot certify a peer is durable after every
+partition; it is therefore insufficient for RPO=0 unless the local and remote
+write contract is independently fenced and the epoch authority is part of
+promotion. For a replacement, an epoch-fenced synchronous peer WAL is the
+safer design. It has peer RTT plus stable append as the critical path, RPO=0
+only for ACKed prefixes, and RTO dominated by fencing, tail verification and
+ZIL replay. Incremental send/receive can remain the low-complexity recovery
+copy, but it does not close the live-SLOG ACK gap.
+
 A SLOG contains ZIL records for synchronous operations awaiting txg commit. It does not replicate the main vdev or protect already retired records. Takeover requires the **same** durable data pool and an up-to-date log, fencing before import and successful ZIL replay. Never force import with a missing log to claim zero loss. RPO below refers to acknowledged synchronous operations under one host loss. RTO components are estimates, not measured guarantees.
 
 | Approach | Critical path and RPO | Recovery and operational cost |
