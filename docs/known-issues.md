@@ -28,7 +28,7 @@ postponed.
 - **R-04 — resolved in v0.1.2.** Freeze changes the ring ETag before owner CAS, fencing stale conditional writes; repeated fences and committed return-promotion retries preserve committed history.
 - Lower severity: the string `"false"` in `pitr_enabled` is treated as enabled. Use a JSON boolean.
 - In-place `restore --promote` is refused with exit code 2 unless both `--experimental-promote` and `KEELSTATE_EXPERIMENTAL_PROMOTE=1` are set. That code is experimental and not supported.
-- History needs the Python package `cryptography>=41`. Without it, the other `keelstate` commands still work.
+- History needs the Python package `cryptography>=51.0.1`. Without it, the other `keelstate` commands still work.
 - Without pruning, the history index grows: at a 5-minute snapshot cadence, one month is 8,928 entries (6.4 MB); after pruning it is 302 entries (218 KB). Run `scripts/keelstate-pitr-maintenance.py` daily when history is enabled. Keep the prune grace at 3,600 s or more, and do not snapshot from a paused or suspended host.
 
 ## Fencing
