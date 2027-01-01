@@ -27,7 +27,7 @@ class PromoteTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.cfg.update(runtime_dir=tmp.name, password="correct-password")
         salt, verifier = ws.derive_pbkdf2_verifier("ds", self.cfg["password"])
-        owner = dict(epoch=1, pw_salt=salt, pw_verifier=verifier)
+        owner = dict(epoch=1, pitr_ring=False, pw_salt=salt, pw_verifier=verifier)
         self.store.get_owner.return_value = owner, "initial"
         return owner, Path(tmp.name) / ".pw_session_key", Path(tmp.name) / "workspaces/ds/pw_session.json"
 
@@ -36,7 +36,7 @@ class PromoteTests(unittest.TestCase):
         with mock.patch.object(ctl, "_mount_internal", return_value={}):
             self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {}), 0)
         self.store.promote_epoch.assert_called_once_with(
-            "ds", "a", expect_epoch=None, initial_owner=(owner, "initial"))
+            "ds", "a", expect_epoch=None, initial_owner=(owner, "initial"), extra_fields={"pitr_ring": False})
         self.store.reset_mock()
         return owner, key, proof
 
@@ -198,7 +198,7 @@ class PromoteTests(unittest.TestCase):
 
     def test_derive_overlaps_admission_and_finishes_before_cas(self):
         started, prepared, finished = threading.Event(), threading.Event(), threading.Event()
-        owner = dict(pw_salt="a" * 32, pw_verifier=ws._VERIFIER_PREFIX + "b" * 64)
+        owner = dict(pitr_ring=False, pw_salt="a" * 32, pw_verifier=ws._VERIFIER_PREFIX + "b" * 64)
         self.store.get_owner.return_value = owner, "etag"
 
         def verify(*args):
@@ -220,7 +220,7 @@ class PromoteTests(unittest.TestCase):
             self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {}), 0)
 
     def test_worker_failure_cannot_authorize(self):
-        owner = dict(pw_salt="a" * 32, pw_verifier=ws._VERIFIER_PREFIX + "b" * 64)
+        owner = dict(pitr_ring=False, pw_salt="a" * 32, pw_verifier=ws._VERIFIER_PREFIX + "b" * 64)
         self.store.get_owner.return_value = owner, "etag"
         with mock.patch.object(ws, "derive_pbkdf2_verifier", side_effect=RuntimeError("failed")):
             with self.assertRaisesRegex(RuntimeError, "failed"):
@@ -400,7 +400,7 @@ class PromoteTests(unittest.TestCase):
                 stop.assert_not_called()
 
     def test_legacy_replacement_published_only_after_open(self):
-        self.store.get_owner.return_value = (dict(pw_salt="salt", pw_verifier="legacy"), None)
+        self.store.get_owner.return_value = (dict(pitr_ring=False, pw_salt="salt", pw_verifier="legacy"), None)
         started, opened = threading.Event(), threading.Event()
 
         def derive(*args):

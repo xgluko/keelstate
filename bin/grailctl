@@ -1663,7 +1663,6 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 raise GrailError(str(e), exit_code=5, reason="ro_password_check_failed") from e
 
         # Carry ring participation across mode changes in the existing owner CAS.
-        # Never probe a default-off workspace merely because pitr_lib is installed.
         owner_has_ring = (prev_rec or {}).get("pitr_ring") is True
         coordinate_ring = pitr_enabled_ds or owner_has_ring or _has_pitr_marker(cfg, dataset_id)
 
@@ -1759,10 +1758,6 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             # Repair only the confirmed epoch. A concurrent higher fence must win.
             target_epoch = repair["ring_owner_epoch"]
         if pitr_enabled_ds:
-            marker_path = os.path.join(os.path.dirname(spath), "pitr-enabled.json")
-            if not os.path.exists(marker_path):
-                # Remember that PITR was attempted, but do not bind storage before success.
-                lib.write_json_atomic(marker_path, {"dataset": dataset_id})
             # Record the backend before ownership changes, so a crash before local
             # state is written cannot recover onto a different prefix.
             lib.write_json_atomic(os.path.join(os.path.dirname(spath), "pitr-intent.json"), {
@@ -1773,13 +1768,16 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             })
         pitr_ring_fenced = False
         fenced_ring_epoch = target_epoch
-        if coordinate_ring:
+        # Legacy owners have no participation bit. Use the fence's own GET
+        # as the one-time probe, then cache even a 404 in the owner CAS.
+        probe_ring = not coordinate_ring and prev_rec is not None and "pitr_ring" not in prev_rec
+        if coordinate_ring or probe_ring:
+            from pitr_lib import EpochFencedError
+
             # The conditional fence freezes the latest committed entries in place.
             # Never replay a saved list. This local deadline is independent of the
             # liveness timeout used to recover a legacy handover_pending flag.
             fence_deadline = time.monotonic() + 30.0
-            if not _pitr_available():
-                raise GrailError("PITR unavailable", reason="pitr_unavailable")
             try:
                 ring_store = _ring_store(cfg, dataset_id, allow_ring_repair=repair is not None)
                 fres_pre = ring_store.fence_ring_after_handover(
@@ -1788,9 +1786,10 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                     allow_catchup=repair is None,
                 )
                 if isinstance(fres_pre, dict) and fres_pre.get("fenced"):
+                    coordinate_ring = True
                     pitr_ring_fenced = True
                     fenced_ring_epoch = max(target_epoch, int(fres_pre.get("owner_epoch") or target_epoch))
-            except pitr_lib.EpochFencedError as exc:
+            except EpochFencedError as exc:
                 raise GrailError(
                     f"PITR ring already fenced to a newer epoch for {dataset_id}: {exc}",
                     exit_code=4,
@@ -1813,14 +1812,12 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
         # Only a fully identified owner can prove a return. Legacy verifier-only
         # records still use their exact ETag, without inventing a predecessor.
-        cas_options = {}
+        cas_options = {"extra_fields": {"pitr_ring": coordinate_ring}}
         if coordinate_ring or prev_rec is None or prev_rec.get("owner"):
             cas_options["promote_id"] = _record_promotion_transition(
                 spath, _cur_local_st, prev_rec, cfg, fenced_ring_epoch)
-        if coordinate_ring:
-            cas_options["extra_fields"] = {"pitr_ring": True}
-            if pitr_ring_fenced:
-                cas_options["min_new_epoch"] = fenced_ring_epoch
+        if pitr_ring_fenced:
+            cas_options["min_new_epoch"] = fenced_ring_epoch
         _handoff_persisted = False
         try:
             try:
@@ -1838,6 +1835,10 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             except s3_epoch.S3EpochError as e:
                 # Ring stays fenced at target_epoch (never downgraded); retry promote finishes owner.json idempotently.
                 raise GrailError(str(e), exit_code=e.exit_code, reason="epoch_promote_failed") from e
+
+            if pitr_enabled_ds and not _has_pitr_marker(cfg, dataset_id):
+                marker_path = os.path.join(os.path.dirname(spath), "pitr-enabled.json")
+                lib.write_json_atomic(marker_path, {"dataset": dataset_id})
 
             promote_id = cas_options.get("promote_id") or new_rec.get("promote_id")
             if repair is not None:
@@ -1951,7 +1952,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         }
 
         def _pre_spawn_fence_ring() -> None:
-            if pitr_lib is None or pitr_ring_fenced:
+            if pitr_ring_fenced:
                 return
             # PITR-off 404 case: re-check ring.json once right before spawn (closes P1-1 TOCTOU).
             # N-03: mark fence attempted BEFORE the network call so an ambiguous/lost response
@@ -1965,7 +1966,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 elif isinstance(fres, dict) and not fres.get("fenced") and not fres.get("created"):
                     # Clean PITR-off 404 (no ring.json existed and no PUT was sent): rollback remains safe.
                     spawn_tracker["ring_fence_attempted"] = False
-            except pitr_lib.EpochFencedError as exc:
+            except EpochFencedError as exc:
                 raise GrailError(
                     f"PITR ring fence detected newer owner epoch for {dataset_id}: {exc}",
                     exit_code=4,
@@ -4326,10 +4327,9 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
 def _ring_store(cfg, dataset_id, *, allow_ring_repair=False):
     """Ring metadata can be verified and fenced without decrypting any pack."""
-    if cfg.get("master_key"):
-        return _make_pitr_store(cfg, dataset_id, allow_ring_repair=allow_ring_repair)
-    if not _pitr_available():
-        raise GrailError("PITR library unavailable", reason="pitr_unavailable")
+    # pitr_lib imports cryptography lazily, only for pack encryption/decryption.
+    import pitr_lib
+
     if not (cfg["s3_endpoint"] and cfg["bucket"] and cfg["access_key"] and cfg["secret_key"]):
         raise GrailError("Missing S3/R2 credentials for PITR ring fence", exit_code=3, reason="missing_credentials")
     client = _dataset_client(cfg, dataset_id, allow_ring_repair=allow_ring_repair)
