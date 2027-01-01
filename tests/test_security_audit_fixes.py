@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests for Keelstate security & correctness audit findings (B3)."""
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -13,10 +15,67 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
+import bot_ws_lib as ws  # noqa: E402
 import pitr_lib  # noqa: E402
 import s3_epoch  # noqa: E402
 import sqlite_lane as sl  # noqa: E402
 import sqlite_lane_gc as gc_mod  # noqa: E402
+
+
+class TestRemainingAuditFindings(unittest.TestCase):
+    def test_sql02_reject_lossy_ids_before_accessing_backup_history(self):
+        store = mock.Mock(base_prefix="root")
+        for bad in ("sales 1.db", "dir/app.db", "α.db", ".", "..", ""):
+            with self.subTest(db_id=bad):
+                with self.assertRaises(sl.SqliteLaneError):
+                    gc_mod.lane_prefix(store, "ds", bad)
+                with self.assertRaises(sl.SqliteLaneError):
+                    sl.restore_sqlite_lane(store, "ds", bad, "unused")
+        with self.assertRaises(sl.SqliteLaneError) as err:
+            sl.SqliteLaneShipper(store, "ds", "host", "sales 1.db", 1)
+        self.assertEqual(err.exception.exit_code, 2)
+        store.client.request.assert_not_called()
+
+    def test_sql02_explicit_legacy_id_and_distinct_new_id(self):
+        store = mock.Mock(base_prefix="root")
+        old = sl.SqliteLaneShipper(store, "ds", "host", "sales 1.db", 1, db_id="sales_1.db")
+        self.assertEqual(old._base_prefix(), "root/_grail_sqlite/ds/sales_1.db")
+        self.assertEqual(gc_mod.lane_prefix(store, "ds", "sales_1.db"), old._base_prefix() + "/")
+        new = sl.SqliteLaneShipper(store, "ds", "host", "sales_1.db", 1, db_id="sales-new")
+        self.assertNotEqual(old._base_prefix(), new._base_prefix())
+
+    def test_cli01_directory_links_round_trip_without_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upper, delta, restored = (Path(tmp) / name for name in ("upper", "delta", "restored"))
+            (upper / "releases/v1").mkdir(parents=True)
+            (upper / "releases/v1/file").write_text("content")
+            links = {"current": "releases/v1", "releases/back": "..", "broken": "missing"}
+            for path, target in links.items():
+                (upper / path).symlink_to(target)
+            manifest = ws.export_overlay_upper(str(upper), str(delta))
+            self.assertEqual(manifest["files"], sorted([*links, "releases/v1/file"]))
+            ws.restore_overlay_upper(str(delta), str(restored), use_sudo=False)
+            for path, target in links.items():
+                self.assertEqual(os.readlink(restored / path), target)
+            self.assertEqual((restored / "current/file").read_text(), "content")
+
+    def test_sec03_new_verifier_uses_fixed_cost_and_binds_dataset(self):
+        salt, verifier = ws.make_password_verifier("ds", "example")
+        digest = hashlib.pbkdf2_hmac("sha256", b"example", f"grail-pw-verify-v2:ds:{salt}".encode(), 600_000)
+        self.assertEqual(verifier, "v2$pbkdf2-sha256$600000$" + digest.hex())
+        self.assertTrue(ws.verify_password_verifier("ds", "example", salt, verifier))
+        self.assertFalse(ws.verify_password_verifier("ds", "other", salt, verifier))
+        self.assertFalse(ws.verify_password_verifier("other", "example", salt, verifier))
+        with mock.patch.object(hashlib, "pbkdf2_hmac") as kdf:
+            for bad in (None, 1, "é", verifier.replace("600000", "999999999"), verifier[:-1]):
+                self.assertFalse(ws.verify_password_verifier("ds", "example", salt, bad))
+            kdf.assert_not_called()
+
+    def test_sec03_legacy_owner_requires_read_only_check(self):
+        salt = "ab" * 16
+        legacy = hmac.new(salt.encode(), b"grail-pw-verify-v1:ds:example", hashlib.sha256).hexdigest()
+        self.assertFalse(ws.verify_password_verifier("ds", "example", salt, legacy))
+        self.assertFalse(ws.verify_password_verifier("ds", "other", salt, legacy))
 
 
 class FakeResponse:

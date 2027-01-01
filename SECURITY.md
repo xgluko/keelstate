@@ -15,7 +15,7 @@ Please report security issues privately through GitHub Security Advisories for [
 - A host that holds valid credentials is trusted. Keelstate does not defend against a malicious owner.
 - Fencing stops stale writes from being published; it does not stop processes on the old host, and a stale idle mount can serve cached reads until its next manifest poll (up to about 30 s with `--cost-tuning`, measured 25.0–25.4 s; about 5 s on stock ZeroFS).
 - Data in local agent folders is outside the encrypted volume in replication mode.
-- Metadata under `<prefix>/_grail_meta/` is stored unencrypted in the bucket: `owner.json` holds the dataset name, `host_id`, epoch and a salted HMAC-SHA256 password verifier, and usage snapshots may be stored there too. Use a high-entropy random `ZEROFS_PASSWORD` (for example 24 or more random characters, no `$`).
+- Metadata under `<prefix>/_grail_meta/` is stored unencrypted in the bucket: `owner.json` holds the dataset name, `host_id`, epoch and a salted password verifier, and usage snapshots may be stored there too. New mounts write a tagged PBKDF2-HMAC-SHA256 verifier (600,000 iterations). For legacy HMAC-SHA256 records, promotion and mount reuse verify the password through a read-only ZeroFS open before upgrading the verifier. This requires extra storage requests during migration. Older clients may perform a read-only password check and write a legacy verifier again. Upgrade all writers and use a high-entropy random `ZEROFS_PASSWORD` (for example 24 or more random characters, no `$`).
 
 ## Secret handling
 

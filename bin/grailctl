@@ -2582,9 +2582,13 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             reason="decryption_failed" if action == "restore" else "encryption_required",
         )
 
+    try:
+        db_id = sqlite_lane._safe_db_id(args.db or "", args.db_id)
+    except sqlite_lane.SqliteLaneError as e:
+        raise GrailError(str(e), exit_code=e.exit_code, reason=e.reason) from e
+
     if action == "restore":
-        db_id = args.db_id or (os.path.basename(args.db) if args.db else None)
-        if not db_id or not args.out:
+        if not args.out:
             raise GrailError("sqlite-lane restore requires --db-id (or --db) and --out", exit_code=2, reason="invalid_args")
         try:
             res = sqlite_lane.restore_sqlite_lane(
@@ -2601,11 +2605,7 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         return 0
 
     if action == "gc":
-        db_id = args.db_id or (os.path.basename(args.db) if args.db else None)
-        if not db_id:
-            raise GrailError("sqlite-lane gc requires --db-id or --db", exit_code=2, reason="invalid_args")
-        safe_gc_id = sqlite_lane._safe_db_id(db_id, db_id)
-        lane_file = os.path.join(cfg["registry_dir"], "sqlite_lane", dataset_id, f"{safe_gc_id}.json")
+        lane_file = os.path.join(cfg["registry_dir"], "sqlite_lane", dataset_id, f"{db_id}.json")
         lane = lib.read_json_safe(lane_file) or {}
         local = lib.read_json_safe(_state_path(cfg, dataset_id)) or {}
         if getattr(args, "init", False):
@@ -2658,8 +2658,7 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
     # Resolve epoch fail-closed (R-01/R-02): explicit --epoch > local state.json > lane state.
     # The remote owner record is never adopted blindly and epoch 1 is never invented.
-    safe_id = sqlite_lane._safe_db_id(args.db, args.db_id)
-    lane_state = os.path.join(cfg["registry_dir"], "sqlite_lane", dataset_id, f"{safe_id}.json")
+    lane_state = os.path.join(cfg["registry_dir"], "sqlite_lane", dataset_id, f"{db_id}.json")
     epoch = args.epoch
     epoch_source = "--epoch"
     if epoch is None:
@@ -2710,7 +2709,7 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         cfg["host_id"],
         args.db,
         epoch if epoch is not None else 0,
-        db_id=args.db_id,
+        db_id=db_id,
         password=pw,
         encrypt=encrypt,
         state_file=lane_state,
@@ -2721,7 +2720,7 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         _emit({
             "ok": True,
             "dataset": dataset_id,
-            "db_id": safe_id,
+            "db_id": db_id,
             "epoch": epoch,
             "enabled": True,
             "state": shipper.state,
@@ -2737,7 +2736,7 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         import sqlite_lane_gc
         try:
             return sqlite_lane_gc.gc_sqlite_lane(
-                store, dataset_id, safe_id, cfg["host_id"], int(epoch),
+                store, dataset_id, db_id, cfg["host_id"], int(epoch),
                 keep_previous=int(cfg["sqlite_lane"]["keep_previous"]), password=pw,
                 local_generation=int(shipper.state.get("generation") or 0),
             )
@@ -2847,7 +2846,7 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             "ok": True,
             "action": "watch",
             "dataset": dataset_id,
-            "db_id": safe_id,
+            "db_id": db_id,
             "epoch": epoch,
             "cycles": cycles_done,
             "total_puts": total_puts,
@@ -3305,7 +3304,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sql.add_argument("--enable-sqlite-lane", action="store_true", help="Opt-in flag to activate SQLite WAL lane")
     sp_sql.add_argument("--action", choices=["sync-once", "watch", "restore", "status", "gc"], required=True)
     sp_sql.add_argument("--db", default=None, help="Path to local SQLite database (WAL mode)")
-    sp_sql.add_argument("--db-id", default=None, help="Logical DB identifier in R2 (default: basename of --db)")
+    sp_sql.add_argument("--db-id", default=None, help="Unique DB ID within the dataset (ASCII letters, digits, ._-; default: basename of --db)")
     sp_sql.add_argument("--out", default=None, help="Output path for restore")
     sp_sql.add_argument("--epoch", type=int, default=None, help="Override writer epoch")
     sp_sql.add_argument("--interval-secs", type=float, default=None, help="Watch sync interval in seconds (default: 5)")
