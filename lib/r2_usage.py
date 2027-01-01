@@ -2,20 +2,26 @@
 """
 Per-host monthly R2 Class A / Class B operation ledger and budget enforcement.
 Persists counts in <registry_dir>/r2_usage.json under fcntl.flock + atomic write.
-Counts are per host unless aggregated externally.
+On lock timeout, append to r2_usage.spill.jsonl. The journals and ledger form
+one per-host view until the next locked read or write drains the spill.
 """
 import contextlib
-import fcntl
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
+import uuid
+from functools import lru_cache
 from typing import Any, Dict, Iterator, Optional, Tuple
+
+from bot_ws_lib import LockTimeout, bounded_lock, read_json_safe, read_proc_starttime, safe_dataset_id
 
 DEFAULT_CLASS_A_WARN = 700_000
 DEFAULT_CLASS_A_HARD_LIMIT = 950_000
+_SPILL_NAME = "r2_usage.spill.jsonl"
 
 # Cloudflare R2 operation classes:
 # Class A (billed after 1M/mo free): PutObject, CopyObject, ListBuckets, ListObjects*,
@@ -62,6 +68,44 @@ def classify_otrace_op(line: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+@lru_cache(maxsize=1)
+def _watchdog_dataset_prefix(state_path: str) -> Optional[str]:
+    """Pin one mount per watchdog. Never follow a later replacement during a scan."""
+    st = read_json_safe(state_path)
+    if not isinstance(st, dict) or st.get("epoch") != 1 or st.get("status") != "mounted":
+        return None
+    pid, started = os.getpid(), st.get("watchdog_starttime")
+    if st.get("watchdog_pid") != pid or started is None or started != read_proc_starttime(pid):
+        return None
+    ws, root = st.get("workspace"), st.get("state_dir")
+    if not safe_dataset_id(ws) or not isinstance(root, str) or not root:
+        return None
+    if state_path != os.path.join(root, "workspaces", ws, "state.json"):
+        return None
+    bucket, base = st.get("s3_bucket"), st.get("s3_prefix")
+    if not isinstance(bucket, str) or not bucket or "/" in bucket or not isinstance(base, str):
+        return None
+    base = base.strip("/")
+    key = f"{base}/{ws}" if base else ws
+    return key if st.get("s3_url") == f"s3://{bucket}/{key}" else None
+
+
+def sweep_shard(line: str) -> Optional[int]:
+    """Accept only a relative shard or its exact key under the mounted dataset."""
+    match = re.fullmatch(r"list\s*\|\s*(?:(.+)/)?segments/([0-9a-f]{2})",
+                         _ANSI_RE.sub("", line).strip())
+    if not match:
+        return None
+    if match[1] is not None:
+        # grailctl launches one bot-ws _watchdog STATE --startup-sweep-month MONTH
+        # per booked mount. The caller enforces the month, binary and scan lifetime.
+        if len(sys.argv) != 5 or sys.argv[1] != "_watchdog" or sys.argv[3] != "--startup-sweep-month":
+            return None
+        if match[1] != _watchdog_dataset_prefix(sys.argv[2]):
+            return None
+    return int(match[2], 16)
+
+
 def otrace_op_weight(sub_op: str) -> int:
     """Conservative R2 Class A multiplier for otrace events (mpart = Create + >=1 Part + Complete)."""
     return 3 if sub_op == "multipart" else 1
@@ -106,17 +150,9 @@ def _usage_paths(registry_dir: str) -> Tuple[str, str]:
     return os.path.join(registry_dir, "r2_usage.json"), os.path.join(locks_dir, "r2_usage.lock")
 
 
-@contextlib.contextmanager
-def _usage_lock(lock_path: str) -> Iterator[None]:
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+def _usage_lock(lock_path: str):
+    # Every metered owner GET visits this global lock, including during fencing.
+    return bounded_lock(lock_path, timeout=0.1)
 
 
 class CorruptUsageLedgerError(RuntimeError):
@@ -173,6 +209,150 @@ def _write_ledger_atomic(path: str, data: Dict[str, Any]) -> None:
                 pass
 
 
+def _sync_directory(path: str) -> None:
+    fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _try_lock_journal(fd):
+    try:
+        # The original fd keeps the lock after bounded_lock closes its duplicate.
+        with bounded_lock(fd, timeout=0):
+            return True
+    except LockTimeout:
+        return False
+
+
+def _has_tail(fd):
+    size = os.fstat(fd).st_size
+    return size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+
+
+def _append_spill(path, month, dataset, deltas):
+    event = {"id": uuid.uuid4().hex, "month": month, "dataset": dataset, "deltas": deltas}
+    line = (json.dumps(event, separators=(",", ":")) + "\n").encode()
+    # Serialize the boundary check with writes and rotation. Never wait on
+    # another writer or concatenate an independent event to a torn record.
+    slot = 0
+    while True:
+        journal = path if not slot else f"{path}.parts/{slot}"
+        fd = os.open(journal, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            if not _try_lock_journal(fd) or _has_tail(fd):
+                if not slot:
+                    os.makedirs(f"{path}.parts", mode=0o700, exist_ok=True)
+                    _sync_directory(path)
+                slot += 1
+                continue
+            # A merger may have rotated the file between open and flock.
+            try:
+                if not os.path.samestat(os.fstat(fd), os.stat(journal)):
+                    continue
+            except FileNotFoundError:
+                continue
+            if os.write(fd, line) != len(line):
+                raise OSError("Short R2 usage journal write")
+            os.fsync(fd)
+            _sync_directory(journal)
+            return
+        finally:
+            os.close(fd)
+
+
+def _journals(spill):
+    """Include independent appends even if an earlier slot has been drained."""
+    yield spill
+    directory = spill + ".parts"
+    try:
+        entries = os.listdir(directory)
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if entry.isdigit():
+            yield os.path.join(directory, entry)
+
+
+def _events(journal):
+    # Limit the snapshot even if writers keep appending. A newline commits
+    # a record, including when its JSON was already complete.
+    remaining = os.fstat(journal.fileno()).st_size
+    while remaining:
+        line = journal.readline(remaining)
+        if not line.endswith(b"\n"):
+            break
+        remaining -= len(line)
+        try:
+            yield json.loads(line)
+        except ValueError as exc:
+            raise CorruptUsageLedgerError(
+                f"Corrupt R2 usage journal at {journal.name}: {exc}"
+            ) from exc
+
+
+def _unmerged_events(spill):
+    for batch in (*_journals(spill), spill + ".merging"):
+        try:
+            with open(batch, "rb") as journal:
+                yield from _events(journal)
+        except FileNotFoundError:
+            continue
+
+
+def _overlay(ledger, events):
+    # Keep IDs with the counters even after cleanup. An old reader or a
+    # delayed appender can carry a rotated event across multiple merges.
+    ids = ledger.setdefault("spill_ids", [])
+    seen = set(ids)
+    before = len(ids)
+    for event in events:
+        if event["id"] not in seen:
+            _add(ledger, event["month"], event["dataset"], event["deltas"])
+            ids.append(event["id"])
+            seen.add(event["id"])
+    return len(ids) != before
+
+
+def _snapshot(path, spill):
+    # Follow publication order. Anything removed from an earlier stage is
+    # visible in a later one. IDs in the atomic ledger resolve overlaps.
+    events = list(_unmerged_events(spill))
+    ledger = _read_ledger(path)
+    _overlay(ledger, events)
+    return ledger
+
+
+def _merge(path, spill, now):
+    """Under the ledger lock, finish any interrupted batch before rotating."""
+    ledger = _read_ledger(path)
+    pending = spill + ".merging"
+    for batch in (pending, *_journals(spill)):
+        try:
+            journal = open(batch, "rb")
+        except FileNotFoundError:
+            continue
+        with journal:
+            fd = journal.fileno()
+            # Leave partial journals on their original inode for completion.
+            # Published IDs make rereading their intact prefix idempotent.
+            cleanup = _try_lock_journal(fd) and not _has_tail(fd)
+            # A torn .merging from an older release must also stay in place.
+            # Locked overflow files can be drained directly after publication.
+            if cleanup and batch == spill and not os.path.exists(pending):
+                os.replace(batch, pending)
+                _sync_directory(path)
+                batch = pending
+            changed = _overlay(ledger, _events(journal))
+            if changed or cleanup:
+                ledger["updated_at"] = _utc_iso(now)
+                _write_ledger_atomic(path, ledger)
+            if cleanup:
+                os.unlink(batch)
+    return ledger
+
+
 _local = threading.local()
 
 
@@ -196,13 +376,24 @@ def _add(ledger, month, dataset, deltas):
 
 def _commit(registry_dir, updates, now):
     upath, lpath = _usage_paths(registry_dir)
-    with _usage_lock(lpath):
-        ledger = _read_ledger(upath)
-        for (month, dataset), deltas in updates.items():
+    spill = os.path.join(registry_dir, _SPILL_NAME)
+    try:
+        with _usage_lock(lpath):
+            ledger = _merge(upath, spill, now)
+            for (month, dataset), deltas in updates.items():
+                result = _add(ledger, month, dataset, deltas)
+            ledger["timezone"] = "UTC"
+            ledger["updated_at"] = _utc_iso(now=now)
+            _write_ledger_atomic(upath, ledger)
+            return result
+    except LockTimeout:
+        # Build the result before spilling. Remove each durable delta from
+        # the batch so a later flush can retry only the unwritten remainder.
+        ledger = _snapshot(upath, spill)
+        for (month, dataset), deltas in list(updates.items()):
             result = _add(ledger, month, dataset, deltas)
-        ledger["timezone"] = "UTC"
-        ledger["updated_at"] = _utc_iso(now=now)
-        _write_ledger_atomic(upath, ledger)
+            _append_spill(spill, month, dataset, deltas)
+            del updates[month, dataset]
         return result
 
 
@@ -217,7 +408,8 @@ class _Batch:
         # Provisional return values only. Always merge deltas into the latest
         # locked ledger at commit so concurrent watchdog writes survive.
         if self.snapshot is None:
-            self.snapshot = _read_ledger(_usage_paths(self.registry_dir)[0])
+            self.snapshot = _snapshot(_usage_paths(self.registry_dir)[0],
+                                      os.path.join(self.registry_dir, _SPILL_NAME))
         result = _add(self.snapshot, month, dataset, deltas)
         counters = self.pending.setdefault((month, dataset), {})
         for key, value in deltas.items():
@@ -286,8 +478,13 @@ def get_month_usage(
     flush_ledger(registry_dir)
     m = month or current_month(now=now)
     upath, lpath = _usage_paths(registry_dir)
-    with _usage_lock(lpath):
-        ledger = _read_ledger(upath)
+    spill = os.path.join(registry_dir, _SPILL_NAME)
+    try:
+        with _usage_lock(lpath):
+            ledger = _merge(upath, spill, now)
+            _overlay(ledger, _unmerged_events(spill))
+    except LockTimeout:
+        ledger = _snapshot(upath, spill)
     mdata = ledger.get("months", {}).get(m, {"total": _empty_counters(), "by_volume": {}})
     tot = dict(_empty_counters(), **mdata.get("total", {}))
     vmap = mdata.get("by_volume", {})
@@ -326,7 +523,12 @@ def get_month_usage(
 # - Brand-new volume first init (epoch == 1): measured 286-288 A / 46-60 B -> 292 A / 55 B
 # - Existing volume cold remount with fast owner.json pw_verifier: measured 18-22 A / 49-58 B -> 22 A / 58 B
 # - Existing volume cold remount with legacy --read-only password check fallback: measured 21-25 A / 79-84 B -> 26 A / 86 B
-STARTUP_FIRST_INIT_DELTAS = {"class_a": 292, "list": 266, "put": 26, "class_b": 55}
+# Prepay the entire slow sweep even if the watchdog sees none of it.
+STARTUP_SWEEP_LISTS = 256
+STARTUP_FIRST_INIT_DELTAS = {
+    "class_a": 36 + STARTUP_SWEEP_LISTS, "list": 10 + STARTUP_SWEEP_LISTS,
+    "put": 26, "class_b": 55,
+}
 STARTUP_REMOUNT_DELTAS = {"class_a": 26, "list": 8, "put": 18, "class_b": 100}
 STARTUP_REMOUNT_RO_CHECK_DELTAS = {"class_a": 30, "list": 10, "put": 20, "class_b": 128}
 
@@ -334,6 +536,27 @@ STARTUP_REMOUNT_RO_CHECK_DELTAS = {"class_a": 30, "list": 10, "put": 20, "class_
 STARTUP_FIRST_INIT_TUNED_DELTAS = {"class_a": 32, "list": 8, "put": 24, "class_b": 60}
 STARTUP_REMOUNT_TUNED_DELTAS = {"class_a": 21, "list": 7, "put": 14, "class_b": 100}
 STARTUP_REMOUNT_RO_CHECK_TUNED_DELTAS = {"class_a": 25, "list": 8, "put": 17, "class_b": 122}
+
+
+class PrepaidStartupSweep:
+    """Credit at most one LIST per shard during a booked stock startup scan."""
+
+    def __init__(self, month: str):
+        self.month = month
+        self.deadline = time.monotonic() + 600
+        self.seen = set()
+        self.finished = False
+
+    def credit(self, line: str) -> bool:
+        if self.finished or time.monotonic() >= self.deadline or current_month() != self.month:
+            self.finished = True
+            return False
+        shard = sweep_shard(line)
+        if shard is None or shard in self.seen:
+            return False
+        self.seen.add(shard)
+        self.finished = shard == STARTUP_SWEEP_LISTS - 1
+        return True
 
 
 def record_startup_overhead(
