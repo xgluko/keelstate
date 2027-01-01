@@ -78,6 +78,25 @@ class TestRemainingAuditFindings(unittest.TestCase):
         self.assertFalse(ws.verify_password_verifier("ds", "other", salt, legacy))
 
 
+    def test_sec03_worker_start_failure_verifies_synchronously(self):
+        import runpy
+        import threading
+
+        prepare = runpy.run_path(str(ROOT / "bin/grailctl"))["_prepare_promote"]
+        salt, verifier = ws.make_password_verifier("ds", "correct-password")
+        owner = {"pw_salt": salt, "pw_verifier": verifier}
+        with tempfile.TemporaryDirectory() as rt:
+            for password, expected in (("correct-password", True), ("wrong-password", False)):
+                cfg = {"runtime_dir": rt, "password": password}
+                with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), \
+                        mock.patch.dict(prepare.__globals__, {
+                            "_check_admission_and_budget": lambda *a: {},
+                            "_mount_paths": lambda *a: {},
+                        }):
+                    verified, _ = prepare(cfg, "ds", "fuse", owner)
+                self.assertIs(verified, expected, password)
+
+
 class FakeResponse:
     def __init__(self, status=200, body=b"", etag='"e1"'):
         self.status = status
