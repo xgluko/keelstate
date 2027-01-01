@@ -214,9 +214,11 @@ class PitrHandoverRaces(unittest.TestCase):
                 mock.patch.object(ctl.lib, "save_password_session"):
             self.assertEqual(ctl.cmd_promote(args, cfg, {"pitr_enabled": False}), 0)
         self.assertIsNotNone(mount.call_args.kwargs["pre_spawn_hook"])
+        ring = self.ring(self.writer_c)
+        self.assertEqual(ring["owner_epoch"], 3)
         promoted, _ = owner_store.get_owner("races")
         self.assertEqual((promoted["owner"], promoted["epoch"]), ("writer-c", 3))
-        self.assertEqual([e["txg"] for e in self.ring(self.writer_c)["entries"]], [1, 2])
+        self.assertEqual([e["txg"] for e in ring["entries"]], [1, 2])
         self.assertEqual(self.restore_text(self.writer_c), "txg-two")
 
     def test_r04_freeze_invalidates_inflight_conditional_ring_put(self):
