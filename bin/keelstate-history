@@ -232,6 +232,12 @@ def main(argv: Optional[list] = None) -> int:
             raise pitr_lib.PitrError(f"Unknown command: {args.cmd}")
         _print_result(res, args.json)
         return 0
+    except pitr_lib.PitrUnavailableError as e:
+        if getattr(args, "json", False):
+            print(json.dumps({"error": str(e), "exit_code": 3, "reason": "pitr_unavailable"}))
+        else:
+            print(f"error: {e}", file=sys.stderr)
+        return 3
     except pitr_lib.PitrError as e:
         if getattr(args, "json", False):
             print(json.dumps({"error": str(e), "exit_code": e.exit_code}))
