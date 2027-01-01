@@ -53,7 +53,7 @@ class Objects:
         return 200, tag, b""
 
 
-class Controller(unittest.TestCase):
+class ControllerFixture(unittest.TestCase):
     def setUp(self):
         self.root = self.enterContext(tempfile.TemporaryDirectory())
         self.cfg = dict(registry_dir=self.root, runtime_dir=self.root, mount_root=self.root,
@@ -89,7 +89,11 @@ class Controller(unittest.TestCase):
     def ring(self):
         return ctl._make_pitr_store(self.cfg, "vol")
 
+
+class Controller(ControllerFixture):
     def test_off_hot_path_only_reads_and_replaces_owner(self):
+        self.store.promote_epoch("vol", "a", extra_fields={"pitr_ring": False})
+        self.objects.calls.clear()
         with mock.patch.object(ctl, "_pitr_available", side_effect=AssertionError):
             self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {"pitr_enabled": "false"}), 0)
         self.assertEqual(self.objects.calls, [("GET", self.owner_key), ("PUT", self.owner_key)])
@@ -112,7 +116,7 @@ class Controller(unittest.TestCase):
         store.assert_not_called()
         self.assertEqual(self.objects.calls, [("GET", self.owner_key), ("PUT", self.owner_key)])
         self.assertIsNone(self.mount.call_args.kwargs["pre_spawn_hook"])
-        self.assertNotIn("pitr_ring", self.store.get_owner("vol")[0])
+        self.assertIs(self.store.get_owner("vol")[0]["pitr_ring"], False)
 
     def test_off_promote_honors_explicit_local_marker(self):
         self.write("pitr-enabled.json", {"dataset": "vol"})

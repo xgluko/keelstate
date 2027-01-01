@@ -645,7 +645,10 @@ class EpochStore:
             if cur is not None and not etag:
                 raise S3RemoteTimeoutError(f"Missing ETag on existing owner record for '{dataset}'")
             prev = cur or {}
+            # Preserve extension fields from the latest CAS snapshot, but never
+            # carry operation IDs such as flush_id into a new epoch.
             new_rec = {
+                **{k: v for k, v in prev.items() if k not in _RESERVED_OWNER_FIELDS},
                 "schema_version": 1,
                 "dataset": dataset,
                 "epoch": max(epoch + 1, int(min_new_epoch or 0)),
@@ -656,9 +659,6 @@ class EpochStore:
                 "flushed_at": prev.get("flushed_at"),
                 "prev_owner": prev.get("owner"),
             }
-            for field in ("pw_salt", "pw_verifier"):
-                if field in prev:
-                    new_rec[field] = prev[field]
             for field, value in (extra_fields or {}).items():
                 if field not in _RESERVED_OWNER_FIELDS:
                     new_rec[field] = value
