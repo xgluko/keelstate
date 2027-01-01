@@ -13,15 +13,19 @@ This page lists known issues of the v0.1.1 release, including experimental featu
 
 ## Experimental history (PITR)
 
-PITR is experimental in v0.1.1, restore-to-path only. Known issue: snapshots can drop out of history under a concurrent or delayed (>30 s) handover. Don't rely on PITR as the only backup.
+PITR remains experimental, off by default, and restore-to-path only. Don't
+rely on PITR as the only backup.
 
-PITR is off by default. The races below apply when PITR is enabled. They remain open in v0.1.1. Fixes for these races (R-01 through R-04) are planned for v0.1.2. Enabling history on all volumes remains postponed.
+The following races affected v0.1.1 when PITR was enabled; they are resolved
+in v0.1.2. Coverage is in `tests/test_pitr_r01_r04_races.py`,
+`tests/test_m9_lock_invariants.py`, `tests/test_pitr_core_port.py`, and
+`tests/test_pitr_controller_port.py`. Enabling history on all volumes remains
+postponed.
 
-- **R-01.** A live handover that pauses for more than 30 s before saving its baseline can resume and drop newer snapshots.
-- **R-02.** Snapshots committed during a handover can be removed by the ring fence. This was found with mixed old and new writers, or with a writer that has PITR off in the early window of a handover.
-- **R-03.** Recovery can report success when closing the baseline failed (HTTP 503). A later owner change can then hide a snapshot, and prune can delete its pack.
-- **R-04 (partly open).** A standby with PITR off that takes over a dataset with PITR history does not fence the PITR ring, so an in-flight ring write from the old owner can become the latest.
-- Two review findings on the history fixes (a stale open baseline, and a snapshot taken with PITR off during a handover with PITR on) are fixed in the straightforward sequence, but they are tied to R-02 and R-03, which remain open. The last history fix was not independently re-reviewed.
+- **R-01 — resolved in v0.1.2.** An expired or delayed handover cannot resume with an old ring baseline and discard later committed snapshots.
+- **R-02 — resolved in v0.1.2.** The ring fence preserves snapshots committed around handover CAS, including mixed PITR-on/PITR-off and old/new writer transitions.
+- **R-03 — resolved in v0.1.2.** Ring migration or repair requires explicit `pitr-check` confirmation and matching storage identity and instance lifetime, in either PITR mode.
+- **R-04 — resolved in v0.1.2.** Freeze changes the ring ETag before owner CAS, fencing stale conditional writes; repeated fences and committed return-promotion retries preserve committed history.
 - Lower severity: the string `"false"` in `pitr_enabled` is treated as enabled. Use a JSON boolean.
 - In-place `restore --promote` is refused with exit code 2 unless both `--experimental-promote` and `KEELSTATE_EXPERIMENTAL_PROMOTE=1` are set. That code is experimental and not part of v0.1.1.
 - History needs the Python package `cryptography>=41`. Without it, the other `keelstate` commands still work.
