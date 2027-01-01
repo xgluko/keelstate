@@ -4,10 +4,10 @@
 
 ### Point-in-time recovery (PITR)
 
-The plan is to fix [handover races R-01 through R-04](known-issues.md#experimental-history-pitr).
-In v0.1.1, snapshots can disappear from history during concurrent or delayed
-handover. PITR remains experimental and off by default. Restore writes to a
-new directory only.
+Handover races [R-01 through R-04](known-issues.md#experimental-history-pitr)
+are fixed on `main` for v0.1.2, with regression coverage in
+`tests/test_pitr_r01_r04_races.py` and `tests/test_m9_lock_invariants.py`.
+PITR remains experimental, off by default, and restore-to-path only.
 
 ### Experimental ZFS over NBD
 

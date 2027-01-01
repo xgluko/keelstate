@@ -93,6 +93,14 @@ jobs:
             python3 "$t"
           done
 
+      - name: PITR race, lock, and latency tests
+        run: |
+          python3 tests/test_pitr_core_port.py
+          python3 tests/test_pitr_controller_port.py
+          python3 tests/test_pitr_r01_r04_races.py
+          python3 tests/test_m9_lock_invariants.py
+          python3 tests/test_promote_latency.py
+
       - name: Security & correctness audit regression tests
         run: python3 tests/test_security_audit_fixes.py
 
