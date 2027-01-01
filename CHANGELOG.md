@@ -4,6 +4,9 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+- Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history.
+
 ### Changed
 - `keelstate reconcile --autostart` restarts independent datasets concurrently (up to three by default) on stock ZeroFS 2.3.7, preserving per-dataset locks, ownership checks and output order. Use `--parallel N` to set the limit or `--parallel 1` for sequential restarts.
 - `promote` gives a clear message when the read-only ZeroFS check finds that the S3 bucket does not exist, without printing the raw log XML. Exit code `5` and reason `ro_password_check_failed` are unchanged.

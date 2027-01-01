@@ -5208,6 +5208,13 @@ def _validate_pitr_timeout(value) -> float:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["sweep-orphans"]:
+        _ensure_site()
+        import orphan_sweeper
+        from types import SimpleNamespace
+        ctl = SimpleNamespace(_ensure_site=_ensure_site, _resolve_config=_resolve_config,
+                              _dataset_client=_dataset_client, GrailError=GrailError)
+        return orphan_sweeper.cli(sys.argv[2:], ctl)
     if sys.argv[1:2] == ["history"]:
         _ensure_site()
     if sys.argv[1:2] != ["pitr-check"]:

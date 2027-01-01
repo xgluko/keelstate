@@ -22,6 +22,8 @@ package-dir = {"" = "lib"}
 py-modules = [
   "bot_ws_lib",
   "pitr_lib",
+  "orphan_format",
+  "orphan_sweeper",
   "r2_usage",
   "rpo_policy",
   "s3_epoch",

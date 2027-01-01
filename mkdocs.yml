@@ -71,6 +71,7 @@ nav:
   - Operations:
       - Fleet Mode: fleet-mode.md
       - Failover Runbook: failover-runbook.md
+      - Orphan Segment Sweeper: orphan-sweeper.md
   - Evaluation:
       - Benchmarks & Cost Model: benchmarks.md
       - Comparison: comparison.md
