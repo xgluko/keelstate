@@ -64,7 +64,6 @@ class TestRemainingAuditFindings(unittest.TestCase):
         digest = hashlib.pbkdf2_hmac("sha256", b"example", f"grail-pw-verify-v2:ds:{salt}".encode(), 600_000)
         self.assertEqual(verifier, "v2$pbkdf2-sha256$600000$" + digest.hex())
         self.assertTrue(ws.verify_password_verifier("ds", "example", salt, verifier))
-        self.assertFalse(ws.password_verifier_needs_upgrade(verifier))
         self.assertFalse(ws.verify_password_verifier("ds", "other", salt, verifier))
         self.assertFalse(ws.verify_password_verifier("other", "example", salt, verifier))
         with mock.patch.object(hashlib, "pbkdf2_hmac") as kdf:
@@ -72,11 +71,10 @@ class TestRemainingAuditFindings(unittest.TestCase):
                 self.assertFalse(ws.verify_password_verifier("ds", "example", salt, bad))
             kdf.assert_not_called()
 
-    def test_sec03_legacy_owner_still_verifies(self):
+    def test_sec03_legacy_owner_requires_read_only_check(self):
         salt = "ab" * 16
         legacy = hmac.new(salt.encode(), b"grail-pw-verify-v1:ds:example", hashlib.sha256).hexdigest()
-        self.assertTrue(ws.verify_password_verifier("ds", "example", salt, legacy))
-        self.assertTrue(ws.password_verifier_needs_upgrade(legacy))
+        self.assertFalse(ws.verify_password_verifier("ds", "example", salt, legacy))
         self.assertFalse(ws.verify_password_verifier("ds", "other", salt, legacy))
 
 

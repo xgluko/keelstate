@@ -10,7 +10,7 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 ### Fixed
 - SQLite lane commands reject IDs that would silently share backup history and local state after character replacement. Use `--db-id` to select a legacy stored ID explicitly (SQL-02).
 - Branch export and restore preserve directory symlinks without following them (CLI-01).
-- New password verifiers use salted PBKDF2-HMAC-SHA256 with 600,000 iterations. Existing HMAC verifiers remain readable (SEC-03).
+- New password verifiers use salted PBKDF2-HMAC-SHA256 with 600,000 iterations. Existing volumes with HMAC verifiers migrate through a read-only ZeroFS password check (SEC-03).
 
 ## [0.1.1] - 2027-01-01
 

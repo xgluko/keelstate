@@ -1465,7 +1465,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         need_persist_verifier = True
         if prev_rec is not None and prev_rec.get("pw_salt") and prev_rec.get("pw_verifier"):
             if lib.verify_password_verifier(dataset_id, cfg["password"], prev_rec["pw_salt"], prev_rec["pw_verifier"]):
-                need_persist_verifier = lib.password_verifier_needs_upgrade(prev_rec["pw_verifier"])
+                need_persist_verifier = False
             else:
                 used_ro_pw_check = True
                 _verify_pw_ro_fail_closed()
