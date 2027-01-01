@@ -11,7 +11,7 @@ v2.3.7 segment deletion and repacking remain 100% unblocked).
 from __future__ import annotations
 
 import datetime
-import fcntl
+from bot_ws_lib import bounded_lock
 import hashlib
 import hmac
 import json
@@ -30,7 +30,9 @@ import xml.etree.ElementTree as ET
 import zlib
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+def _get_aesgcm():
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    return AESGCM
 
 # ---------------- Constants & Exceptions ----------------
 
@@ -206,7 +208,7 @@ def compute_merkle_root(file_entries: List[Dict[str, Any]]) -> str:
 
 def _encrypt_blob(key: bytes, plaintext: bytes, aad: bytes) -> bytes:
     nonce = os.urandom(NONCE_SIZE)
-    ct = AESGCM(key).encrypt(nonce, plaintext, aad)
+    ct = _get_aesgcm()(key).encrypt(nonce, plaintext, aad)
     return nonce + ct
 
 
@@ -215,7 +217,7 @@ def _decrypt_blob(key: bytes, blob: bytes, aad: bytes) -> bytes:
         raise VerificationError("Encrypted blob truncated")
     nonce, ct = blob[:NONCE_SIZE], blob[NONCE_SIZE:]
     try:
-        return AESGCM(key).decrypt(nonce, ct, aad)
+        return _get_aesgcm()(key).decrypt(nonce, ct, aad)
     except Exception as e:
         raise VerificationError(f"AES-256-GCM authentication failed: {e}") from e
 
@@ -490,10 +492,6 @@ class PitrStore:
         p = f"{self.base_prefix}/" if self.base_prefix else ""
         return f"{p}pitr/{self.dataset}/ring.json"
 
-    def handover_baseline_key(self) -> str:
-        p = f"{self.base_prefix}/" if self.base_prefix else ""
-        return f"{p}pitr/{self.dataset}/handover-baseline.json"
-
     def packs_prefix(self) -> str:
         p = f"{self.base_prefix}/" if self.base_prefix else ""
         return f"{p}pitr/{self.dataset}/packs/"
@@ -609,8 +607,6 @@ class PitrStore:
         warnings: List[str] = []
         if verify and not verify_canonical_sha256(ring):
             warnings.append("ring.json envelope sha256 mismatch")
-        if verify and not warnings:
-            ring = self._view_repaired_ring(ring)
         return ring, etag, warnings
 
     def _valid_entries(self, ring: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -625,14 +621,25 @@ class PitrStore:
         valid.sort(key=lambda e: int(e["txg"]))
         return valid, warnings
 
+    @staticmethod
+    def _ring_owner_epoch(ring: Optional[Dict[str, Any]]) -> int:
+        if not ring:
+            return 0
+        return max(int(ring.get(k) or 0) for k in ("owner_epoch", "writer_epoch", "head_epoch"))
+
+    @staticmethod
+    def _ring_generation(ring: Optional[Dict[str, Any]]) -> int:
+        if not ring:
+            return 0
+        return int(ring.get("generation", 0) or 0)
+
     def _assert_ring_epoch_monotonic(self, prev_ring: Optional[Dict[str, Any]], epoch: int) -> None:
         if prev_ring is not None:
-            ring_ep = int(prev_ring.get("head_epoch", 0) or 0)
+            ring_ep = max(int(prev_ring.get("head_epoch", 0) or 0), self._ring_owner_epoch(prev_ring))
             if ring_ep > epoch:
                 raise EpochFencedError(
-                    f"Ring epoch regression blocked for {self.dataset}: local epoch={epoch} < ring head_epoch={ring_ep}"
+                    f"Ring epoch regression blocked for {self.dataset}: local epoch={epoch} < ring owner_epoch={ring_ep}"
                 )
-
 
     def _check_existing_pack_identical(self, pack_key: str, pack_bytes: bytes) -> None:
         """On HTTP 412 for a pack PUT, accept only if the stored object is byte-identical."""
@@ -642,7 +649,6 @@ class PitrStore:
                 f"Pack key collision with different content at {pack_key} (existing HTTP {gst}); refusing to publish"
             )
 
-
     def _owner_epoch_now(self) -> Optional[int]:
         if getattr(self, "_owner_epoch_override", None) is not None:
             return int(self._owner_epoch_override)
@@ -650,198 +656,83 @@ class PitrStore:
             return None
         try:
             owner, _ = self.epoch_store.get_owner(self.dataset)
-        except Exception:
-            return None
+        except Exception as exc:
+            raise PitrError(f"Failed to read authoritative owner.json epoch for {self.dataset}: {exc}") from exc
         if owner is None:
             return None
         return int(owner.get("epoch", 0) or 0)
 
-    def _ring_needs_repair(self, ring: Optional[Dict[str, Any]]) -> bool:
-        if ring is None or self.epoch_store is None:
-            return False
-        cur = self._owner_epoch_now()
-        if cur is None:
-            return False
-        writer = ring.get("writer_epoch")
-        if writer is None:
-            writer = ring.get("head_epoch", 0)
-        return int(writer or 0) < int(cur)
-
-    def _read_pack_uberblock(self, pack_key: str) -> Optional[Dict[str, Any]]:
-        st, _, blob_all = self.s3.get(pack_key)
-        if st != 200 or len(blob_all) < TRAILER_SIZE:
-            return None
+    @staticmethod
+    def _handover_abandon_secs(abandon_secs: Optional[float] = None) -> float:
+        if abandon_secs is None:
+            abandon_secs = os.environ.get("KEELSTATE_HANDOVER_ABANDON_SECS", "30")
         try:
-            _m_off, _m_len, u_off, u_len, _dig = parse_kpack_trailer(blob_all[-TRAILER_SIZE:])
-            magic = KPACK_END
-        except Exception:
-            return None
-        if magic != KPACK_END:
-            return None
-        blob = blob_all[u_off : u_off + u_len]
-        if len(blob) != u_len:
-            return None
-        try:
-            ub = json.loads(blob.decode("utf-8"))
-        except Exception:
-            return None
-        if not verify_canonical_sha256(ub):
-            return None
-        return ub
-
-    def _rebuild_entries_from_packs(self, ring: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Rebuild ring entries from uberblocks stored in packs that still exist.
-
-        Packs named by a pending marker were never published and are skipped.
-        A pack whose uberblock epoch is below the ring writer epoch and whose txg is
-        absent from the ring is treated as unpublished or already superseded only if
-        it is pending. Otherwise an existing pack is a committed snapshot whose entry
-        may have been removed by a deposed prune.
-        """
-        pending, _stale = self._pending_packs(now_utc())
-        by_txg: Dict[int, Dict[str, Any]] = {}
-        for e in ring.get("entries", []):
-            if isinstance(e, dict) and verify_canonical_sha256(e):
-                by_txg[int(e["txg"])] = e
-        for obj in self.s3.list_objects_meta(self.packs_prefix()):
-            k = obj["key"]
-            if not k.startswith(self.packs_prefix()) or not _PACK_NAME_RE.match(k[len(self.packs_prefix()):]):
-                continue
-            if k in pending:
-                continue
-            ub = self._read_pack_uberblock(k)
-            if not ub or ub.get("dataset") not in (None, self.dataset):
-                continue
-            txg = int(ub.get("txg", -1))
-            if txg < 0:
-                continue
-            prev = by_txg.get(txg)
-            if prev is None:
-                by_txg[txg] = ub
-        return [by_txg[t] for t in sorted(by_txg)]
-
-    def _repair_ring_if_stale_writer(self, ring: Optional[Dict[str, Any]], etag: Optional[str], op: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        if ring is None or not self._ring_needs_repair(ring):
-            return ring, etag
-        if ring.get("handover_baseline") is not None:
-            base = ring.get("handover_baseline") or []
-            by_txg = {int(e["txg"]): e for e in base if isinstance(e, dict)}
-            cur_owner = self._owner_epoch_now() or 0
-            for e in ring.get("entries", []):
-                if isinstance(e, dict) and int(e.get("epoch", 0) or 0) >= cur_owner:
-                    by_txg[int(e["txg"])] = e
-            rebuilt = [by_txg[t] for t in sorted(by_txg)]
-        else:
-            rebuilt = self._rebuild_entries_from_packs(ring)
-        repaired = dict(ring)
-        repaired["entries"] = rebuilt
-        if rebuilt:
-            repaired["head_txg"] = max(int(e["txg"]) for e in rebuilt)
-        else:
-            repaired["head_txg"] = 0
-        return repaired, etag
-
-
-
-    def _view_repaired_ring(self, ring: Dict[str, Any]) -> Dict[str, Any]:
-        """If this ring was written by an older owner epoch, show the handover baseline instead of a shortened list."""
-        if self.epoch_store is None or getattr(self, "ignore_handover_pending", False):
-            return ring
-        try:
-            stale = self._ring_needs_repair(ring) or bool(ring.get("handover_pending"))
-        except Exception:
-            return ring
-        if not stale:
-            return ring
-        try:
-            base = self._load_handover_baseline()
-        except Exception:
-            base = None
-        if base is None or not base.get("open", False):
-            return ring
-        if ring.get("handover_id") and base.get("handover_id") and ring.get("handover_id") != base.get("handover_id"):
-            return ring
-        if (not ring.get("handover_pending")) and ("writer_epoch" not in ring):
-            return ring
-        if True:
-            by_txg = {int(e["txg"]): e for e in base.get("entries", []) if isinstance(e, dict)}
-            owner_now = self._owner_epoch_now() or 0
-            for e in ring.get("entries", []):
-                if isinstance(e, dict) and int(e.get("epoch", 0) or 0) >= owner_now:
-                    by_txg[int(e["txg"])] = e
-            rebuilt = [by_txg[t] for t in sorted(by_txg)]
-        view = dict(ring)
-        view["entries"] = rebuilt
-        view["head_txg"] = max((int(e["txg"]) for e in rebuilt), default=0)
-        return view
-
+            seconds = float(abandon_secs)
+            return max(0.0, seconds) if math.isfinite(seconds) else 30.0
+        except ValueError:
+            return 30.0
 
     def recover_abandoned_handover(self, abandon_secs: Optional[float] = None) -> Dict[str, Any]:
-        """Finish an abandoned PITR handover without rebuilding history from packs.
+        """Clear an abandoned handover_pending flag via conditional If-Match CAS on ring.json.
 
-        Clears handover_pending only when the freeze is older than abandon_secs,
-        so an active handover is not stolen. Idempotent if nothing is pending.
-        Keeps the entries already stored in ring.json.
+        Verifies ring integrity before writing, preserves all stored entries, advances
+        generation, and reports recovered=True only when the CAS PUT actually commits.
         """
-        if abandon_secs is None:
-            abandon_secs = float(os.environ.get("KEELSTATE_HANDOVER_ABANDON_SECS", "30"))
+        thresh = self._handover_abandon_secs(abandon_secs)
         for _ in range(8):
-            ring, etag, warns = self.read_ring(verify=False)
+            ring, etag, warns = self.read_ring(verify=True)
             if ring is None or not ring.get("handover_pending"):
                 return {"recovered": False, "reason": "not_pending"}
+            self._assert_ring_intact(ring, warns, "handover recovery")
             started = ring.get("handover_started_at")
-            if started is not None and (time.time() - float(started)) < float(abandon_secs):
+            if started is not None and (time.time() - float(started)) < thresh:
                 return {"recovered": False, "reason": "handover_active"}
-            ring = dict(ring)
-            ring.pop("handover_pending", None)
-            ring.pop("handover_started_at", None)
-            owner_now = self._owner_epoch_now()
-            if owner_now is not None:
-                ring["writer_epoch"] = int(owner_now)
-            ring["fence_nonce"] = os.urandom(8).hex()
-            ring["sha256"] = compute_canonical_sha256(ring)
-            body = canonical_json_bytes(ring, omit_sha256=False)
-            if etag:
-                st, _, err = self.s3.put(self.ring_key(), body, if_match=etag, content_type="application/json")
-            else:
-                st, _, err = self.s3.put(self.ring_key(), body, content_type="application/json")
+            if not etag:
+                raise PitrError("Missing ETag on ring.json; refusing unconditional handover recovery PUT")
+            updated = dict(ring)
+            updated.pop("handover_pending", None)
+            updated.pop("handover_id", None)
+            updated.pop("handover_started_at", None)
+            cur_ep = max(self._ring_owner_epoch(ring), self._owner_epoch_now() or 0)
+            updated["owner_epoch"] = cur_ep
+            updated["writer_epoch"] = cur_ep
+            updated["generation"] = self._ring_generation(ring) + 1
+            updated["fence_nonce"] = os.urandom(8).hex()
+            updated["sha256"] = compute_canonical_sha256(updated)
+            body = canonical_json_bytes(updated, omit_sha256=False)
+            st, _, err = self.s3.put(self.ring_key(), body, if_match=etag, content_type="application/json")
             if st in (200, 201, 204):
-                try:
-                    self._close_handover_baseline(ring.get("handover_id"))
-                except Exception:
-                    pass
-                return {"recovered": True}
+                return {"recovered": True, "generation": updated["generation"], "owner_epoch": cur_ep}
             if st == 412:
                 continue
             raise PitrError(f"Failed to recover abandoned PITR handover (HTTP {st})")
         raise PitrError("Could not recover abandoned PITR handover after repeated conflicts")
 
-    def prepare_ring_handover(self) -> Dict[str, Any]:
-        """Freeze PITR ring writers before the owner epoch advances.
+    def prepare_ring_handover(self, only_if_exists: bool = False) -> Dict[str, Any]:
+        """Freeze ring.json in a single conditional CAS before owner.json advances.
 
-        Sets handover_pending on ring.json first, which changes its ETag, then saves
-        the frozen entries to handover-baseline.json with a conditional PUT.
+        Changing ring.json's ETag before promote_epoch guarantees any in-flight conditional
+        PUT from the previous owner fails with HTTP 412. When only_if_exists=True and
+        ring.json is 404, returns prepared=False with 0 PUTs.
         """
-        for _ in range(40):
+        thresh = self._handover_abandon_secs()
+        deadline = time.monotonic() + max(10.0, thresh + 5.0)
+        cas_retries = 0
+        max_cas_retries = 16
+        while time.monotonic() < deadline:
             ring, etag, warns = self.read_ring(verify=True)
-            if ring is not None:
-                self._assert_ring_intact(ring, warns, "handover prepare")
-                if ring.get("handover_pending"):
-                    rec = self.recover_abandoned_handover()
-                    if rec.get("recovered"):
-                        continue
-                    time.sleep(0.25)
-                    continue
-            entries = list(ring.get("entries", [])) if ring else []
-            handover_id = os.urandom(8).hex()
-            from_epoch = self._owner_epoch_now()
             if ring is None:
+                if only_if_exists:
+                    return {"prepared": False, "exists": False}
+                handover_id = os.urandom(8).hex()
                 frozen = {
                     "schema_version": SCHEMA_VERSION,
                     "dataset": self.dataset,
                     "head_txg": 0,
                     "head_epoch": 0,
+                    "owner_epoch": 0,
                     "writer_epoch": 0,
+                    "generation": 1,
                     "active_generation": None,
                     "updated_at": format_rfc3339(),
                     "max_entries": DEFAULT_MAX_RING_ENTRIES,
@@ -852,111 +743,170 @@ class PitrStore:
                     "fence_nonce": os.urandom(8).hex(),
                 }
                 frozen["sha256"] = compute_canonical_sha256(frozen)
-                st, _, err = self.s3.put(self.ring_key(), canonical_json_bytes(frozen, omit_sha256=False), if_none_match="*", content_type="application/json")
+                st, _, err = self.s3.put(
+                    self.ring_key(),
+                    canonical_json_bytes(frozen, omit_sha256=False),
+                    if_none_match="*",
+                    content_type="application/json",
+                )
             else:
+                self._assert_ring_intact(ring, warns, "handover prepare")
+                if ring.get("handover_pending"):
+                    started = ring.get("handover_started_at")
+                    if started is None or (time.time() - float(started)) >= thresh:
+                        rec = self.recover_abandoned_handover()
+                        if rec.get("recovered") or rec.get("reason") == "not_pending":
+                            continue
+                    if time.monotonic() >= deadline:
+                        raise PitrError("Could not prepare PITR ring handover: another handover is still active")
+                    time.sleep(0.25)
+                    continue
+                if not etag:
+                    raise PitrError("Missing ETag on ring.json; refusing unconditional handover prepare PUT")
+                handover_id = os.urandom(8).hex()
+                cur_ep = self._ring_owner_epoch(ring)
                 frozen = dict(ring)
+                frozen["owner_epoch"] = cur_ep
+                frozen["writer_epoch"] = cur_ep
+                frozen["generation"] = self._ring_generation(ring) + 1
                 frozen["handover_pending"] = True
                 frozen["handover_id"] = handover_id
                 frozen["handover_started_at"] = time.time()
                 frozen["fence_nonce"] = os.urandom(8).hex()
                 frozen["sha256"] = compute_canonical_sha256(frozen)
-                st, _, err = self.s3.put(self.ring_key(), canonical_json_bytes(frozen, omit_sha256=False), if_match=etag, content_type="application/json")
+                st, _, err = self.s3.put(
+                    self.ring_key(),
+                    canonical_json_bytes(frozen, omit_sha256=False),
+                    if_match=etag,
+                    content_type="application/json",
+                )
+            if st in (200, 201, 204):
+                return {"prepared": True, "exists": True, "handover_id": handover_id, "generation": frozen["generation"]}
+            if st == 412:
+                cas_retries += 1
+                if cas_retries >= max_cas_retries or time.monotonic() >= deadline:
+                    raise PitrError("Could not prepare PITR ring handover after repeated conflicts")
+                time.sleep(min(0.25, 0.05 * cas_retries))
+                continue
+            raise PitrError(f"Failed to prepare PITR ring handover (HTTP {st})")
+
+        raise PitrError("Timed out preparing PITR ring handover")
+
+    def ensure_handover_freeze(
+        self,
+        handover_id: Optional[str],
+        only_if_exists: bool = False,
+        min_remaining_secs: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Verify our handover freeze is still active and fresh; if expired/recovered, re-acquire via CAS.
+
+        Re-acquiring bumps ring.json's ETag & generation via conditional PUT If-Match BEFORE
+        owner.json advances, making any stalled old-owner If-Match PUT fail with HTTP 412.
+        """
+        thresh = self._handover_abandon_secs()
+        min_rem = (thresh * 0.5) if min_remaining_secs is None else max(0.0, float(min_remaining_secs))
+        ring, _, warns = self.read_ring(verify=True)
+        if ring is None:
+            if only_if_exists:
+                return {"prepared": False, "exists": False, "handover_id": None, "reacquired": False}
+            res = self.prepare_ring_handover(only_if_exists=False)
+            res["reacquired"] = True
+            return res
+        self._assert_ring_intact(ring, warns, "handover freeze verify")
+        if (
+            handover_id
+            and ring.get("handover_pending")
+            and ring.get("handover_id") == handover_id
+        ):
+            started = ring.get("handover_started_at")
+            if started is not None and (thresh - (time.time() - float(started))) >= min_rem:
+                return {
+                    "prepared": True,
+                    "exists": True,
+                    "handover_id": handover_id,
+                    "generation": self._ring_generation(ring),
+                    "reacquired": False,
+                }
+        # Freeze expired, was recovered by another host, or is close to expiry: atomically re-acquire.
+        res = self.prepare_ring_handover(only_if_exists=only_if_exists)
+        res["reacquired"] = True
+        return res
+
+    def abort_ring_handover(self, handover_id: Optional[str]) -> Dict[str, Any]:
+        """Unfreeze ring.json via conditional CAS if promote_epoch failed and this handover still owns the freeze."""
+        if not handover_id:
+            return {"aborted": False}
+        for _ in range(8):
+            ring, etag, warns = self.read_ring(verify=True)
+            if ring is None or not ring.get("handover_pending") or ring.get("handover_id") != handover_id:
+                return {"aborted": False}
+            self._assert_ring_intact(ring, warns, "handover abort")
+            if not etag:
+                raise PitrError("Missing ETag on ring.json; refusing unconditional handover abort PUT")
+            cur_ep = max(self._ring_owner_epoch(ring), self._owner_epoch_now() or 0)
+            unfrozen = dict(ring)
+            unfrozen.pop("handover_pending", None)
+            unfrozen.pop("handover_id", None)
+            unfrozen.pop("handover_started_at", None)
+            unfrozen["owner_epoch"] = cur_ep
+            unfrozen["writer_epoch"] = cur_ep
+            unfrozen["generation"] = self._ring_generation(ring) + 1
+            unfrozen["fence_nonce"] = os.urandom(8).hex()
+            unfrozen["sha256"] = compute_canonical_sha256(unfrozen)
+            st, _, err = self.s3.put(
+                self.ring_key(),
+                canonical_json_bytes(unfrozen, omit_sha256=False),
+                if_match=etag,
+                content_type="application/json",
+            )
+            if st in (200, 201, 204):
+                return {"aborted": True, "generation": unfrozen["generation"]}
             if st == 412:
                 continue
-            if st not in (200, 201, 204):
-                raise PitrError(f"Failed to prepare PITR ring handover (HTTP {st})")
-            baseline = {
-                "schema_version": SCHEMA_VERSION,
-                "dataset": self.dataset,
-                "entries": entries,
-                "head_txg": int(ring.get("head_txg", 0) or 0) if ring else 0,
-                "open": True,
-                "handover_id": handover_id,
-                "from_epoch": from_epoch,
-            }
-            baseline["sha256"] = compute_canonical_sha256(baseline)
-            bbody = canonical_json_bytes(baseline, omit_sha256=False)
-            bst0, betag, _ = self.s3.get(self.handover_baseline_key())
-            if bst0 == 404:
-                bst, _, _ = self.s3.put(self.handover_baseline_key(), bbody, if_none_match="*", content_type="application/json")
-            elif 200 <= bst0 < 300 and betag:
-                bst, _, _ = self.s3.put(self.handover_baseline_key(), bbody, if_match=betag, content_type="application/json")
-            else:
-                raise PitrError(f"Failed to read handover baseline after prepare (HTTP {bst0})")
-            if bst == 412:
-                bst0, betag, _ = self.s3.get(self.handover_baseline_key())
-                if 200 <= bst0 < 300 and betag:
-                    bst, _, _ = self.s3.put(self.handover_baseline_key(), bbody, if_match=betag, content_type="application/json")
-            if not (200 <= bst < 300):
-                raise PitrError(f"Failed to save handover baseline (HTTP {bst})")
-            return {"prepared": True, "handover_id": handover_id}
-        raise PitrError("Could not prepare PITR ring handover after repeated conflicts")
+            raise PitrError(f"Failed to abort PITR ring handover (HTTP {st})")
+        raise PitrError("Could not abort PITR ring handover after repeated conflicts")
 
-    def _load_handover_baseline(self) -> Optional[Dict[str, Any]]:
-        st, _, data = self.s3.get(self.handover_baseline_key())
-        if st == 404:
-            return None
-        if not (200 <= st < 300):
-            raise PitrError(f"Failed to read handover baseline (HTTP {st})")
-        base = json.loads(data.decode("utf-8"))
-        if not verify_canonical_sha256(base):
-            raise RingCorruptError("handover baseline checksum mismatch")
-        return base
+    def fence_ring_after_handover(
+        self,
+        owner_epoch: Optional[int] = None,
+        handover_id: Optional[str] = None,
+        only_if_exists: bool = False,
+        allow_catchup: bool = False,
+    ) -> Dict[str, Any]:
+        """Advance ring owner_epoch + generation and clear handover_pending via conditional CAS.
 
-
-    def _close_handover_baseline(self, handover_id: Optional[str] = None) -> None:
-        st, etag, data = self.s3.get(self.handover_baseline_key())
-        if st == 404:
-            return
-        if not (200 <= st < 300):
-            raise PitrError(f"Failed to read handover baseline (HTTP {st})")
-        base = json.loads(data.decode("utf-8"))
-        if not verify_canonical_sha256(base):
-            raise RingCorruptError("handover baseline checksum mismatch")
-        if not base.get("open", False):
-            return
-        if handover_id is not None and base.get("handover_id") not in (None, handover_id):
-            return
-        base = dict(base)
-        base["open"] = False
-        base["sha256"] = compute_canonical_sha256(base)
-        body = canonical_json_bytes(base, omit_sha256=False)
-        if etag:
-            pst, _, _ = self.s3.put(self.handover_baseline_key(), body, if_match=etag, content_type="application/json")
-        else:
-            pst, _, _ = self.s3.put(self.handover_baseline_key(), body, content_type="application/json")
-        if pst == 412:
-            return
-        if not (200 <= pst < 300):
-            raise PitrError(f"Failed to close handover baseline (HTTP {pst})")
-
-    def fence_ring_after_handover(self, owner_epoch: Optional[int] = None, handover_id: Optional[str] = None) -> Dict[str, Any]:
-        """R-04: after ownership moves, rewrite ring.json so in-flight If-Match writes from the old owner fail.
-
-        Creates an empty ring when none exists, so a first-snapshot If-None-Match:* from the old owner fails.
-        Retries on 412 because a concurrent legitimate writer may have updated the ring.
+        Never rolls back committed entries in ring.json. Refuses to regress owner_epoch or
+        steal a different active handover_id.
         """
         prev_override = getattr(self, "_owner_epoch_override", None)
         if owner_epoch is not None:
             self._owner_epoch_override = int(owner_epoch)
         try:
-            return self._fence_ring_after_handover_inner(handover_id)
+            return self._fence_ring_after_handover_inner(handover_id=handover_id, only_if_exists=only_if_exists, allow_catchup=allow_catchup)
         finally:
             self._owner_epoch_override = prev_override
 
-    def _fence_ring_after_handover_inner(self, handover_id: Optional[str] = None) -> Dict[str, Any]:
+    def _fence_ring_after_handover_inner(
+        self,
+        handover_id: Optional[str] = None,
+        only_if_exists: bool = False,
+        allow_catchup: bool = False,
+    ) -> Dict[str, Any]:
         for _ in range(8):
-            ring, etag, warns = self.read_ring(verify=False)
-            if ring is not None and not verify_canonical_sha256(ring):
-                warns = ["ring.json envelope sha256 mismatch"]
-            if ring is not None:
-                self._assert_ring_intact(ring, warns, "handover fence")
+            ring, etag, warns = self.read_ring(verify=True)
+            target_ep = self._owner_epoch_now()
             if ring is None:
+                if only_if_exists:
+                    return {"fenced": False, "created": False}
+                ep = int(target_ep or 0)
                 empty = {
                     "schema_version": SCHEMA_VERSION,
                     "dataset": self.dataset,
                     "head_txg": 0,
                     "head_epoch": 0,
+                    "owner_epoch": ep,
+                    "writer_epoch": ep,
+                    "generation": 1,
                     "active_generation": None,
                     "updated_at": format_rfc3339(),
                     "max_entries": DEFAULT_MAX_RING_ENTRIES,
@@ -967,64 +917,102 @@ class PitrStore:
                 body = canonical_json_bytes(empty, omit_sha256=False)
                 st, _, err = self.s3.put(self.ring_key(), body, if_none_match="*", content_type="application/json")
                 if st in (200, 201, 204):
-                    self._close_handover_baseline(handover_id)
-                    return {"fenced": True, "created": True}
+                    return {"fenced": True, "created": True, "generation": 1, "owner_epoch": ep}
                 if st == 412:
                     continue
                 raise PitrError(f"Failed to create PITR fence ring (HTTP {st})")
-            ring = dict(ring)
-            base = self._load_handover_baseline()
-            ring_hid = ring.get("handover_id")
-            if ring_hid is None and base is not None and base.get("open", False):
-                ring_hid = base.get("handover_id")
-            if handover_id is not None and ring_hid is not None and ring_hid != handover_id:
-                raise PitrError("PITR ring fence skipped: ring belongs to a different handover")
-            legacy_commit = (not ring.get("handover_pending")) and ("writer_epoch" not in ring)
-            if base is not None and base.get("open", False) and not legacy_commit and (ring.get("handover_pending") or self._ring_needs_repair(ring)):
-                by_txg = {int(e["txg"]): e for e in base.get("entries", []) if isinstance(e, dict)}
-                owner_now = self._owner_epoch_now() or 0
-                for e in ring.get("entries", []):
-                    if isinstance(e, dict) and int(e.get("epoch", 0) or 0) >= owner_now:
-                        by_txg[int(e["txg"])] = e
-                ring["entries"] = [by_txg[t] for t in sorted(by_txg)]
-                ring["head_txg"] = max(by_txg) if by_txg else 0
-            elif self._ring_needs_repair(ring):
-                pass  # Do not infer publication from packs that still exist.
-            owner_now = self._owner_epoch_now()
-            if owner_now is not None:
-                ring["writer_epoch"] = int(owner_now)
-            ring.pop("handover_pending", None)
-            ring["fence_nonce"] = os.urandom(8).hex()
-            ring["sha256"] = compute_canonical_sha256(ring)
-            body = canonical_json_bytes(ring, omit_sha256=False)
+            self._assert_ring_intact(ring, warns, "handover fence")
+            ring_ep = self._ring_owner_epoch(ring)
+            if target_ep is not None and ring_ep > int(target_ep) and not allow_catchup:
+                raise EpochFencedError(
+                    f"PITR ring fence refused: ring owner_epoch={ring_ep} > target_epoch={target_ep}"
+                )
+            if ring.get("handover_pending"):
+                ring_hid = ring.get("handover_id")
+                if handover_id is not None and ring_hid is not None and ring_hid != handover_id:
+                    raise PitrError("PITR ring fence refused: ring belongs to a different active handover")
+                if handover_id is None and ring_hid is not None:
+                    started = ring.get("handover_started_at")
+                    expired = started is None or (time.time() - float(started)) >= self._handover_abandon_secs()
+                    advanced = target_ep is not None and int(target_ep) > ring_ep
+                    if not (expired or advanced):
+                        raise PitrError("PITR ring fence refused: ring belongs to another active handover")
+            # R4-02: ALWAYS execute the conditional PUT (generation++, new fence_nonce, new ETag)
+            # even when ring_ep == target_ep, so a repeated/idempotent fence invalidates any in-flight
+            # conditional PUT that read the pre-fence ETag.
+            if not etag:
+                raise PitrError("Missing ETag on ring.json; refusing unconditional handover fence PUT")
+            fenced = dict(ring)
+            new_ep = max(ring_ep, int(target_ep or 0))
+            fenced["owner_epoch"] = new_ep
+            fenced["writer_epoch"] = new_ep
+            fenced["generation"] = self._ring_generation(ring) + 1
+            fenced.pop("handover_pending", None)
+            fenced.pop("handover_id", None)
+            fenced.pop("handover_started_at", None)
+            fenced["fence_nonce"] = os.urandom(8).hex()
+            fenced["sha256"] = compute_canonical_sha256(fenced)
+            body = canonical_json_bytes(fenced, omit_sha256=False)
             st, _, err = self.s3.put(self.ring_key(), body, if_match=etag, content_type="application/json")
             if st in (200, 201, 204):
-                self._close_handover_baseline(handover_id)
-                return {"fenced": True, "created": False}
+                return {"fenced": True, "created": False, "generation": fenced["generation"], "owner_epoch": new_ep}
             if st == 412:
                 continue
             raise PitrError(f"Failed to fence PITR ring (HTTP {st})")
         raise PitrError("Could not fence PITR ring after repeated conflicts")
 
-    def _put_ring_cas(self, ring: Dict[str, Any], prev_etag: Optional[str]) -> str:
+    def _read_unfrozen_ring_for_write(self, context: str) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str]]:
+        """Read ring.json for a non-handover mutator, recovering an expired handover in a bounded loop."""
+        for _ in range(4):
+            ring, prev_etag, warns = self.read_ring(verify=True)
+            if context != "prune":
+                self._assert_ring_intact(ring, warns, context)
+            if ring is None or not ring.get("handover_pending"):
+                return ring, prev_etag, warns
+            rec = self.recover_abandoned_handover()
+            if rec.get("recovered") or rec.get("reason") == "not_pending":
+                continue
+            raise RingConflictError(
+                f"PITR ring handover is in progress for {self.dataset}; refusing {context}"
+            )
+        raise RingConflictError(
+            f"PITR ring handover remained active for {self.dataset}; refusing {context}"
+        )
+
+    def _put_ring_cas(
+        self,
+        ring: Dict[str, Any],
+        prev_etag: Optional[str],
+        prev_ring: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        # Never allow a non-handover mutator to bypass or clear an active handover freeze.
+        if (prev_ring is not None and prev_ring.get("handover_pending")) or ring.get("handover_pending"):
+            raise RingConflictError(
+                f"PITR ring handover is in progress for {self.dataset}; refusing non-handover CAS PUT"
+            )
+        if prev_ring is not None and not prev_etag:
+            raise PitrError("Missing ETag on existing ring.json; refusing unconditional CAS PUT")
         # Re-verify authoritative owner.json lease immediately before CAS commit to close upload-time TOCTOU
         if self.epoch_store is not None:
-            self._verify_epoch_lease(int(ring.get("head_epoch", 0) or 0))
-        current, _, _ = self.read_ring(verify=False)
-        if current is not None and current.get("handover_pending") and not getattr(self, "ignore_handover_pending", False):
-            raise RingConflictError(
-                f"PITR ring handover is in progress for {self.dataset}; refusing ring write"
-            )
-        if self.epoch_store is not None:
-            ring["writer_epoch"] = int(self._verify_epoch_lease(int(ring.get("head_epoch", 0) or 0)))
+            cur_ep = int(self._verify_epoch_lease(int(ring.get("head_epoch", 0) or 0)))
         else:
-            ring["writer_epoch"] = int(ring.get("head_epoch", 0) or 0)
+            cur_ep = int(ring.get("head_epoch", 0) or 0)
+        if prev_ring is not None:
+            self._assert_ring_epoch_monotonic(prev_ring, cur_ep)
+            prev_gen = self._ring_generation(prev_ring)
+        else:
+            prev_gen = self._ring_generation(ring)
+        ring["owner_epoch"] = cur_ep
+        ring["writer_epoch"] = cur_ep
+        ring["generation"] = prev_gen + 1
         ring.pop("handover_pending", None)
+        ring.pop("handover_id", None)
+        ring.pop("handover_started_at", None)
+        ring["sha256"] = compute_canonical_sha256(ring)
+        body = canonical_json_bytes(ring, omit_sha256=False)
         # Set only once the conditional PUT is about to be sent; an interrupt before this point
         # (e.g. during the lease read) is a confirmed non-commit.
         self._ring_put_dispatched = True
-        ring["sha256"] = compute_canonical_sha256(ring)
-        body = canonical_json_bytes(ring, omit_sha256=False)
         if prev_etag is None:
             st, new_etag, err = self.s3.put(
                 self.ring_key(), body, if_none_match="*", content_type="application/json"
@@ -1037,8 +1025,6 @@ class PitrStore:
             raise RingConflictError(f"CAS conflict (HTTP 412) updating {self.ring_key()}")
         if not (200 <= st < 300):
             raise PitrError(f"Failed to PUT ring.json (HTTP {st}): {err.decode(errors='replace')[:200]}")
-        if getattr(self, "ignore_handover_pending", False):
-            self._close_handover_baseline()
         return new_etag or ""
 
     # ---- Selector Resolution (--at) ----
@@ -1161,8 +1147,7 @@ class PitrStore:
     ) -> Dict[str, Any]:
         """Create a new CoW snapshot of source_dir and commit to ring.json via CAS."""
         epoch = self._verify_epoch_lease(expected_epoch)
-        ring, prev_etag, r_warns = self.read_ring(verify=True)
-        self._assert_ring_intact(ring, r_warns, "snapshot")
+        ring, prev_etag, r_warns = self._read_unfrozen_ring_for_write("snapshot")
         self._assert_ring_epoch_monotonic(ring, epoch)
 
         prev_ub: Optional[Dict[str, Any]] = None
@@ -1373,7 +1358,7 @@ class PitrStore:
                 "max_entries": max_entries,
                 "entries": entries,
             }
-            self._put_ring_cas(new_ring, prev_etag)
+            self._put_ring_cas(new_ring, prev_etag, prev_ring=ring)
             self._clear_pending(pending_marker)
             return {
                 "skipped": False,
@@ -1587,8 +1572,7 @@ class PitrStore:
         else:
             dest = os.path.abspath(target_dir if promote else to_dir)  # type: ignore[arg-type]
             os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-            stage_dir = f"{dest}.partial.{os.getpid()}.{int(time.time()*1000)}"
-            os.makedirs(stage_dir, exist_ok=True)
+            stage_dir = tempfile.mkdtemp(prefix=".keelstate-partial-", dir=os.path.dirname(dest))
 
         sqlite_verified: List[Dict[str, Any]] = []
         reconstructed_entries: List[Dict[str, Any]] = []
@@ -1697,13 +1681,10 @@ class PitrStore:
                 }
 
             # Round 3 (R-03): serialize promotions into the same target across processes.
-# Fixed host-wide location so processes with different TMPDIR share the same lock.
+            # Fixed host-wide location so processes with different TMPDIR share the same lock.
             lock_dir = os.path.join("/var/tmp", "keelstate-promote-locks")
             os.makedirs(lock_dir, exist_ok=True)
-            lock_fd = os.open(
-                os.path.join(lock_dir, hashlib.sha256(os.path.realpath(dest).encode()).hexdigest() + ".lock"),
-                os.O_RDWR | os.O_CREAT, 0o644,
-            )
+            lock_path = os.path.join(lock_dir, hashlib.sha256(os.path.realpath(dest).encode()).hexdigest() + ".lock")
             prev_term = None
             def _on_term(signum, frame):
                 raise PromoteTerminatedError(f"restore --promote terminated by signal {signum}")
@@ -1712,22 +1693,18 @@ class PitrStore:
             except ValueError:
                 prev_term = None  # not the main thread: cannot install a handler
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                return self._promote_locked(
-                    dest, stage_dir, ring, prev_etag, ub, manifest, epoch, warnings,
-                    reconstructed_entries, actual_merkle, sqlite_verified, pack_cache,
-                )
+                with bounded_lock(lock_path, timeout=60.0, permissions=0o644):
+                    return self._promote_locked(
+                        dest, stage_dir, ring, prev_etag, ub, manifest, epoch, warnings,
+                        reconstructed_entries, actual_merkle, sqlite_verified, pack_cache,
+                    )
             finally:
                 if prev_term is not None:
                     try:
                         signal.signal(signal.SIGTERM, prev_term)
                     except ValueError:
                         pass
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(lock_fd)
-        except Exception:
+        except BaseException:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 
@@ -1735,32 +1712,24 @@ class PitrStore:
         self, dest, stage_dir, ring, prev_etag, ub, manifest, epoch, warnings,
         reconstructed_entries, actual_merkle, sqlite_verified, pack_cache,
     ) -> Dict[str, Any]:
+        # Re-read the ring under the lock: verify unfrozen, intact, and lease/epoch monotonic BEFORE swap.
+        epoch = self._verify_epoch_lease(epoch)
+        ring2, etag2, warns2 = self._read_unfrozen_ring_for_write("restore --promote")
+        if ring2 is None:
+            raise SelectorError(f"No PITR ring found for {self.dataset}")
+        self._assert_ring_epoch_monotonic(ring2, epoch)
+        ring, prev_etag = ring2, etag2
+        # Forward-promoting restore: swap live dir + commit new forward TXG (0 duplicate chunk uploads!)
+        backup_old = f"{dest}.pre-restore.{os.getpid()}.{int(time.time()*1000)}"
+        had_old = os.path.exists(dest)
+        cas_state = "not_started"
+        pending_marker = None
         try:
-            # Re-read the ring under the lock: a previous promotion may have advanced it.
-            ring2, etag2, warns2 = self.read_ring(verify=True)
-            if ring2 is None:
-                raise SelectorError(f"No PITR ring found for {self.dataset}")
-            self._assert_ring_intact(ring2, warns2, "restore --promote")
-            ring, prev_etag = ring2, etag2
-            # Forward-promoting restore: swap live dir + commit new forward TXG (0 duplicate chunk uploads!)
-            backup_old = f"{dest}.pre-restore.{os.getpid()}.{int(time.time()*1000)}"
-            had_old = os.path.exists(dest)
             try:
                 if had_old:
                     os.rename(dest, backup_old)
                 os.rename(stage_dir, dest)
-            except BaseException:
-                if had_old and os.path.exists(backup_old) and not os.path.exists(dest):
-                    os.rename(backup_old, dest)
-                raise
-            # history-fix: keep backup_old until the forward ring CAS commit succeeds (see below).
 
-            # history-fix review: any failure after the local swap and before the forward ring CAS is
-            # resolved must roll the target back (previously only a CAS exception did).
-            unknown = False
-            cas_state = "not_started"
-            pending_marker = None
-            try:
                 # Commit forward Uberblock reusing all existing chunks (manifest-only delta pack)
                 valid, _ = self._valid_entries(ring)
                 head_ub = valid[-1]
@@ -1841,10 +1810,10 @@ class PitrStore:
                 # confirmed non-commit. BaseException (KeyboardInterrupt) goes through reconciliation too.
                 # Before dispatch the outcome of the CAS is unknown until proven otherwise, so an
                 # interrupt anywhere between dispatch and recording the result keeps both copies.
-                cas_state = "unknown"
                 self._ring_put_dispatched = False
                 try:
-                    self._put_ring_cas(new_ring, prev_etag)
+                    cas_state = "unknown"
+                    self._put_ring_cas(new_ring, prev_etag, prev_ring=ring)
                     cas_state = "committed"
                 except BaseException as cas_err:
                     try:
@@ -1866,7 +1835,6 @@ class PitrStore:
                         raise
                     else:
                         cas_state = "unknown"
-                        unknown = True
                         if not isinstance(cas_err, Exception):
                             raise
                         raise PromoteOutcomeUnknownError(
@@ -1876,20 +1844,11 @@ class PitrStore:
                             + (f"; pre-restore content kept at {backup_old}" if had_old else "")
                             + ". Inspect 'history list' before retrying."
                         ) from cas_err
-            except BaseException as post_err:
+            finally:
                 if cas_state == "committed":
-                    # The forward TXG is committed: keep the promoted content whatever happened afterwards.
+                    self._clear_pending(pending_marker)
                     if had_old:
                         shutil.rmtree(backup_old, ignore_errors=True)
-                    self._clear_pending(pending_marker)
-                    raise
-                if cas_state == "unknown" or unknown:
-                    raise
-                self._rollback_failed_promote(dest, backup_old, had_old)
-                raise
-            self._clear_pending(pending_marker)
-            if had_old:
-                shutil.rmtree(backup_old, ignore_errors=True)
 
             return {
                 "restored": True,
@@ -1904,8 +1863,14 @@ class PitrStore:
                 "warnings": warnings,
                 "metrics": self.s3.metrics(),
             }
-        except Exception:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        except BaseException:
+            if cas_state in ("not_started", "not_committed"):
+                # SIGTERM can arrive after rename succeeds but before it returns.
+                # The stage still exists only if the swap did not complete.
+                if not os.path.exists(stage_dir):
+                    self._rollback_failed_promote(dest, backup_old, had_old)
+                elif had_old and os.path.exists(backup_old) and not os.path.exists(dest):
+                    os.rename(backup_old, dest)
             raise
 
     # ---- GFS Prune & Fail-Closed 3-Phase Pack GC ----
@@ -1932,7 +1897,7 @@ class PitrStore:
                 "Pass unsafe_grace=True (CLI: --unsafe-grace) only when no writer can be running."
             )
         epoch = self._verify_epoch_lease(expected_epoch)
-        ring, prev_etag, warnings = self.read_ring(verify=True)
+        ring, prev_etag, warnings = self._read_unfrozen_ring_for_write("prune")
         self._assert_ring_epoch_monotonic(ring, epoch)
         if ring is None:
             return {"pruned_txgs": [], "deleted_packs": [], "metrics": self.s3.metrics()}
@@ -2012,7 +1977,7 @@ class PitrStore:
             new_ring["entries"] = retained
             new_ring["head_epoch"] = epoch
             new_ring["updated_at"] = format_rfc3339(now_dt)
-            self._put_ring_cas(new_ring, prev_etag)
+            self._put_ring_cas(new_ring, prev_etag, prev_ring=ring)
 
         # Phase 3: Grace-Window Sweep (re-verify epoch lease before any DELETE)
         if self.epoch_store is not None:
@@ -2027,6 +1992,10 @@ class PitrStore:
         committed_ring, _, c_warns = self.read_ring(verify=True)
         if committed_ring is None:
             raise GCAbortError("Committed ring vanished before Phase 2 mark; aborting sweep")
+        # P1-1: enforce ring fencing before any S3 DELETE (closes pre-owner.json-PUT stall window).
+        self._assert_ring_epoch_monotonic(committed_ring, epoch)
+        if committed_ring.get("handover_pending"):
+            raise RingConflictError(f"PITR ring handover is in progress for {self.dataset}; aborting prune sweep")
         committed_entries, c_ewarns = self._valid_entries(committed_ring)
         try:
             self._assert_ring_intact(committed_ring, [], "prune")

@@ -8,12 +8,14 @@ And optional monthly fleet usage snapshots at:
   <base_prefix>/_grail_meta/_usage/<YYYY-MM>/<host_id>.json
 Never logs or prints credentials.
 """
+from bot_ws_lib import WorkspaceBinding, bounded_mutex
 import datetime
 import hashlib
 import hmac
 import json
 import os
 import re
+import sys
 import threading
 import time
 import urllib
@@ -97,7 +99,7 @@ class CapTracker:
         self._read_reserved = 0
 
     def reserve(self, body_len: int) -> None:
-        with self._lock:
+        with bounded_mutex(self._lock, timeout=0.25):
             if self.max_requests is not None and self.request_count >= self.max_requests:
                 raise S3RemoteTimeoutError(f"S3 request cap exceeded ({self.max_requests})")
             if self.max_bytes is not None and (self.bytes_transferred + body_len) > self.max_bytes:
@@ -106,7 +108,7 @@ class CapTracker:
             self.bytes_transferred += body_len
 
     def remaining_bytes(self) -> Optional[int]:
-        with self._lock:
+        with bounded_mutex(self._lock, timeout=0.25):
             if self.max_bytes is None:
                 return None
             return max(0, self.max_bytes - self.bytes_transferred - self._read_reserved)
@@ -117,7 +119,7 @@ class CapTracker:
         Concurrent readers sharing this tracker cannot each consume the same remaining
         budget. Returns None when no byte cap is configured.
         """
-        with self._lock:
+        with bounded_mutex(self._lock, timeout=0.25):
             if self.max_bytes is None:
                 return None
             claim = max(0, self.max_bytes - self.bytes_transferred - self._read_reserved)
@@ -126,7 +128,7 @@ class CapTracker:
 
     def finish_read(self, claim: Optional[int], n: int) -> bool:
         """Release a read claim and charge the n bytes actually consumed. Returns True if over cap."""
-        with self._lock:
+        with bounded_mutex(self._lock, timeout=0.25):
             if claim is not None:
                 self._read_reserved -= claim
             self.bytes_transferred += n
@@ -154,6 +156,8 @@ class S3Client:
         usage_registry_dir: Optional[str] = None,
         usage_dataset: Optional[str] = None,
         max_get_attempts: int = 3,
+        write_binding: Optional[WorkspaceBinding] = None,
+        allow_ring_repair: bool = False,
     ) -> None:
         if not endpoint:
             raise S3ConfigError("S3 endpoint is required for S3Client")
@@ -173,6 +177,8 @@ class S3Client:
         self.max_bytes = self.cap_tracker.max_bytes
         self.usage_registry_dir = usage_registry_dir
         self.usage_dataset = usage_dataset
+        self.write_binding = write_binding
+        self.allow_ring_repair = allow_ring_repair
         self.max_get_attempts = max(1, int(max_get_attempts))
 
     @property
@@ -327,14 +333,21 @@ class S3Client:
         for attempt in range(max_attempts):
             self.cap_tracker.reserve(len(body))
             if r2_usage is not None and self.usage_registry_dir and self.usage_dataset:
-                r2_cls, sub_op = r2_usage.classify_http_op(method, key=key, query=query)
-                deltas = {r2_cls: 1}
-                if sub_op in ("put", "list", "multipart"):
-                    deltas[sub_op] = 1
                 try:
+                    r2_cls, sub_op = r2_usage.classify_http_op(method, key=key, query=query)
+                    deltas = {r2_cls: 1}
+                    if sub_op in ("put", "list", "multipart"):
+                        deltas[sub_op] = 1
                     r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # record_ops handles lock contention via the local spill first.
+                    try:
+                        print(f"WARNING: R2 usage accounting failed: {exc}", file=sys.stderr)
+                    except (OSError, ValueError):
+                        pass  # stderr may also be unavailable
+            if self.write_binding is not None and method.upper() not in ("GET", "HEAD"):
+                self.write_binding.check_write(self.endpoint, self.bucket, key,
+                                               allow_ring_repair=self.allow_ring_repair)
             try:
                 result = self._request_once(u, target, method, payload, headers, req_timeout)
                 if result[0] in (500, 502, 503, 504) and attempt + 1 < max_attempts:
@@ -609,6 +622,7 @@ class EpochStore:
         promote_id: Optional[str] = None,
         extra_fields: Optional[Dict[str, Any]] = None,
         initial_owner: Optional[Tuple[Optional[Dict[str, Any]], Optional[str]]] = None,
+        min_new_epoch: Optional[int] = None,
     ) -> Tuple[Dict[str, Any], Optional[str]]:
         """Advance the verified snapshot by conditional PUT, resolving ambiguous writes by ID."""
         key = self.owner_key(dataset)
@@ -634,7 +648,7 @@ class EpochStore:
             new_rec = {
                 "schema_version": 1,
                 "dataset": dataset,
-                "epoch": epoch + 1,
+                "epoch": max(epoch + 1, int(min_new_epoch or 0)),
                 "owner": host_id,
                 "generation": int(prev.get("generation", 0)) + 1,
                 "promote_id": pid,

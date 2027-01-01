@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -365,22 +367,282 @@ def branch_s3_url(cfg: Dict[str, Any], workspace: str, branch: str) -> str:
     return f"{cfg['s3_url'].rstrip('/')}/{workspace.strip('/')}/branches/{branch.strip('/')}"
 
 
+def safe_dataset_id(dataset_id) -> bool:
+    return (
+        isinstance(dataset_id, str) and bool(dataset_id)
+        and dataset_id not in (".", "..")
+        and "/" not in dataset_id and chr(92) not in dataset_id
+        and not any(ord(c) < 32 for c in dataset_id)
+    )
+
+
+def storage_identity(cfg):
+    return {
+        "s3_endpoint": str(cfg.get("s3_endpoint") or "").rstrip("/"),
+        "s3_bucket": cfg.get("bucket"),
+        "s3_prefix": str(cfg.get("prefix") or "").strip("/"),
+    }
+
+
+def matches_backend(record, cfg, partial=False):
+    if not isinstance(record, dict):
+        return False
+    for field, current, strip in (
+        ("s3_endpoint", cfg.get("s3_endpoint"), str.rstrip),
+        ("s3_bucket", cfg.get("bucket"), None),
+        ("s3_prefix", cfg.get("prefix"), str.strip),
+    ):
+        if partial and field not in record:
+            continue
+        saved = record.get(field)
+        if not saved or not current:
+            return False
+        if strip:
+            saved, current = strip(str(saved), "/"), strip(str(current), "/")
+        if saved != current:
+            return False
+    return True
+
+
+def reset_generation(directory: str) -> int:
+    data = read_json_safe(os.path.join(directory, "pitr-reset-gen.json"))
+    if isinstance(data, dict):
+        try:
+            return int(data.get("generation") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def generation_matches(directory, expected, cfg):
+    if type(expected) is not int or expected != reset_generation(directory):
+        return False
+    path = os.path.join(directory, "pitr-migration.json")
+    if not os.path.exists(path):
+        return expected == 0
+    migration = read_json_safe(path)
+    if not isinstance(migration, dict) or migration.get("generation") != expected:
+        return False
+    # Older verified resets already pinned their destination in the binding.
+    destination = migration.get("backend")
+    if "backend" not in migration and migration.get("verified"):
+        destination = read_json_safe(os.path.join(directory, "pitr-storage.json"))
+    return matches_backend(destination, cfg)
+
+
+class StorageBindingError(RuntimeError):
+    exit_code = 6
+
+    def __init__(self, reason, detail):
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+
+
+class WorkspaceBinding:
+    """Compare the exact destination to local evidence, independent of PITR mode.
+
+    The workspace/history lock serializes this check and any following mutation
+    against reset. A new unbound workspace may initialize without a remote probe.
+    """
+    def __init__(self, cfg, workspace):
+        if not safe_dataset_id(workspace):
+            raise StorageBindingError("dataset_unknown", "Invalid workspace name")
+        self.workspace = workspace
+        self.registry = cfg.get("registry_dir") or cfg["state_dir"]
+        self.directory = os.path.join(self.registry, "workspaces", workspace)
+        self.state_path = os.path.join(self.directory, "state.json")
+        if "bucket" not in cfg:
+            from s3_epoch import parse_s3_url
+            bucket, prefix = parse_s3_url(cfg["s3_url"])
+        else:
+            bucket, prefix = cfg["bucket"], cfg["prefix"]
+        self.cfg = {"bucket": bucket, "prefix": prefix, "s3_endpoint": cfg.get("s3_endpoint")}
+        self.backend = storage_identity(self.cfg)
+        self.url = f"s3://{bucket}/{str(prefix).strip('/')}".rstrip("/") + "/" + workspace
+
+    def _record(self, name):
+        path = os.path.join(self.directory, name)
+        try:
+            return read_state_strict(path)
+        except FileNotFoundError:
+            if not os.path.lexists(path):
+                return None
+        except (OSError, ValueError):
+            pass
+        raise StorageBindingError("invalid_storage_binding", f"Unreadable {name} for {self.workspace}")
+
+    def check(self, *, allow_ring_repair=False):
+        pin = self._record("pitr-storage.json")
+        intent = self._record("pitr-intent.json")
+        migration = self._record("pitr-migration.json")
+        generation = self._record("pitr-reset-gen.json")
+        repair = None
+        if migration is not None:
+            if migration.get("verified") is not True:
+                if (allow_ring_repair and isinstance(migration.get("repair"), dict)
+                        and matches_backend(pin, self.cfg)):
+                    repair = migration["repair"]
+                else:
+                    raise StorageBindingError("storage_reset_unverified",
+                                              f"Run grailctl pitr-check --dataset {self.workspace} before writing")
+            if (not generation or type(generation.get("generation")) is not int
+                    or not generation_matches(self.directory, migration.get("generation"), self.cfg)):
+                raise StorageBindingError("storage_reset_changed", "Reset generation or destination changed")
+            if not pin:
+                raise StorageBindingError("invalid_storage_binding", "Missing verified reset binding")
+        elif generation is not None:
+            raise StorageBindingError("storage_reset_changed", "Missing reset barrier")
+
+        state = self._record("state.json")
+        transition = self._record("promote_handover.json") or {}
+        records = [("pitr-storage.json", pin), ("pitr-intent.json", intent),
+                   ("promote_handover.json", transition.get("backend"))]
+        if pin is None:
+            health = self._record("pitr-health.json") or {}
+            if health.get("ok") is True and isinstance(health.get("backend"), dict):
+                records.append(("pitr-health.json", health["backend"]))
+        for name, rec in records:
+            if rec is not None and (not isinstance(rec, dict) or any(not rec.get(k) for k in self.backend)):
+                raise StorageBindingError("invalid_storage_binding", f"Incomplete binding in {name}")
+        records.extend([("state.json", state), ("pitr-enabled.json", self._record("pitr-enabled.json"))])
+        for source, rec in records:
+            if not rec:
+                continue
+            for key, current in self.backend.items():
+                if key not in rec:
+                    continue
+                saved = rec[key]
+                if key == "s3_endpoint":
+                    saved = str(saved).rstrip("/")
+                elif key == "s3_prefix":
+                    saved = str(saved).strip("/")
+                if saved != current:
+                    reason = "prefix_changed" if key == "s3_prefix" else "backend_changed"
+                    raise StorageBindingError(reason, f"{source} disagrees on {key} for {self.workspace}")
+        if state and state.get("s3_url") and state["s3_url"].rstrip("/") != self.url:
+            raise StorageBindingError("backend_changed", "Recorded ZeroFS URL differs")
+        return repair
+
+    @classmethod
+    def for_instance(cls, registry, workspace, state):
+        # Watchdogs have no CLI configuration. Use the instance's own destination.
+        if state.get("s3_bucket"):
+            return cls({"registry_dir": registry, "bucket": state["s3_bucket"],
+                        "prefix": state.get("s3_prefix", ""), "s3_endpoint": state.get("s3_endpoint")}, workspace)
+        import tomllib
+        with open(state["cfg_path"], "rb") as f:
+            parsed = tomllib.load(f)
+        url = parsed["storage"]["url"].rstrip("/")
+        return cls({"registry_dir": registry, "s3_url": url.rsplit("/", 1)[0],
+                    "s3_endpoint": parsed.get("aws", {}).get("endpoint")}, workspace)
+
+    def check_write(self, endpoint, bucket, key, *, allow_ring_repair=False):
+        prefix = self.backend["s3_prefix"]
+        if (endpoint.rstrip("/") != self.backend["s3_endpoint"] or bucket != self.backend["s3_bucket"]
+                or (prefix and not key.lstrip("/").startswith(prefix + "/"))):
+            raise StorageBindingError("backend_changed", "S3 request outside configured storage")
+        self.check(allow_ring_repair=allow_ring_repair)
+
+    def check_runtime(self, path, *, branch=None, sock_9p=None, allow_ring_repair=False):
+        self.check(allow_ring_repair=allow_ring_repair)
+        expected = self.url
+        if branch is not None:
+            if not safe_dataset_id(branch):
+                raise StorageBindingError("backend_changed", "Invalid branch")
+            expected += "/branches/" + branch
+        import tomllib
+        with open(path, "rb") as f:
+            parsed = tomllib.load(f)
+        if (parsed["storage"]["url"].rstrip("/") != expected
+                or parsed.get("aws", {}).get("endpoint", "").rstrip("/") != self.backend["s3_endpoint"]
+                or (sock_9p and parsed["servers"]["ninep"]["unix_socket"] != sock_9p)):
+            raise StorageBindingError("backend_changed", "ZeroFS runtime differs from binding")
+
+
+class LockTimeout(RuntimeError):
+    reason = "lock_timeout"
+    exit_code = 6
+
+
 @contextlib.contextmanager
-def workspace_lock(state_dir: str, workspace: str) -> Iterator[None]:
-    """Serialize all mutating lifecycle operations for a workspace via fcntl.flock."""
-    locks_dir = os.path.join(state_dir, "locks")
-    os.makedirs(locks_dir, exist_ok=True)
-    safe_name = re.sub(r"[^A-Za-z0-9._\-]+", "_", workspace)
-    lpath = os.path.join(locks_dir, f"{safe_name}.lock")
-    fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
+def bounded_lock(path, *, timeout, permissions=0o600):
+    """Try once at timeout zero. Never enter a blocking flock, even on retry.
+
+    For an open fd, lock a duplicate. The caller retains the lock until
+    the last descriptor for that open file description is closed.
+    """
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("Expected a finite non-negative lock timeout")
+    deadline = time.monotonic() + timeout
+    fd = os.dup(path) if isinstance(path, int) else os.open(path, os.O_CREAT | os.O_RDWR, permissions)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LockTimeout(f"Busy lock {path} after {timeout:g}s, retry") from exc
+                time.sleep(min(remaining, 0.025))
+        yield fd
+    finally:
+        # Close, don't LOCK_UN. A ZeroFS child can inherit the open file
+        # description, keeping its instance lock until the last close.
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def bounded_mutex(lock, *, timeout):
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("Expected a finite non-negative lock timeout")
+    if not lock.acquire(timeout=timeout):
+        raise LockTimeout(f"Busy counter mutex after {timeout:g}s")
+    try:
         yield
     finally:
+        lock.release()
+
+
+@contextlib.contextmanager
+def workspace_lock(state_dir: str, workspace: str, *, mode: str = "lifecycle",
+                   timeout: float = 60.0) -> Iterator[bool]:
+    """Order history before lifecycle. Supervision can proceed without history."""
+    if mode not in ("lifecycle", "history", "reconcile", "fence"):
+        raise ValueError(f"Unknown workspace lock mode: {mode}")
+    locks_dir = os.path.join(state_dir, "locks")
+    os.makedirs(locks_dir, exist_ok=True)
+    base = os.path.join(locks_dir, re.sub(r"[^A-Za-z0-9._\-]+", "_", workspace))
+    if mode in ("reconcile", "fence"):
+        timeout = min(timeout, 0.35)
+    with contextlib.ExitStack() as stack:
+        history_locked = False
+        if mode != "fence":
+            try:
+                stack.enter_context(bounded_lock(base + ".history", timeout=0 if mode == "reconcile" else timeout))
+                history_locked = True
+            except LockTimeout:
+                if mode != "reconcile":
+                    raise
+        if mode != "history":
+            stack.enter_context(bounded_lock(base + ".lock", timeout=timeout))
+        yield history_locked
+
+
+@contextlib.contextmanager
+def try_workspace_lock(state_dir, workspace, *, mode="lifecycle", timeout=0.35):
+    """Let the watchdog defer a tick on contention. Never suppress a body error."""
+    with contextlib.ExitStack() as stack:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+            stack.enter_context(workspace_lock(state_dir, workspace, mode=mode, timeout=timeout))
+        except LockTimeout:
+            yield False
+        else:
+            yield True
+
+
+def history_lock(state_dir: str, workspace: str, *, timeout: float = 60.0):
+    return workspace_lock(state_dir, workspace, mode="history", timeout=timeout)
 
 
 def _ensure_private_dir(path: str) -> None:
@@ -617,29 +879,37 @@ def read_proc_rss_mib(pid: Optional[int], expected_starttime: Optional[int] = No
     return 0.0
 
 
-def get_mount_info(mnt: str) -> Optional[Dict[str, Any]]:
+def get_mount_info(mnt: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
     """Parse /proc/self/mountinfo for exact mountpoint match. Returns {mount_id, fstype, source} or None."""
     target = os.path.abspath(mnt)
+    # mountinfo escapes whitespace and literal backslashes as octal sequences.
+    target = (target.replace("\\", "\\134").replace(" ", "\\040")
+              .replace("\t", "\\011").replace("\n", "\\012"))
     try:
         with open("/proc/self/mountinfo", "r", encoding="utf-8") as f:
             for line in f:
-                if target not in line and " " not in target:
+                if not strict and target not in line:
                     continue
-                parts = line.strip().split(" - ")
+                parts = line.strip().split(" - ", 1)
                 if len(parts) != 2:
+                    if strict:
+                        raise ValueError("Malformed mountinfo record")
                     continue
                 left = parts[0].split()
                 right = parts[1].split()
-                if len(left) >= 5 and len(right) >= 2:
-                    mp = left[4].replace("\\040", " ")
-                    if mp == target:
-                        return {
-                            "mount_id": int(left[0]),
-                            "fstype": right[0],
-                            "source": right[1],
-                        }
+                if len(left) < 5 or len(right) < 2:
+                    if strict:
+                        raise ValueError("Incomplete mountinfo record")
+                    continue
+                if left[4] == target:
+                    return {
+                        "mount_id": int(left[0]),
+                        "fstype": right[0],
+                        "source": right[1],
+                    }
     except (OSError, ValueError):
-        pass
+        if strict:
+            raise
     return None
 
 
@@ -657,6 +927,32 @@ def is_fuse_mounted(mnt: str, expected_mount_id: Optional[int] = None) -> bool:
     if expected_mount_id is not None and info.get("mount_id") != int(expected_mount_id):
         return False
     return True
+
+
+def mount_disconnected(mnt: str, timeout: float = 2.0) -> bool:
+    """Only ENOTCONN proves disconnection. Bound even the first path lookup."""
+    # A fresh child lookup bypasses a cached root inode after a FUSE crash.
+    probe = """
+import errno, os, sys
+try:
+    os.stat(sys.argv[1])
+except OSError as exc:
+    sys.exit(0 if exc.errno == errno.ENOTCONN else 1)
+sys.exit(1)
+"""
+    path = os.path.join(mnt, ".grail-probe-" + secrets.token_hex(16))
+    try:
+        proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", probe, path],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            return proc.wait(timeout=timeout) == 0
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            # A blocked kernel request can outlive SIGKILL. Never join it here.
+            threading.Thread(target=proc.wait, daemon=True).start()
+    except OSError:
+        pass
+    return False
 
 
 def mount_responsive(mnt: str, timeout: float = 2.0) -> bool:
@@ -866,6 +1162,84 @@ def terminate_pid(
             _send(signal.SIGKILL)
 
 
+class RetirementUnconfirmed(RuntimeError):
+    reason = "retirement_unconfirmed"
+    exit_code = 6
+
+
+def _instance_alive(state, role):
+    """Unlike a liveness probe, uncertainty here must never be treated as death."""
+    pid = state.get(role + "_pid")
+    if pid is None:
+        return False
+    if type(pid) is not int or pid <= 0:
+        raise RetirementUnconfirmed(f"Invalid {role} PID")
+    try:
+        from pathlib import Path
+        stat = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+        if stat[0] in (b"Z", b"X"):
+            return False
+        started = state.get(role + "_starttime")
+        if not started:
+            raise RetirementUnconfirmed(f"Missing start time for live {role} PID {pid}")
+        return int(stat[19]) == int(started)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except (OSError, ValueError, TypeError, IndexError) as exc:
+        raise RetirementUnconfirmed(f"Cannot identify {role} PID {pid}") from exc
+
+
+def require_retired(state, *, timeout=0.0, roles=("srv", "mnt", "watchdog")):
+    """A signal or successful unmount call alone cannot authorize replacement."""
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("Expected a finite non-negative retirement timeout")
+    deadline = time.monotonic() + timeout
+    while True:
+        pending = [role for role in roles if _instance_alive(state, role)]
+        mnt = state.get("mnt")
+        try:
+            if mnt and get_mount_info(mnt, strict=True):
+                pending.append("mount " + mnt)
+        except (OSError, ValueError) as exc:
+            raise RetirementUnconfirmed(f"Cannot verify detach of {mnt}") from exc
+        if not pending:
+            return
+        if time.monotonic() >= deadline:
+            raise RetirementUnconfirmed("Still active: " + ", ".join(pending))
+        time.sleep(0.025)
+
+
+def stop_local_instance(state, *, deposed, lazy):
+    """Caller holds lifecycle. Keep the entire state intact until exit is proven."""
+    try:
+        _stop_local_instance(state, deposed=deposed, lazy=lazy)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RetirementUnconfirmed(f"Teardown failed: {exc}") from exc
+
+
+def _stop_local_instance(state, *, deposed, lazy):
+    sudo = bool(state.get("sudo_mount"))
+    mnt = state.get("mnt")
+    detached = True
+    if deposed and _instance_alive(state, "srv"):
+        try:
+            os.kill(state["srv_pid"], signal.SIGKILL)
+        except OSError:
+            # ESRCH or concurrent exit is possible. Verify separately below.
+            pass
+    if _instance_alive(state, "watchdog"):
+        terminate_pid(state["watchdog_pid"], timeout=2, expected_starttime=state["watchdog_starttime"])
+    if mnt and is_fuse_mounted(mnt, state.get("mount_id")):
+        detached = unmount_fuse(mnt, lazy_only=lazy, use_sudo=sudo, expected_mount_id=state.get("mount_id"))
+    if _instance_alive(state, "mnt"):
+        terminate_pid(state["mnt_pid"], timeout=2, expected_starttime=state["mnt_starttime"], use_sudo=sudo)
+    if not deposed and _instance_alive(state, "srv"):
+        terminate_pid(state["srv_pid"], timeout=3, expected_starttime=state["srv_starttime"])
+    require_retired(state, timeout=0.75)
+    if not detached:
+        raise RetirementUnconfirmed(f"Detach failed for {mnt}, retry cleanup")
+
+
 def _log_tail(log_path: str, chars: int) -> str:
     if not log_path:
         return ""
@@ -901,16 +1275,53 @@ def is_tmpfs(path: str) -> bool:
         return False
 
 
+@contextlib.contextmanager
+def state_write_lock(path: str, create: bool = True, *, timeout: float = 3.0):
+    """Reentrant short lock shared by watchdog and reconcile; separate from workspace_lock."""
+    lpath = os.path.abspath(os.path.join(os.path.dirname(path), ".state-write.lock"))
+    if not create and not os.path.exists(lpath):
+        yield
+        return
+    held = getattr(_state_lock_local, "held", None)
+    if held is None:
+        held = set()
+        _state_lock_local.held = held
+    identity = (os.getpid(), lpath)
+    if identity in held:
+        yield
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with bounded_lock(lpath, timeout=timeout):
+        held.add(identity)
+        try:
+            yield
+        finally:
+            held.discard(identity)
+
+
+_state_lock_local = threading.local()
+
+
 def write_json_atomic(path: str, data: Dict[str, Any], *, fsync_file: bool = True, fsync_dir: bool = True) -> None:
-    parent = os.path.dirname(path)
+    lock = state_write_lock(path) if os.path.basename(path) == "state.json" else contextlib.nullcontext()
+    with lock:
+        _write_json_atomic(path, data, fsync_file=fsync_file, fsync_dir=fsync_dir)
+
+
+def _write_json_atomic(path: str, data: Dict[str, Any], *, fsync_file: bool = True, fsync_dir: bool = True) -> None:
+    parent = os.path.dirname(path) or "."
     os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.flush()
-        if fsync_file:
-            getattr(os, "fdatasync", os.fsync)(f.fileno())
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".state-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            if fsync_file:
+                getattr(os, "fdatasync", os.fsync)(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
     if not fsync_dir:
         return
     try:
@@ -921,6 +1332,96 @@ def write_json_atomic(path: str, data: Dict[str, Any], *, fsync_file: bool = Tru
             os.close(dfd)
     except OSError:
         pass
+
+
+class WatchdogState(dict):
+    """State snapshot that remembers the values originally read by the watchdog."""
+
+
+def read_watchdog_state(path: str, *, poll=False):
+    import copy
+    # Atomic rename gives the poll loop a complete snapshot even while a merger
+    # is stopped. Mutations must still re-read under S and check the instance.
+    with contextlib.nullcontext() if poll else state_write_lock(path):
+        data = read_json_safe(path)
+    if not isinstance(data, dict):
+        return None
+    snapshot = WatchdogState(data)
+    snapshot.base = copy.deepcopy(data)
+    return snapshot
+
+
+def server_identity(state):
+    return {key: state.get(key) for key in (
+        "workspace", "host_id", "epoch", "srv_pid", "srv_starttime", "sock_9p",
+        "s3_endpoint", "s3_bucket", "s3_prefix")}
+
+
+def same_server_instance(original, current):
+    """An epoch alone cannot distinguish two local starts of the same owner."""
+    return bool(original and current and original.get("srv_pid") and original.get("srv_starttime")
+                and server_identity(original) == server_identity(current))
+
+
+def promotion_predecessor(spath, state, owner):
+    """Only the recorded instance may survive its own interrupted same-host CAS."""
+    if not owner or not owner.get("promote_id") or owner.get("owner") != state.get("host_id"):
+        return False
+    transition = read_json_safe(os.path.join(os.path.dirname(spath), "promote_handover.json"))
+    if not isinstance(transition, dict) or not same_server_instance(transition.get("predecessor"), state):
+        return False
+    return (owner["promote_id"], owner["epoch"]) in (
+        (transition.get("promote_id"), transition.get("target_epoch")),
+        (transition.get("previous_id"), transition.get("previous_epoch")),
+    )
+
+
+def write_watchdog_state(path: str, data: Dict[str, Any], fallback=None) -> bool:
+    """Re-read and merge watchdog changes under the same lock used by reconcile."""
+    import copy
+    with state_write_lock(path):
+        if not os.path.exists(path):
+            return False
+        current = read_state_strict(path)
+        base = getattr(data, "base", fallback)
+        if not isinstance(base, dict):
+            raise ValueError("Watchdog state write has no original snapshot")
+        # Never apply an old watchdog's update to a different server instance.
+        for key in ("epoch", "srv_pid", "srv_starttime"):
+            if key in base and current.get(key) != base.get(key):
+                return False
+        for key in base:
+            if key not in data:
+                current.pop(key, None)
+        for key, value in data.items():
+            if key not in base or base[key] != value:
+                current[key] = value
+        _write_json_atomic(path, current)
+        if isinstance(data, WatchdogState):
+            data.base = {k: copy.deepcopy(v) for k, v in data.items()}
+        return True
+
+
+def read_state_strict(path: str) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid state file: {path}")
+    return data
+
+
+def merge_state_json(path: str, base: Dict[str, Any], updated: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply only fields changed since base was read, preserving concurrent watchdog updates."""
+    with state_write_lock(path):
+        current = read_state_strict(path)
+        for key in base:
+            if key not in updated:
+                current.pop(key, None)
+        for key, value in updated.items():
+            if key not in base or base[key] != value:
+                current[key] = value
+        _write_json_atomic(path, current)
+        return current
 
 
 def read_json_safe(path: str) -> Optional[Dict[str, Any]]:
@@ -940,6 +1441,7 @@ def verify_zerofs_password_ro(
     runtime_dir: str,
     password: str,
     timeout: float = 12.0,
+    *, binding: Optional[WorkspaceBinding] = None,
 ) -> None:
     """Validate the encryption password without opening a writer or fencing live writers.
     Stock ZeroFS can initialize .zerofs_bucket_id on an empty prefix even in --read-only mode.
@@ -967,6 +1469,8 @@ def verify_zerofs_password_ro(
             disk_gb=0.25,
             password_override=password,
         )
+        if binding is not None:
+            binding.check_runtime(cfg_path, sock_9p=sock_9p, allow_ring_repair=True)
         with open(log_path, "w") as lf:
             proc = subprocess.Popen(
                 [zerofs_bin, "run", "--read-only", "-c", cfg_path],
@@ -995,7 +1499,31 @@ def verify_zerofs_password_ro(
     finally:
         if proc is not None and proc.poll() is None:
             terminate_pid(proc.pid, timeout=2.0)
+            try:
+                proc.wait(timeout=0.75)
+            except subprocess.TimeoutExpired as exc:
+                raise RetirementUnconfirmed("Read-only probe did not exit") from exc
         shutil.rmtree(td, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def instance_lock(binding, role, *, branch=None, checkpoint=None):
+    """A crash between Popen and state publication cannot authorize another start."""
+    if binding is None:  # Legacy callers have no registry binding yet.
+        yield None
+        return
+    key = json.dumps([binding.workspace, branch, checkpoint, role]).encode()
+    name = hashlib.sha256(key).hexdigest() + ".instance"
+    path = os.path.join(binding.registry, "locks", name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        try:
+            # A dying process can disappear from /proc just before the
+            # kernel drops its last file reference. Allow a short grace period.
+            fd = stack.enter_context(bounded_lock(path, timeout=0.35))
+        except LockTimeout as exc:
+            raise RetirementUnconfirmed(f"Previous {role} still holds {name}") from exc
+        yield fd
 
 
 def start_zerofs_pair(
@@ -1013,68 +1541,92 @@ def start_zerofs_pair(
     sudo_mount: bool = False,
     on_srv_started: Any = None,
     extra_env: Optional[Dict[str, str]] = None,
+    *, binding: Optional[WorkspaceBinding] = None, branch: Optional[str] = None,
 ) -> Tuple[int, int]:
     """Start detached unprivileged zerofs run + zerofs mount (optionally via sudo) and wait until mounted."""
-    if not sudo_mount:
-        os.makedirs(mnt, exist_ok=True)
-    for sp in (sock_9p, sock_rpc):
-        if os.path.exists(sp):
-            try:
-                os.unlink(sp)
-            except OSError:
-                pass
+    if binding is not None:
+        binding.check_runtime(cfg_path, branch=branch, sock_9p=sock_9p)
+        if branch is None and checkpoint is None:
+            require_retired(binding._record("state.json") or {})
+    require_retired({"mnt": mnt})
+    with instance_lock(binding, "server", branch=branch, checkpoint=checkpoint) as server_fd, \
+         instance_lock(binding, "mount", branch=branch, checkpoint=checkpoint) as mount_fd:
+        if not sudo_mount:
+            os.makedirs(mnt, exist_ok=True)
+        for sp in (sock_9p, sock_rpc):
+            if os.path.exists(sp):
+                try:
+                    os.unlink(sp)
+                except OSError:
+                    pass
 
-    cmd = [zerofs_bin, "run", "-c", cfg_path]
-    if checkpoint:
-        cmd += ["--checkpoint", checkpoint]
-    elif read_only:
-        cmd += ["--read-only"]
+        cmd = [zerofs_bin, "run", "-c", cfg_path]
+        if checkpoint:
+            cmd += ["--checkpoint", checkpoint]
+        elif read_only:
+            cmd += ["--read-only"]
 
-    with open(srv_log, "a") as slog:
-        srv_p = subprocess.Popen(
-            cmd,
-            stdout=slog,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            env={**sanitized_child_env(), **{k: str(v) for k, v in (extra_env or {}).items()}},
-            start_new_session=True,
-        )
-    if on_srv_started is not None:
+        srv_p = mnt_p = None
         try:
-            on_srv_started(srv_p.pid, read_proc_starttime(srv_p.pid))
-        except Exception:
-            pass
+            with open(srv_log, "a") as slog:
+                srv_p = subprocess.Popen(
+                    cmd,
+                    stdout=slog,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    pass_fds=(server_fd,) if server_fd is not None else (),
+                    env={**sanitized_child_env(), **{k: str(v) for k, v in (extra_env or {}).items()}},
+                    start_new_session=True,
+                )
+            if on_srv_started is not None:
+                on_srv_started(srv_p.pid, read_proc_starttime(srv_p.pid))
 
-    if not wait_for_file(sock_9p, timeout=25.0, proc=srv_p):
-        terminate_pid(srv_p.pid, timeout=2.0)
-        if check_invalid_password_in_log(srv_log):
-            raise InvalidPasswordError("ZeroFS rejected encryption password (invalid password or corrupted key)")
-        tail = open(srv_log, errors="replace").read()[-2000:] if os.path.exists(srv_log) else ""
-        raise RuntimeError(f"zerofs run failed to create 9p socket ({sock_9p}):\n{tail}")
+            if not wait_for_file(sock_9p, timeout=25.0, proc=srv_p):
+                if check_invalid_password_in_log(srv_log):
+                    raise InvalidPasswordError("ZeroFS rejected encryption password (invalid password or corrupted key)")
+                tail = open(srv_log, errors="replace").read()[-2000:] if os.path.exists(srv_log) else ""
+                raise RuntimeError(f"zerofs run failed to create 9p socket ({sock_9p}):\n{tail}")
 
-    mcmd = (["sudo", "-n"] if sudo_mount else []) + [
-        zerofs_bin, "mount", f"unix:{sock_9p}", mnt, "--access", ("all" if sudo_mount else access)
-    ]
-    if read_only or checkpoint:
-        mcmd.append("--read-only")
-    if not writeback:
-        mcmd += ["--writeback", "false"]
+            mcmd = (["sudo", "-n"] if sudo_mount else []) + [
+                zerofs_bin, "mount", f"unix:{sock_9p}", mnt, "--access", ("all" if sudo_mount else access)
+            ]
+            if read_only or checkpoint:
+                mcmd.append("--read-only")
+            if not writeback:
+                mcmd += ["--writeback", "false"]
 
-    with open(mnt_log, "a") as mlog:
-        mnt_p = subprocess.Popen(
-            mcmd,
-            stdout=mlog,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+            if binding is not None:
+                binding.check_runtime(cfg_path, branch=branch, sock_9p=sock_9p)
+            require_retired({"mnt": mnt})
+            with open(mnt_log, "a") as mlog:
+                mnt_p = subprocess.Popen(
+                    mcmd,
+                    pass_fds=(mount_fd,) if mount_fd is not None else (),
+                    stdout=mlog,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
 
-    if not wait_for_mount(mnt, timeout=20.0, proc=mnt_p):
-        terminate_pid(mnt_p.pid, timeout=2.0, use_sudo=sudo_mount)
-        terminate_pid(srv_p.pid, timeout=2.0)
-        tail = open(mnt_log, errors="replace").read()[-2000:] if os.path.exists(mnt_log) else ""
-        raise RuntimeError(f"zerofs mount failed on {mnt}:\n{tail}")
+            if not wait_for_mount(mnt, timeout=20.0, proc=mnt_p):
+                tail = open(mnt_log, errors="replace").read()[-2000:] if os.path.exists(mnt_log) else ""
+                raise RuntimeError(f"zerofs mount failed on {mnt}:\n{tail}")
 
+            info = get_mount_info(mnt, strict=True)
+            if not info or os.path.basename(sock_9p) not in info["source"]:
+                raise RetirementUnconfirmed(f"Unexpected mount source at {mnt}")
+        except BaseException:
+            pending = []
+            for proc, sudo in ((mnt_p, sudo_mount), (srv_p, False)):
+                if proc is not None and proc.poll() is None:
+                    try:
+                        terminate_pid(proc.pid, timeout=2, use_sudo=sudo)
+                        proc.wait(timeout=0.75)
+                    except (OSError, subprocess.SubprocessError):
+                        pending.append(proc.pid)
+            if pending:
+                raise RetirementUnconfirmed(f"Startup cleanup failed for {pending}")
+            raise
     return srv_p.pid, mnt_p.pid
 
 
@@ -1086,17 +1638,26 @@ def remount_zerofs_fuse(
     sudo_mount: bool = False,
     access: str = "owner",
     writeback: bool = True,
+    *, binding: Optional[WorkspaceBinding] = None,
 ) -> Tuple[int, Optional[int], Optional[int]]:
     """Re-attach FUSE mount to an already-running zerofs run server (used on lease recovery, F-02)."""
+    if binding is not None:
+        state = read_state_strict(binding.state_path)
+        if (state.get("mnt") != mnt or state.get("sock_9p") != sock_9p
+                or not _instance_alive(state, "srv")):
+            raise RetirementUnconfirmed("Server changed before remount")
+        require_retired(state, roles=("mnt",))
+        binding.check_runtime(state["cfg_path"], sock_9p=sock_9p)
     os.makedirs(mnt, exist_ok=True)
     mcmd = (["sudo", "-n"] if sudo_mount else []) + [
         zerofs_bin, "mount", f"unix:{sock_9p}", mnt, "--access", ("all" if sudo_mount else access)
     ]
     if not writeback:
         mcmd += ["--writeback", "false"]
-    with open(mnt_log, "a") as mlog:
+    with instance_lock(binding, "mount") as mount_fd, open(mnt_log, "a") as mlog:
         mnt_p = subprocess.Popen(
             mcmd,
+            pass_fds=(mount_fd,) if mount_fd is not None else (),
             stdout=mlog,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -1115,7 +1676,10 @@ def remount_zerofs_fuse(
     return mnt_p.pid, read_proc_starttime(mnt_p.pid), mi.get("mount_id")
 
 
-def zerofs_flush(zerofs_bin: str, cfg_path: str, timeout: float = 30.0) -> None:
+def zerofs_flush(zerofs_bin: str, cfg_path: str, timeout: float = 30.0, *,
+                 binding: Optional[WorkspaceBinding] = None, branch=None) -> None:
+    if binding is not None:
+        binding.check_runtime(cfg_path, branch=branch)
     r = subprocess.run([zerofs_bin, "flush", "-c", cfg_path], capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(f"zerofs flush failed (rc={r.returncode}): {r.stdout.strip()} {r.stderr.strip()}")
