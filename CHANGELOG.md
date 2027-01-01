@@ -7,6 +7,9 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 ## [0.1.2] - 2027-01-01
 
 ### Upgrade & Rollback Notes
+- **Legacy PITR datasets:** After upgrading, run a one-time `grailctl promote` with PITR enabled for each legacy dataset that used PITR on `v0.1.1`, to publish its ring coordination marker. Do not roll these datasets back to `v0.1.1`.
+- **Experimental lease mode:** In the experimental lease mode (`fencing_poll_secs > 0`), unmount all volumes before upgrading so that no `v0.1.1` watchdog remains active.
+- **Merge usage accounting before rollback:** Before rolling back to `v0.1.1`, stop active workloads and run `grailctl usage` (or another `v0.1.2` command that merges the usage journal, such as `grailctl status`) on every host. `v0.1.1` does not read the separate usage journals, so unmerged requests would be missing from its budget checks.
 - **Unmount before upgrading** from `v0.1.1` to `v0.1.2` so no `v0.1.1` writer is active during the first `v0.1.2` takeover.
 - **Do not roll PITR datasets back to `v0.1.1`:** `v0.1.1` does not implement `R-01..R-04` ring fencing or `pitr_ring` handover coordination.
 - **Rollback security caveat (SEC-03):** Rolling a dataset back and promoting it on `v0.1.1` overwrites `owner.json` with the weaker legacy v1 HMAC password verifier.
@@ -32,6 +35,7 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 - Deterministic R10 regression gate in `experiments/run_regressions.py` (#14).
 
 ### Fixed
+- **Upgrade path and local security (#30):** PITR prune preserves packs referenced by an open `v0.1.1` handover baseline. PITR restore syncs restored files and directories before and after publication. Directory sync failures after state publication are reported as warnings. The local registry is private (`0700`) and a registry owned by another user is refused. Child processes no longer inherit master secrets, S3 credentials, session tokens or volume passwords.
 - **PITR handover-race closure (R-01..R-04) & M9 lock invariants:** Pre-CAS and pre-spawn conditional `ring.json` fencing, epoch catch-up, bounded file locks with `LockTimeout`, exact predecessor exit + `mountinfo`/ENOTCONN detach, and positive PITR activation gating so default-off datasets incur 0 extra S3 requests (#25, #26, #27).
 - **PITR legacy-ring & crypto compatibility:** Legacy `v0.1.1` `owner.json` without `pitr_ring` performs a one-time `GET ring.json` probe on takeover (fencing if present and caching `pitr_ring` in `owner.json` so subsequent handovers pay 0 extra requests); unknown `owner.json` fields are preserved across promotions; `ring.json` fencing is decoupled from `cryptography`; `pitr-enabled.json` is written only after owner CAS succeeds (#29).
 - **Usage metering durability & accounting:** Live batch journals are immediately visible to concurrent budget reads and survive `SIGKILL`, torn batch files are cleaned up under lock, post-rename directory `fsync` failures cannot double-count ledger deltas, and ZOS-29 startup LISTs are accounted (#25, #28).
