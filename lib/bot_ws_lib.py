@@ -15,9 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
-from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 
 _LIB_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -126,13 +124,17 @@ def make_password_verifier(dataset_id: str, password: str, salt: Optional[str] =
     return s, _VERIFIER_PREFIX + digest.hex()
 
 
-def verify_password_verifier(dataset_id: str, password: str, salt: str, expected_verifier: str) -> bool:
-    if not isinstance(salt, str) or not salt or not isinstance(expected_verifier, str):
+def is_v2_password_verifier(expected_verifier: str) -> bool:
+    if not isinstance(expected_verifier, str):
         return False
     # Legacy HMAC records require the caller's read-only ZeroFS check.
     if not expected_verifier.startswith(_VERIFIER_PREFIX):
         return False
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_verifier[len(_VERIFIER_PREFIX):]):
+    return bool(re.fullmatch(r"[0-9a-f]{64}", expected_verifier[len(_VERIFIER_PREFIX):]))
+
+
+def verify_password_verifier(dataset_id: str, password: str, salt: str, expected_verifier: str) -> bool:
+    if not isinstance(salt, str) or not salt or not is_v2_password_verifier(expected_verifier):
         return False
     _, actual = make_password_verifier(dataset_id, password, salt=salt)
     return hmac.compare_digest(actual, expected_verifier)
@@ -211,6 +213,7 @@ def load_config(
         with open(cpath, "rb") as f:
             raw = f.read()
         if cpath.endswith(".toml"):
+            import tomllib
             cfg = tomllib.loads(raw.decode("utf-8"))
         else:
             cfg = json.loads(raw.decode("utf-8"))
@@ -558,26 +561,30 @@ def mount_responsive(mnt: str, timeout: float = 2.0) -> bool:
         return False
 
 
-def wait_for_file(path: str, timeout: float = 25.0, proc: Optional[subprocess.Popen] = None) -> bool:
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        if os.path.exists(path):
-            return True
+def _wait_until(ready: Callable[[], bool], timeout: float, proc: Optional[subprocess.Popen] = None) -> bool:
+    """Probe immediately and at the deadline, backing off during slow starts."""
+    start = time.monotonic()
+    deadline = start + timeout
+    delay = 0.002
+    while True:
         if proc is not None and proc.poll() is not None:
             return False
-        time.sleep(0.05)
-    return False
+        if ready():
+            return True
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        time.sleep(min(delay, deadline - now))
+        if now - start >= 0.4:
+            delay = min(delay * 2, 0.05)
+
+
+def wait_for_file(path: str, timeout: float = 25.0, proc: Optional[subprocess.Popen] = None) -> bool:
+    return _wait_until(lambda: os.path.exists(path), timeout, proc)
 
 
 def wait_for_mount(mnt: str, timeout: float = 20.0, proc: Optional[subprocess.Popen] = None) -> bool:
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        if is_fuse_mounted(mnt):
-            return True
-        if proc is not None and proc.poll() is not None:
-            return False
-        time.sleep(0.05)
-    return False
+    return _wait_until(lambda: is_fuse_mounted(mnt), timeout, proc)
 
 
 def ensure_guarded_mountpoint_sudo(mnt: str) -> None:
@@ -627,20 +634,20 @@ def unmount_fuse(
     expected_mount_id: Optional[int] = None,
 ) -> bool:
     mnt = os.path.abspath(mnt)
-    if expected_mount_id is not None:
-        if not is_fuse_mounted(mnt, expected_mount_id=expected_mount_id):
-            return True
-    elif not is_mounted(mnt):
-        return True
+
+    def detached() -> bool:
+        if expected_mount_id is not None:
+            return not is_fuse_mounted(mnt, expected_mount_id=expected_mount_id)
+        return not is_mounted(mnt)
+
     prefix = ["sudo", "-n"] if use_sudo else []
-    if not lazy_only:
-        subprocess.run(prefix + ["fusermount3", "-u", mnt], capture_output=True, timeout=5)
-        time.sleep(0.15)
-    still = is_fuse_mounted(mnt, expected_mount_id=expected_mount_id) if expected_mount_id is not None else is_mounted(mnt)
-    if still:
-        subprocess.run(prefix + ["fusermount3", "-uz", mnt], capture_output=True, timeout=5)
-        time.sleep(0.15)
-    return not (is_fuse_mounted(mnt, expected_mount_id=expected_mount_id) if expected_mount_id is not None else is_mounted(mnt))
+    for flag in (("-uz",) if lazy_only else ("-u", "-uz")):
+        if detached():
+            return True
+        subprocess.run(prefix + ["fusermount3", flag, mnt], capture_output=True, timeout=5)
+        if _wait_until(detached, 0.15):
+            return True
+    return False
 
 
 def try_clean_unmount_fuse(
@@ -659,8 +666,9 @@ def try_clean_unmount_fuse(
     r = subprocess.run(prefix + ["fusermount3", "-u", mnt], capture_output=True, timeout=5)
     if r.returncode != 0:
         return False
-    time.sleep(0.15)
-    return not (is_fuse_mounted(mnt, expected_mount_id=expected_mount_id) if expected_mount_id is not None else is_mounted(mnt))
+    if expected_mount_id is not None:
+        return _wait_until(lambda: not is_fuse_mounted(mnt, expected_mount_id=expected_mount_id), 0.15)
+    return _wait_until(lambda: not is_mounted(mnt), 0.15)
 
 
 def find_mount_users(mnt: str) -> List[int]:
@@ -744,13 +752,9 @@ def terminate_pid(
             except OSError:
                 pass
     _send(signal.SIGTERM)
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        if not pid_matches(pid, expected_starttime):
-            return
-        time.sleep(0.05)
-    if pid_matches(pid, expected_starttime):
-        _send(signal.SIGKILL)
+    if not _wait_until(lambda: not pid_matches(pid, expected_starttime), timeout):
+        if pid_matches(pid, expected_starttime):
+            _send(signal.SIGKILL)
 
 
 def check_fenced_in_log(log_path: str) -> bool:
@@ -812,7 +816,8 @@ def verify_zerofs_password_ro(
     password: str,
     timeout: float = 12.0,
 ) -> None:
-    """Validate ZeroFS encryption password in --read-only mode without writing to S3 or fencing live writers.
+    """Validate the encryption password without opening a writer or fencing live writers.
+    Stock ZeroFS can initialize .zerofs_bucket_id on an empty prefix even in --read-only mode.
     Raises InvalidPasswordError if password is wrong. No-op if volume is brand new/empty.
     """
     ensure_runtime_dir(runtime_dir)

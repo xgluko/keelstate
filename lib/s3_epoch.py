@@ -11,16 +11,12 @@ Never logs or prints credentials.
 import datetime
 import hashlib
 import hmac
-import http.client
 import json
 import re
 import socket
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
-import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
@@ -177,6 +173,10 @@ class S3Client:
         timeout_override: Optional[float] = None,
         max_attempts_override: Optional[int] = None,
     ) -> Tuple[int, Optional[str], bytes]:
+        import http.client
+        import urllib.error
+        import urllib.request
+
         u = urlsplit(self.endpoint)
         host = u.netloc
         path = f"/{self.bucket}" + (f"/{key.lstrip('/')}" if key else "")
@@ -313,6 +313,7 @@ class S3Client:
                     expected = None
                 stopped_at_limit = allowed is not None and len(data) >= allowed
                 if expected is not None and len(data) < expected and not stopped_at_limit:
+                    import http.client
                     raise http.client.IncompleteRead(data, expected - len(data))
         if over or (claim is not None and len(data) > claim):
             raise S3RemoteTimeoutError(f"S3 byte cap exceeded ({self.cap_tracker.max_bytes})")
@@ -338,6 +339,8 @@ class S3Client:
         If max_keys > 0, returns at most max_keys keys (following continuation tokens
         across pages if needed). If max_keys <= 0, returns all keys under prefix.
         """
+        import xml.etree.ElementTree as ET
+
         keys: List[str] = []
         token: Optional[str] = None
         seen_tokens = set()
