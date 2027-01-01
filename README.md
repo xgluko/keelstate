@@ -167,6 +167,12 @@ PITR is experimental in v0.1.1, restore-to-path only. Known issue: snapshots can
 
 More detail: [docs/known-issues.md](docs/known-issues.md) and [Limitations](#limitations).
 
+## ZFS: where it stands
+
+- **Today.** Keelstate stores data through ZeroFS. The default path uses no ZFS. Opt-in point-in-time recovery uses a ZFS-inspired uberblock ring for snapshot history.
+- **Experimental.** ZFS over ZeroFS NBD is unsupported and off by default. The [box proof of concept](docs/experimental/zfs-over-nbd.md) used userspace `zfs-fuse` and verified 203/203 snapshot checksums after a clean pool export and restart. In the [OVH kernel OpenZFS test (PR #9)](https://github.com/xgluko/keelstate/pull/9), sequential writes reached 7.46 MiB/s. **Stale-writer fencing passed** (`EIO`). **Mid-write crash recovery failed**. The live dataset would not mount after reimport, and scrub found 496 errors. A pre-crash snapshot clone passed 513/513 checks on both identities.
+- **Research.** The [native object-store vdev proposal](docs/roadmap.md#native-object-store-vdev-openzfs-master--delphix-dose-port) would port Delphix DOSE to OpenZFS master. A single-writer Linux prototype is estimated at 17–29 engineer-weeks with an independent agent, or 12–21 if the Rust agent’s license permits reuse. Reuse rights remain unconfirmed.
+
 ## Limitations
 
 - **Replication, not direct mount, is the production mode today.** Agents write to local folders and copies reach R2 within minutes, so a sudden loss of the primary can lose the changes made since the last sync.

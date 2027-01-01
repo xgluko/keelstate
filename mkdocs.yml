@@ -65,6 +65,7 @@ validation:
 nav:
   - Home: index.md
   - Architecture: architecture.md
+  - Roadmap: roadmap.md
   - Operations:
       - Fleet Mode: fleet-mode.md
       - Failover Runbook: failover-runbook.md
