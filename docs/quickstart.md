@@ -6,7 +6,7 @@ All commands below were verified on a clean Linux x86-64 install with an isolate
 
 The demo exercises promotion, writes, takeover, stale-writer fencing and failback against a temporary local S3-compatible server. It does not need cloud credentials.
 
-Requirements: Linux x86-64, Python 3.11+, `/dev/fuse`, `fusermount3`, and `rclone` with `serve s3` support. Have `rclone` on `PATH` or in `$HOME/bin`; alternatively set `RCLONE_BIN` to its path. A short temporary path (`TMPDIR=/tmp`) is needed because ZeroFS opens Unix-domain sockets under its runtime directory.
+Requirements: Linux x86-64, Python 3.11+, `/dev/fuse`, `fusermount3`, and `rclone` with `serve s3` support. Have `rclone` on `PATH` or in `$HOME/bin`; alternatively set `RCLONE_BIN` to its path. `rclone` is not installed by the installer and is not part of a default Ubuntu install. The Ubuntu 24.04 package is rclone 1.60, which lacks the `serve s3` command the demo uses, so install a current release without sudo: `mkdir -p "$HOME/bin" && curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -q -o /tmp/rclone.zip -d /tmp && cp /tmp/rclone-*-linux-amd64/rclone "$HOME/bin/"`. A short temporary path (`TMPDIR=/tmp`) is needed because ZeroFS opens Unix-domain sockets under its runtime directory.
 
 ```bash
 git clone https://github.com/xgluko/keelstate.git

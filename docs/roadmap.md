@@ -5,7 +5,7 @@
 ### Point-in-time recovery (PITR)
 
 Handover races [R-01 through R-04](known-issues.md#experimental-history-pitr)
-are fixed on `main` for v0.1.2, with regression coverage in
+are fixed in the v0.1.2 release, with regression coverage in
 `tests/test_pitr_r01_r04_races.py` and `tests/test_m9_lock_invariants.py`.
 PITR remains experimental, off by default, and restore-to-path only.
 

@@ -32,7 +32,7 @@ It was built to keep a fleet of long-running agents working when the machine, or
 
 > Scope: this repository contains the core coordinator and storage engine (`keelstate`, `grailctl`, `bot-ws`) and the fleet tools in [`fleet/`](fleet/): the sync daemon, the standby takeover and failback kit, pull-back and merge-back, roster sync, health check, budget reconciliation and the primary liveness watcher. See [Fleet mode](#fleet-mode).
 
-> Status: **v0.1.1**. This is a working system that has run a 35-dataset fleet, not a finished product. Read [Limitations](#limitations) before relying on it.
+> Status: **v0.1.2**. This is a working system that has run a 35-dataset fleet, not a finished product. Read [Limitations](#limitations) before relying on it.
 
 ## Why
 
@@ -168,12 +168,12 @@ coverage in the PITR race and lock-invariant test suites. PITR remains
 experimental, off by default, and restore-to-path only; don't rely on it as the
 only backup.
 
-- **Experimental history (`keelstate history`).** Off by default for every dataset (`pitr_enabled=false`). When enabled, it stores encrypted snapshots and can list, show, restore and prune them. Restore writes into a new directory (`keelstate history restore --dataset <dataset> --at txg:<N> --to <new-dir>`, or `keelstate-history restore <dataset> ...`); to put a snapshot back in place, unmount the dataset and swap the directories manually. In-place `restore --promote` is refused with exit code 2. History needs `cryptography>=41`, and pruning old snapshots should run daily (`scripts/keelstate-pitr-maintenance.py`).
+- **Experimental history (`keelstate history`).** Off by default for every dataset (`pitr_enabled=false`). When enabled, it stores encrypted snapshots and can list, show, restore and prune them. Restore writes into a new directory (`keelstate history restore --dataset <dataset> --at txg:<N> --to <new-dir>`, or `bin/keelstate-history restore <dataset> ...` from a checkout; the installer does not put `keelstate-history` on `PATH`); to put a snapshot back in place, unmount the dataset and swap the directories manually. In-place `restore --promote` is refused with exit code 2. History needs `cryptography>=41`, and pruning old snapshots should run daily (`scripts/keelstate-pitr-maintenance.py`).
 - **30 s priority lane.** `keelstate cadence --priority` returns a 30 s sync interval for priority datasets, down from 90 s, with a budget guard that lengthens the interval as monthly Class A/B usage approaches the target (half of the R2 free tier by default). The 30 s interval assumes the patched ZeroFS build; on stock ZeroFS with the daily sweep the safe minimum is about 73–87 s. The fleet sync daemon (`fleet/keelstate-watch-sync.py`) takes the priority-dataset interval, debounce and max dirty age from `keelstate cadence --priority` (30 s by default, stretched by the budget guard). If cadence exits 7 (hard budget limit), priority datasets are not synced until it admits them again. If cadence is unavailable or returns no usable answer, the daemon falls back to 90 s. `--priority-interval-secs` sets a fixed interval instead, and `--no-priority-cadence` keeps the fixed 90 s.
 - **Experimental stale-read shortening.** By default (`fencing_poll_secs=0`) a writer that lost ownership is stopped through ZeroFS log fencing; in single live runs on R2 the old writer's read failed 16.4–20.0 s after takeover. Setting `fencing_poll_secs` above 0 turns on experimental lease polling that shortens stale reads to about 7 s. It is off by default and has known issues listed in [docs/known-issues.md](docs/known-issues.md).
 - **Opt-in SQLite WAL lane.** `keelstate sqlite-lane` ships SQLite WAL changes to object storage and is off unless `--enable-sqlite-lane` or `sqlite_lane.enabled=true` is set. In a live R2 run after the fail-closed fixes (1 transaction/s, 5 s interval) it used 700 Class A and 660 Class B per hour (660 Class A in steady state); across 5 `SIGKILL` trials the RPO median was 4.01 s and the maximum 4.76 s, and all 5 restored databases passed `integrity_check`.
   Each database needs a unique ID within its dataset. The default is the basename. For duplicate basenames or names outside `[A-Za-z0-9._-]+`, supply a distinct `--db-id` on every lane command. The IDs `.` and `..` are reserved. To access a legacy backup of `sales 1.db`, specify its old stored ID explicitly (`--db-id sales_1.db`). Verify which database owns that history before resuming shipping or running GC.
-- **Testing with the patched engine.** The suites `test_m8_codex_default`, `test_m8_fencing`, `test_m8_unreconciled_rollback`, `test_m8_v010_default` and `test_orphan_deletion` run locally against the patched ZeroFS build (`bin/zerofs-patched`); in CI they are explicitly skipped when that build is missing, because it is not distributed in v0.1.1.
+- **Testing with the patched engine.** The suites `test_m8_codex_default`, `test_m8_fencing`, `test_m8_unreconciled_rollback`, `test_m8_v010_default` and `test_orphan_deletion` run locally against the patched ZeroFS build (`bin/zerofs-patched`); in CI they are explicitly skipped when that build is missing, because it is not distributed in v0.1.2.
 
 More detail: [docs/known-issues.md](docs/known-issues.md) and [Limitations](#limitations).
 
@@ -205,7 +205,7 @@ More detail: [docs/known-issues.md](docs/known-issues.md) and [Limitations](#lim
 - [docs/failover-runbook.md](docs/failover-runbook.md): planned failover, emergency failover, failback, exit codes
 - [docs/benchmarks.md](docs/benchmarks.md): measurements, method, cost model
 - [docs/comparison.md](docs/comparison.md): how Keelstate compares with backup, sync, replication and platform alternatives
-- [docs/known-issues.md](docs/known-issues.md): known issues and experimental features in v0.1.1
+- [docs/known-issues.md](docs/known-issues.md): known issues and experimental features in v0.1.2
 - [docs/experimental/zfs-replication.md](docs/experimental/zfs-replication.md): kernel NBD disconnect and SLOG findings (experimental, unsupported)
 - [How we built Keelstate](https://xgluko.github.io/keelstate/blog/how-we-built-keelstate/): the problem, design, failover drill, benchmarks and limitations
 - [SECURITY.md](SECURITY.md): threat model, secret handling, reporting

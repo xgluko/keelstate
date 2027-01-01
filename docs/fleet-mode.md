@@ -2,7 +2,7 @@
 
 Fleet mode is how Keelstate runs in production. Agents keep writing to their ordinary local folders. A sync daemon copies changed datasets into each dataset's ZeroFS volume on object storage, flushes, and unmounts volumes that stay idle. A standby host can take one or more datasets over, and the primary can later pull the standby's changes back without overwriting live folders.
 
-The tools live in [`fleet/`](../fleet/). They call the `keelstate` CLI and never print secret values.
+The tools live in [`fleet/`](https://github.com/xgluko/keelstate/tree/main/fleet/). They call the `keelstate` CLI and never print secret values.
 
 ## Tools
 

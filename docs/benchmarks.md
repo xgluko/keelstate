@@ -1,6 +1,6 @@
 # Benchmarks and cost model
 
-Measured on live Cloudflare R2, 30–31 December 2026. Request counts come from a local SigV4 proxy that classifies every request on the wire. Raw reports from the engine test suite are in [`experiments/`](../experiments/).
+Measured on live Cloudflare R2, 30–31 December 2026. Request counts come from a local SigV4 proxy that classifies every request on the wire. Raw reports from the engine test suite are in [`experiments/`](https://github.com/xgluko/keelstate/tree/main/experiments/).
 
 Configurations compared:
 
