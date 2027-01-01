@@ -17,10 +17,14 @@ Keelstate gives each AI agent a normal directory whose contents are stored, encr
 Watch a takeover and failback on your own machine, with a local S3 server and no cloud account:
 
 ```bash
-git clone https://github.com/xgluko/keelstate.git && cd keelstate && scripts/install-keelstate.sh && demo/takeover-failback-demo.sh --fast
+git clone https://github.com/xgluko/keelstate.git && cd keelstate
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+export TMPDIR=/tmp
+scripts/install-keelstate.sh
+demo/takeover-failback-demo.sh --fast
 ```
 
-Needs Linux x86-64, `/dev/fuse`, Python 3.11+ and `rclone`. The demo mounts a dataset, writes to it, lets a second host take over, shows the old writer rejected with `rc=4`, then fails back, and ends with `DEMO PASS`. In the recording above the takeover took under a second. To connect a real bucket, see [Quick start](#quick-start).
+Needs Linux x86-64, `/dev/fuse`, `fusermount3`, Python 3.11+ and `rclone` (on `PATH`, in `$HOME/bin`, or set `RCLONE_BIN`). The short `TMPDIR` avoids overlong Unix-socket paths on hosts that set a deeply nested temporary directory. The demo mounts a dataset, writes to it, lets a second host take over, shows the old writer rejected with `rc=4`, then fails back, and ends with `DEMO PASS`. In the recording above the takeover took under a second. To connect a real bucket, see [Quick start](#quick-start).
 
 Keelstate (development codename *Grail*) gives each agent a normal POSIX directory whose contents live in an object store such as Cloudflare R2, AWS S3 or MinIO. Any host that holds the credentials can take that directory over in seconds. A monotonically increasing *epoch* stored in the bucket makes sure that a host that lost ownership cannot publish stale writes.
 
@@ -83,8 +87,9 @@ Requirements: Linux x86-64 (the official ZeroFS 2.3.7 binary is statically linke
 
 ```bash
 git clone https://github.com/xgluko/keelstate.git && cd keelstate
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+export TMPDIR=/tmp
 scripts/install-keelstate.sh            # installs keelstate and pinned ZeroFS 2.3.7 (SHA-256 verified)
-export PATH="$HOME/.local/bin:$PATH"
 
 export GRAIL_R2_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
 export GRAIL_R2_BUCKET="<BUCKET>"
@@ -156,7 +161,7 @@ Details and assumptions: [docs/benchmarks.md#cost-model](docs/benchmarks.md#cost
 
 ## Status / Known issues
 
-- **ZFS over NBD is not crash-consistency proven yet.** Interrupted VM-NBD tests suspended pools and can leave permanent ZFS errors; `sync_writes=true` is necessary for buffering, but not proof of an end-to-end durability boundary.
+- **Experimental ZFS over kernel NBD is unsafe and unsupported.** Disconnect tests suspended pools and left permanent ZFS data/metadata errors, including with a plain local-file NBD backend. `sync_writes=true` does not make kernel-NBD disconnect/reconnect safe; see [the replication findings](docs/experimental/zfs-replication.md).
 
 PITR is experimental in v0.1.1, restore-to-path only. Known issue: snapshots can drop out of history under a concurrent or delayed (>30 s) handover. Don't rely on PITR as the only backup. Fixes for the PITR handover races are planned for v0.1.2.
 
@@ -172,7 +177,8 @@ More detail: [docs/known-issues.md](docs/known-issues.md) and [Limitations](#lim
 ## ZFS: where it stands
 
 - **Today.** Keelstate stores data through ZeroFS. The default path uses no ZFS. Opt-in point-in-time recovery uses a ZFS-inspired uberblock ring for snapshot history.
-- **Experimental.** ZFS over ZeroFS NBD is unsupported and off by default. The [box proof of concept](docs/experimental/zfs-over-nbd.md) used userspace `zfs-fuse` and verified 203/203 snapshot checksums after a clean pool export and restart. In the [OVH kernel OpenZFS test (PR #9)](https://github.com/xgluko/keelstate/pull/9), sequential writes reached 7.46 MiB/s. **Stale-writer fencing passed** (`EIO`). **Mid-write crash recovery failed**. The live dataset would not mount after reimport, and scrub found 496 errors. A pre-crash snapshot clone passed 513/513 checks on both identities.
+- **Experimental and unsupported.** The [userspace `zfs-fuse` proof of concept](docs/experimental/zfs-over-nbd.md) verified 203/203 snapshot checksums after a clean export and restart. The [kernel OpenZFS test (PR #9)](https://github.com/xgluko/keelstate/pull/9) passed stale-writer fencing but failed mid-write recovery: the live dataset would not mount after reimport and scrub found 496 errors. Follow-up [disconnect tests (PR #13)](https://github.com/xgluko/keelstate/pull/13) recorded pool suspension and permanent errors in 5/5 accumulated trials against a plain local-file NBD backend. The kernel NBD disconnect path is unsafe; do not treat reconnect, `sync_writes=true`, or a clean reimport as a durability guarantee.
+- **SLOG experiment guidance only.** If conducting a disposable experiment, the current recommendation is DRBD protocol C under the SLOG, `on-no-data-accessible=suspend-io`, and external fencing. Do not permit Solo or fallback acknowledgements. A plain degraded log mirror acknowledged 50/50 fsync calls while its peer was offline and both block counters stayed unchanged. Full evidence and limits: [ZFS crash recovery and replication](docs/experimental/zfs-replication.md).
 - **Research.** The [native object-store vdev proposal](docs/roadmap.md#native-object-store-vdev-openzfs-master--delphix-dose-port) would port Delphix DOSE to OpenZFS master. A single-writer Linux prototype is estimated at 17–29 engineer-weeks with an independent agent, or 12–21 if the Rust agent’s license permits reuse. Reuse rights remain unconfirmed.
 
 ## Limitations
@@ -189,12 +195,15 @@ More detail: [docs/known-issues.md](docs/known-issues.md) and [Limitations](#lim
 
 ## Documentation
 
+- [docs/quickstart.md](docs/quickstart.md): tested local demo and real S3 setup
+- [docs/troubleshooting.md](docs/troubleshooting.md): exit codes, install, FUSE, S3 and mount issues
 - [docs/fleet-mode.md](docs/fleet-mode.md): fleet replication daemon, standby takeover, pull-back and merge-back
 - [docs/architecture.md](docs/architecture.md): components, epoch protocol, sync profiles, cost controls
 - [docs/failover-runbook.md](docs/failover-runbook.md): planned failover, emergency failover, failback, exit codes
 - [docs/benchmarks.md](docs/benchmarks.md): measurements, method, cost model
 - [docs/comparison.md](docs/comparison.md): how Keelstate compares with backup, sync, replication and platform alternatives
 - [docs/known-issues.md](docs/known-issues.md): known issues and experimental features in v0.1.1
+- [docs/experimental/zfs-replication.md](docs/experimental/zfs-replication.md): kernel NBD disconnect and SLOG findings (experimental, unsupported)
 - [How we built Keelstate](https://xgluko.github.io/keelstate/blog/how-we-built-keelstate/): the problem, design, failover drill, benchmarks and limitations
 - [SECURITY.md](SECURITY.md): threat model, secret handling, reporting
 - [CHANGELOG.md](CHANGELOG.md)
