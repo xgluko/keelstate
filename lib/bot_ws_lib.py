@@ -147,11 +147,14 @@ def _session_mac(key: bytes, dataset_id: str, password: str, salt: str, verifier
     if len(key) != 32:
         raise ValueError("invalid session key")
     msg = bytearray()
-    for field in ("v2-ok", dataset_id, salt, verifier, password):
+    for field in ("v2-ok", dataset_id, salt, verifier):
         data = field.encode("utf-8")
         msg.extend(len(data).to_bytes(8, "big"))
         msg.extend(data)
-    return hmac.digest(key, msg, "sha256").hex()
+    session_salt = hmac.digest(key, msg, "sha256")
+    return hashlib.scrypt(
+        password.encode("utf-8"), salt=session_salt, n=2048, r=8, p=1, dklen=32,
+    ).hex()
 
 
 def password_session_matches(runtime_dir: str, dataset_id: str, password: str, salt: str, verifier: str) -> bool:
