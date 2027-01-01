@@ -4,13 +4,42 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.2] - 2027-01-01
+
+### Upgrade & Rollback Notes
+- **Unmount before upgrading** from `v0.1.1` to `v0.1.2` so no `v0.1.1` writer is active during the first `v0.1.2` takeover.
+- **Do not roll PITR datasets back to `v0.1.1`:** `v0.1.1` does not implement `R-01..R-04` ring fencing or `pitr_ring` handover coordination.
+- **Rollback security caveat (SEC-03):** Rolling a dataset back and promoting it on `v0.1.1` overwrites `owner.json` with the weaker legacy v1 HMAC password verifier.
+- **Storage engine:** `v0.1.2` ships with **stock ZeroFS 2.3.7 only** (ZeroFS C7 experiments are deferred to `0.1.3`). `fsync_4k p50` and `seq_read` are engine-bound on the identical stock ZeroFS binary.
+
 ### Added
-- Experimental plan for v0.1.2: real ZFS on a ZeroFS NBD export backed by S3. Proof-of-concept results and limitations are in `docs/experimental/zfs-over-nbd.md`; the prototype script is `experiments/zfs_nbd_poc.sh`. Not supported and off by default.
+- Clean-install [Quickstart guide](docs/quickstart.md) and [Troubleshooting guide](docs/troubleshooting.md) verified against isolated fresh-home installs (#14).
+- Per-session tmpfs (`0600`) `scrypt` password verification proof and standby `preflight` session warming, eliminating redundant 600k-round PBKDF2 on failback and preflighted standby failover while keeping S3 `owner.json` at 600,000 PBKDF2 rounds (#16).
+- Experimental ZFS-over-ZeroFS-NBD prototype and findings (`docs/experimental/zfs-over-nbd.md`, `experiments/zfs_nbd_poc.sh`); off by default and unsupported (#7, #12, #13).
+- Stock-ZeroFS PITR handover-race (`tests/test_pitr_r01_r04_races.py`), M9 lock-invariant (`tests/test_m9_lock_invariants.py`), and legacy-ring compatibility (`tests/test_audit_legacy_ring.py`) suites wired into CI (#25, #26, #27, #29).
+
+### Changed
+- **Performance (10× AB/BA interleaved vs `v0.1.1` on stock ZeroFS 2.3.7 PGO — 47/47 metrics pass, 0 regressions):**
+  - `cold_promote_ms`: **-22.3%** (534.2 → 414.9 ms), S3 Class A **-31.8%** (177.5 → 121), Class B **-3.9%** (52 → 50) (#15, #16, #24).
+  - `handover_warm_ms` (preflighted standby, `fleet/keelstate-failover.sh`): **-20.4%** (456.2 → 363.3 ms), S3 Class B **-2.3%** (89 → 87) (#16, #24).
+  - `failback_ms` (returning host): **-20.1%** (458.2 → 366.3 ms), S3 Class B **-2.3%** (89 → 87) (#16, #24).
+  - `handover_ms` (cold unpreflighted host): parity within noise (+0.79%, 455.1 → 458.7 ms) despite +100 ms mandatory SEC-03 PBKDF2-600k, S3 Class B **-2.3%** (88 → 86) (#16, #24).
+  - `status_ms`: **-36.7%** (119.4 → 75.6 ms); `flush_ms`: **-27.2%** (165.2 → 120.2 ms); `unmount_ms`: **-28.9%** (415.3 → 295.4 ms) (#15, #24).
+  - `seq_write_mb_s`: **+21.2%** (59.4 → 72.0 MiB/s); `small_files_ops_s`: **+11.2%** (441.5 → 490.8 ops/s) (#15, #24).
+  - `peak_rss_mib`: **-11.1%** (376.1 → 334.2 MiB); `peak_zerofs_rss_mib`: **-7.1%** via Linux `_RJEM_MALLOC_CONF=dirty_decay_ms:100` (#15).
+  - `fsync_4k_ms_p50` (-0.75%, NOISE/TIE) and `seq_read_mb_s` (-2.12%, NOISE/TIE) are engine-bound on stock ZeroFS 2.3.7.
+  - Per-client S3 HTTP/HTTPS connection reuse, batched per-command usage ledger with live spill-journal visibility, `python3 -S` startup with lazy `site` for `history`, fast-path lifecycle CLI parsing, and tighter readiness/unmount polling (#15, #16, #24, #28).
+- Deterministic R10 regression gate in `experiments/run_regressions.py` (#14).
 
 ### Fixed
-- SQLite lane commands reject IDs that would silently share backup history and local state after character replacement. Use `--db-id` to select a legacy stored ID explicitly (SQL-02).
-- Branch export and restore preserve directory symlinks without following them (CLI-01).
-- New password verifiers use salted PBKDF2-HMAC-SHA256 with 600,000 iterations. Existing volumes with HMAC verifiers migrate through a read-only ZeroFS password check (SEC-03).
+- **PITR handover-race closure (R-01..R-04) & M9 lock invariants:** Pre-CAS and pre-spawn conditional `ring.json` fencing, epoch catch-up, bounded file locks with `LockTimeout`, exact predecessor exit + `mountinfo`/ENOTCONN detach, and positive PITR activation gating so default-off datasets incur 0 extra S3 requests (#25, #26, #27).
+- **PITR legacy-ring & crypto compatibility:** Legacy `v0.1.1` `owner.json` without `pitr_ring` performs a one-time `GET ring.json` probe on takeover (fencing if present and caching `pitr_ring` in `owner.json` so subsequent handovers pay 0 extra requests); unknown `owner.json` fields are preserved across promotions; `ring.json` fencing is decoupled from `cryptography`; `pitr-enabled.json` is written only after owner CAS succeeds (#29).
+- **Usage metering durability & accounting:** Live batch journals are immediately visible to concurrent budget reads and survive `SIGKILL`, torn batch files are cleaned up under lock, post-rename directory `fsync` failures cannot double-count ledger deltas, and ZOS-29 startup LISTs are accounted (#25, #28).
+- **Fleet failover & S3 client edge cases:** Re-read epoch via `status` when `preflight` owner read fails (#22), use an independent connection when the pooled one is busy (#18), honor an installed `urllib` opener (#21), and fall back synchronously if the verifier thread fails (#23).
+- **Security (SEC-03):** New password verifiers use salted PBKDF2-HMAC-SHA256 with 600,000 iterations; legacy HMAC verifiers migrate via a read-only ZeroFS password check (#11).
+- **Security (SQL-02):** SQLite lane commands reject IDs that would silently share backup history and local state after character replacement; use `--db-id` to select a legacy stored ID explicitly (#8).
+- **Security (CLI-01):** Branch export and restore preserve directory symlinks without following them (#9).
+- **Security:** Redacted local state details in `inspect` and resolved pre-existing CodeQL alerts (#10, #16).
 
 ## [0.1.1] - 2027-01-01
 
