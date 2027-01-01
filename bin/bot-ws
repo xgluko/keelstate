@@ -1010,26 +1010,15 @@ def _flush_pending_otrace_ops(
     pending_lock: threading.Lock,
     pending: dict,
 ) -> dict:
-    """Atomically drain month-bucketed pending ops and persist each UTC month to r2_usage.json."""
-    with lib.bounded_mutex(pending_lock, timeout=0.25):
-        by_month = {m: dict(d) for m, d in pending.items() if d}
-        pending.clear()
+    """Retire each month only after the ledger accepts its counters."""
     merged: dict = {}
-    months_ordered = sorted(by_month.keys())
-    for idx, m in enumerate(months_ordered):
-        deltas = by_month[m]
-        try:
-            r2_usage.record_ops(sdir, ws, deltas, month=m)
-        except Exception:
-            # Re-queue unflushed months so transient errors never drop observed ops
-            with lib.bounded_mutex(pending_lock, timeout=0.25):
-                for rem_m in months_ordered[idx:]:
-                    rem_b = pending.setdefault(rem_m, {})
-                    for k, v in by_month[rem_m].items():
-                        rem_b[k] = rem_b.get(k, 0) + v
-            raise
-        for k, v in deltas.items():
-            merged[k] = merged.get(k, 0) + v
+    with lib.bounded_mutex(pending_lock, timeout=0.25):
+        for month in sorted(pending):
+            deltas = pending[month]
+            r2_usage.record_ops(sdir, ws, deltas, month=month)
+            del pending[month]
+            for k, v in deltas.items():
+                merged[k] = merged.get(k, 0) + v
     return merged
 
 
@@ -1110,8 +1099,16 @@ def _start_otrace_meter(
                     sweep = None
                 if credited:
                     return
-            _record_pending_otrace_op(pending_lock, pending, r2_cls, sub_op,
-                                      r2_usage.otrace_op_weight(sub_op))
+            # A ledger flush can outlast the mutex timeout. Retry this line
+            # with its original month and without spending sweep credit again.
+            month = r2_usage.current_month()
+            weight = r2_usage.otrace_op_weight(sub_op)
+            while True:
+                try:
+                    _record_pending_otrace_op(pending_lock, pending, r2_cls, sub_op, weight, month)
+                    return
+                except (lib.LockTimeout, OSError):
+                    time.sleep(0.01)
 
         buf = ""
         try:
@@ -1448,9 +1445,10 @@ def cmd_watchdog(state_json_path: str, startup_sweep_month: Optional[str] = None
                 per_volume_hard_limit=st_cur.get("budget_per_volume_limit"),
             )
             return ust, deltas
-        except lib.LockTimeout as e:
-            # Drain already requeued the deltas. Keep enforcing ownership and lease.
-            print(f"[{lib.now_iso()}] ALERT usage_lock_busy ws={ws}: {e}", flush=True)
+        except (lib.LockTimeout, OSError) as e:
+            # Uncommitted months remain pending. Keep enforcing ownership and lease.
+            reason = "usage_lock_busy" if isinstance(e, lib.LockTimeout) else "usage_io_error"
+            print(f"[{lib.now_iso()}] ALERT {reason} ws={ws}: {e}", flush=True)
             return {"budget_state": "busy"}, {}
         except r2_usage.CorruptUsageLedgerError as e:
             print(f"[{lib.now_iso()}] ERROR corrupt_usage_ledger ws={ws}: {e}", flush=True)

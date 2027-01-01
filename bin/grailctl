@@ -1395,7 +1395,7 @@ def cmd_preflight(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     if r2_err:
         payload["r2_error"] = r2_err
     rc = 0 if ok else (6 if fuse_ok and zerofs_ok and guard_ok and auth_ok and r2_ok else 3)
-    if _is_pitr_enabled(ds) or _report_unknown_dataset(cfg, dataset_id):
+    if _is_pitr_enabled(ds):
         health = _check_pitr_epochs(cfg, dataset_id)
         payload["pitr_health"] = health
         if health["alert"] and (ok or health["reason"] != "not_initialized"):
@@ -1664,8 +1664,8 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
         # Carry ring participation across mode changes in the existing owner CAS.
         # Never probe a default-off workspace merely because pitr_lib is installed.
-        coordinate_ring = (pitr_enabled_ds or bool((prev_rec or {}).get("pitr_ring"))
-                           or _local_pitr_evidence(cfg, dataset_id))
+        owner_has_ring = (prev_rec or {}).get("pitr_ring") is True
+        coordinate_ring = pitr_enabled_ds or owner_has_ring or _has_pitr_marker(cfg, dataset_id)
 
         # Optional warm reuse: if --reuse-if-owner and this host already holds a healthy mount at the authoritative S3 epoch
         # for the SAME s3_url/s3_endpoint, verify password and skip epoch bump + cold ZeroFS restart (0 Class A, 1 Class B)!
@@ -1680,7 +1680,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             # The first PITR activation must publish its marker with an owner CAS.
             # A prior interrupted fence also requires a fresh promotion.
             ring_ready = not coordinate_ring
-            if coordinate_ring and prev_rec.get("pitr_ring") and p_srv_ok and p_mnt_ok:
+            if owner_has_ring and p_srv_ok and p_mnt_ok:
                 ring_store = _ring_store(cfg, dataset_id)
                 ring, _, warnings = ring_store.read_ring(verify=True)
                 if ring is not None:
@@ -2237,7 +2237,7 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     }
     if r2_err:
         payload["r2_error"] = r2_err
-    if _is_pitr_enabled(ds) or _report_unknown_dataset(cfg, dataset_id):
+    if _is_pitr_enabled(ds):
         health = _check_pitr_epochs(cfg, dataset_id)
         payload["pitr_health"] = health
         payload["healthy"] = not health["alert"]
@@ -2809,19 +2809,18 @@ def _unknown_dataset_health(cfg, dataset_id) -> Dict[str, Any]:
     return h
 
 
-def _local_pitr_evidence(cfg, dataset_id) -> bool:
+def _has_pitr_marker(cfg, dataset_id) -> bool:
     if not _safe_dataset_id(dataset_id):
         return False
     d = os.path.dirname(_state_path(cfg, dataset_id))
-    return any(os.path.exists(os.path.join(d, n)) for n in (
-        "pitr-enabled.json", "pitr-health.json", "pitr-storage.json", "pitr-intent.json", "pitr-migration.json"))
+    return os.path.isfile(os.path.join(d, "pitr-enabled.json"))
 
 
 def _report_unknown_dataset(cfg, dataset_id) -> bool:
     m = cfg.get("_monitor_config") or {}
     if m.get("known", True):
         return False
-    return bool(m.get("any_pitr") or _local_pitr_evidence(cfg, dataset_id))
+    return bool(m.get("any_pitr") or _has_pitr_marker(cfg, dataset_id))
 
 
 def _ambiguous_instance(spath, cfg):

@@ -96,6 +96,56 @@ class Controller(unittest.TestCase):
         self.assertIsNone(self.mount.call_args.kwargs["pre_spawn_hook"])
         self.assertFalse(list(self.path.parent.glob("pitr-*")))
 
+    def write_pitr_history(self):
+        self.write("pitr-health.json", {"ok": True, "backend": self.backend})
+        self.write("pitr-intent.json", self.backend)
+        self.write("pitr-storage.json", self.backend)
+        self.write("pitr-reset-gen.json", {"generation": 1})
+        self.write("pitr-migration.json", dict(generation=1, backend=self.backend, verified=True))
+
+    def test_off_promote_ignores_diagnostics_and_verified_migration(self):
+        self.write_pitr_history()
+        self.store.promote_epoch("vol", "a", extra_fields={"pitr_ring": "false"})
+        self.objects.calls.clear()
+        store = self.patch(ctl, "_make_pitr_store", side_effect=AssertionError)
+        self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {"pitr_enabled": False}), 0)
+        store.assert_not_called()
+        self.assertEqual(self.objects.calls, [("GET", self.owner_key), ("PUT", self.owner_key)])
+        self.assertIsNone(self.mount.call_args.kwargs["pre_spawn_hook"])
+        self.assertNotIn("pitr_ring", self.store.get_owner("vol")[0])
+
+    def test_off_promote_honors_explicit_local_marker(self):
+        self.write("pitr-enabled.json", {"dataset": "vol"})
+        ps = self.ring()
+        ps.fence_ring_after_handover(1)
+        self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {"pitr_enabled": False}), 0)
+        self.assertEqual(ps.read_ring()[0]["owner_epoch"], 2)
+        self.assertIs(self.store.get_owner("vol")[0]["pitr_ring"], True)
+
+    def test_off_status_and_preflight_skip_pitr_health(self):
+        self.write_pitr_history()
+        self.cfg["budget"] = dict(class_a_warn=100, class_a_hard_limit=200)
+        self.objects.check_bucket_access = mock.Mock(return_value=True)
+        self.patch(ctl, "_preflight_password_ok", return_value=True)
+        self.patch(ctl, "_sudo_nopass_available", return_value=False)
+        check = self.patch(ctl, "_check_pitr_epochs", side_effect=AssertionError)
+        for monitor in (dict(known=True), dict(known=False), dict(known=False, any_pitr=True)):
+            self.cfg["_monitor_config"] = monitor
+            for command in (ctl.cmd_status, ctl.cmd_preflight):
+                with self.subTest(monitor=monitor, command=command.__name__):
+                    self.objects.calls.clear()
+                    self.assertEqual(command(self.args, self.cfg, {"pitr_enabled": False}), 0)
+                    self.assertNotIn("pitr_health", self.emit.call_args.args[0])
+                    self.assertEqual(self.objects.calls, [("GET", self.owner_key)])
+        check.assert_not_called()
+        self.cfg["_monitor_config"] = {"known": True}
+        check.side_effect = None
+        check.return_value = {"alert": False}
+        for command in (ctl.cmd_status, ctl.cmd_preflight):
+            self.assertEqual(command(self.args, self.cfg, {"pitr_enabled": True}), 0)
+            self.assertEqual(self.emit.call_args.args[0]["pitr_health"], check.return_value)
+        self.assertEqual(check.call_count, 2)
+
     def test_fence_retries_on_new_snapshot_then_precedes_owner_cas(self):
         ps = self.ring()
         src = Path(self.root, "src")
@@ -298,6 +348,43 @@ class Controller(unittest.TestCase):
                     self.assertIn("binding", keywords, where)
                 if module is ctl and name == "S3Client":
                     self.assertIn("write_binding", keywords, where)
+
+    def test_otrace_reader_retries_contention_without_losing_lines(self):
+        pending, lock = {}, threading.Lock()
+        mutex = ws.bounded_mutex
+        self.patch(ws, "bounded_mutex", side_effect=[
+            ws.LockTimeout("busy"), OSError("interrupted"),
+            mutex(lock, timeout=0.25), mutex(lock, timeout=0.25),
+        ])
+        self.patch(usage, "current_month", side_effect=["2026-09", "2026-10"])
+
+        def trace(*args, stdout, **kwargs):
+            os.write(stdout, b"list | segments/01\nlist | segments/02\n")
+            return mock.Mock()
+
+        with mock.patch.object(bot.subprocess, "Popen", trace):
+            _, reader = bot._start_otrace_meter("zerofs", "cfg", lock, pending, threading.Event())
+            reader.join(2)
+            self.assertFalse(reader.is_alive())
+        self.assertEqual(pending, {m: {"class_a": 1, "list": 1} for m in ("2026-09", "2026-10")})
+
+    def test_otrace_flush_keeps_only_uncommitted_months_without_relocking(self):
+        pending, lock = {}, threading.Lock()
+        for month in ("2026-09", "2026-10", "2026-11"):
+            bot._record_pending_otrace_op(lock, pending, "class_a", "list", 1, month)
+        record = self.patch(usage, "record_ops", side_effect=[None, OSError("ledger busy"), None, None])
+        with mock.patch.object(ws, "bounded_mutex", side_effect=[
+            ws.bounded_mutex(lock, timeout=0.25), ws.LockTimeout("requeue busy"),
+        ]):
+            with self.assertRaisesRegex(OSError, "ledger busy"):
+                bot._flush_pending_otrace_ops(self.root, "vol", lock, pending)
+        self.assertEqual(pending, {m: {"class_a": 1, "list": 1} for m in ("2026-10", "2026-11")})
+        bot._record_pending_otrace_op(lock, pending, "class_a", "put", 2, "2026-10")
+        self.assertEqual(bot._flush_pending_otrace_ops(self.root, "vol", lock, pending),
+                         {"class_a": 4, "list": 2, "put": 2})
+        self.assertEqual([c.kwargs["month"] for c in record.call_args_list],
+                         ["2026-09", "2026-10", "2026-10", "2026-11"])
+        self.assertFalse(pending)
 
     def test_stock_watchdog_charges_duplicates_and_unrelated_prefixes(self):
         self.patch(usage, "current_month", return_value="2026-09")
