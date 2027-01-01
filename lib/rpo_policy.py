@@ -13,7 +13,6 @@ Grounded in live Cloudflare R2 measurements on <CANARY_BUCKET> (milestone-8-rpo)
     or projected UTC-month burn rate approaches the target budget, rather than failing closed
     prematurely; hard-limit pause engages only at >=95% of the free tier.
 """
-import calendar
 import math
 import datetime
 import os
@@ -158,6 +157,7 @@ def compute_effective_cadence(
     used_a = max(0, int(used_class_a))
     used_b = max(0, int(used_class_b))
 
+    import calendar
     days_in_month = calendar.monthrange(now.year, now.month)[1]
     month_start = datetime.datetime(now.year, now.month, 1, tzinfo=datetime.timezone.utc)
     elapsed_secs = max(1.0, (now - month_start).total_seconds())

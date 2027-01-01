@@ -17,9 +17,7 @@ import re
 import threading
 import time
 import urllib
-import uuid
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, urlsplit
 
 # Keep HTTP/TLS imports off local commands.
 _ORIG_URLOPEN = getattr(getattr(urllib, "request", None), "urlopen", None)
@@ -260,6 +258,7 @@ class S3Client:
     ) -> Tuple[int, Optional[str], bytes]:
         import http.client
 
+        from urllib.parse import quote, urlsplit
         u = urlsplit(self.endpoint)
         host = u.netloc
         path = f"/{self.bucket}" + (f"/{key.lstrip('/')}" if key else "")
@@ -467,6 +466,7 @@ class EpochStore:
         """Verify S3 provider honors both If-None-Match: * and If-Match: <etag> (fail-closed).
         Used as an orchestrator gate before enabling ZEROFS_SKIP_COMPAT_CHECK=1.
         """
+        import uuid
         token = uuid.uuid4().hex
         key = self.compat_probe_key(token)
         try:
@@ -598,6 +598,7 @@ class EpochStore:
     ) -> Tuple[Dict[str, Any], Optional[str]]:
         """Advance the verified snapshot by conditional PUT, resolving ambiguous writes by ID."""
         key = self.owner_key(dataset)
+        import uuid
         pid = promote_id or uuid.uuid4().hex
         self.last_replaced_rec = None
         cur, etag = initial_owner if initial_owner is not None else self.get_owner(dataset)
@@ -743,6 +744,7 @@ class EpochStore:
         if not etag:
             raise S3RemoteTimeoutError(f"Missing ETag on owner record for '{dataset}'")
 
+        import uuid
         fid = uuid.uuid4().hex
         new_rec = dict(cur)
         new_rec["generation"] = int(cur.get("generation", 0)) + 1

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -S
 """
 grailctl — Frozen coordinator contract CLI adapter for Keelstate (ZeroFS-on-R2).
 Stdlib-only Python 3.11+. Always emits exactly ONE JSON object on stdout; diagnostics on stderr.
@@ -12,8 +12,6 @@ Exit codes:
   6  local mount or daemon failure
   7  admission control refused (max mounts, MemAvailable floor, or R2 Class A hard limit)
 """
-import argparse
-from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -21,7 +19,6 @@ import os
 import secrets
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -36,17 +33,29 @@ if LIB_DIR not in sys.path:
 
 import bot_ws_lib as lib
 import r2_usage
-import rpo_policy
 import s3_epoch
 
 pitr_lib = None
 _PITR_IMPORT_ERR = None
 
 
+_site_ready = not sys.flags.no_site
+
+
+def _ensure_site() -> None:
+    """Enable installed packages once, only for commands that need them."""
+    global _site_ready
+    if not _site_ready:
+        import site
+        site.main()
+        _site_ready = True
+
+
 def _pitr_available() -> bool:
     global pitr_lib, _PITR_IMPORT_ERR
     if pitr_lib is None and _PITR_IMPORT_ERR is None:
         try:
+            _ensure_site()
             import pitr_lib
         except Exception as exc:
             _PITR_IMPORT_ERR = str(exc)
@@ -260,7 +269,7 @@ def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[
     pp_fields_file = pp_file.get("fields") if isinstance(pp_file.get("fields"), dict) else {}
     pp_fields_cfg = r2.get("pp_fields") if isinstance(r2.get("pp_fields"), dict) else {}
 
-    host_id = os.environ.get("GRAIL_HOST_ID") or raw.get("host_id") or socket.gethostname()
+    host_id = os.environ.get("GRAIL_HOST_ID") or raw.get("host_id") or os.uname().nodename
     registry_dir = (
         getattr(args, "registry_dir", None)
         or os.environ.get("GRAIL_REGISTRY_DIR")
@@ -520,7 +529,6 @@ def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[
             "class_a_hard_limit": _env_int("GRAIL_R2_CLASS_A_HARD_LIMIT", int(bud.get("class_a_hard_limit", r2_usage.DEFAULT_CLASS_A_HARD_LIMIT))),
             "per_volume_class_a_hard_limit": _env_int("GRAIL_R2_PER_VOLUME_HARD_LIMIT", bud.get("per_volume_class_a_hard_limit")),
         },
-        "rpo": rpo_policy.resolve_rpo_config(raw, ds),
         "sqlite_lane": {
             "enabled": _resolve_sqlite_enabled(args, raw, ds),
             "interval_secs": _resolve_sqlite_interval(raw, ds),
@@ -533,6 +541,9 @@ def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[
         },
         "raw_datasets": raw.get("datasets") or [],
     }
+    if getattr(args, "cmd", None) not in ("status", "flush", "unmount"):
+        import rpo_policy
+        cfg["rpo"] = rpo_policy.resolve_rpo_config(raw, ds)
     return cfg, ds
 
 
@@ -590,7 +601,7 @@ def _maybe_reexec_via_pp(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> None:
         child_env = os.environ.copy()
         child_env["GRAIL_PP_RESOLVED"] = "1"
         child_env.setdefault("GROK_BOT_NAME", "Keelstate")
-        cmd = [pp_bin, "run", "--env-file", target_env, "--", sys.executable, os.path.abspath(__file__)] + sys.argv[1:]
+        cmd = [pp_bin, "run", "--env-file", target_env, "--", sys.executable, "-S", os.path.abspath(__file__)] + sys.argv[1:]
         r = subprocess.run(cmd, env=child_env)
         sys.exit(r.returncode)
     finally:
@@ -692,6 +703,7 @@ def _check_admission_and_budget(cfg: Dict[str, Any], dataset_id: str) -> Dict[st
             reason="mem_floor_reached",
             extra={"active_mounts": active, "mem_available_mib": mem_avail, "effective_cap": effective_cap},
         )
+    import rpo_policy
     cadence_prio = rpo_policy.compute_effective_cadence(
         int(ust["total"]["class_a"]),
         int(ust["total"]["class_b"]),
@@ -1185,8 +1197,9 @@ def _mount_internal(
     wp_pid, wp_st = _spawn_watchdog(cfg["bot_ws_bin"], spath, wd_log)
     state["watchdog_pid"] = wp_pid
     state["watchdog_starttime"] = wp_st
-    # Mounted state is already durable. Reconcile can rediscover a missing watchdog.
-    lib.write_json_atomic(spath, state, fsync_dir=False)
+    # A rename can persist before the replacement inode's data. Only a
+    # volatile registry can safely skip syncing the entire replacement file.
+    lib.write_json_atomic(spath, state, fsync_file=not lib.is_tmpfs(wdir), fsync_dir=False)
 
     return {
         "ok": True,
@@ -1531,7 +1544,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         # - Fast path: matching pw_verifier in owner.json -> 0 extra S3 ops.
         # - Mismatch / missing verifier / missing owner.json: fall back to fail-closed ZeroFS --read-only check
         #   so a poisoned verifier can never lock out the right password and a wrong password can never poison owner.json!
-        need_persist_verifier = used_ro_pw_check = not owner_pw_ok
+        used_ro_pw_check = not owner_pw_ok
         if used_ro_pw_check:
             _verify_pw_ro_fail_closed()
 
@@ -1675,18 +1688,25 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                         except Exception:
                             pass
 
+        # Only the already verified remote tuple can be cached during startup.
+        # After an RO check, derive locally but publish only after the owner recheck.
+        password_error = None
+
+        def prepare_password():
+            nonlocal pw_salt, pw_ver, password_error
+            try:
+                if owner_pw_ok:
+                    lib.save_password_session(cfg["runtime_dir"], dataset_id, cfg["password"], pw_salt, pw_ver)
+                else:
+                    pw_salt, pw_ver = lib.derive_pbkdf2_verifier(dataset_id, cfg["password"])
+            except Exception as exc:
+                password_error = exc
+
         spawn_tracker = {"srv_started": False}
         try:
-            # RO verification already succeeded. Only derive the replacement
-            # verifier here. Publish it only after RW open and the owner recheck.
-            if need_persist_verifier:
-                from concurrent.futures import ThreadPoolExecutor
-                worker = ThreadPoolExecutor(max_workers=1)
-            else:
-                worker = nullcontext()
-            with worker as pool:
-                if pool is not None:
-                    verifier = pool.submit(lib.derive_pbkdf2_verifier, dataset_id, cfg["password"])
+            worker = threading.Thread(target=prepare_password)
+            worker.start()
+            try:
                 res = _mount_internal(
                     cfg,
                     dataset_id,
@@ -1704,6 +1724,8 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                         for k in ("srv", "mnt", "watchdog")
                     ),
                 )
+            finally:
+                worker.join()
         except Exception:
             # If ZeroFS RW never even spawned, safely rollback owner.json via If-Match ONLY to the
             # exact record replaced by our CAS (prevents ABA rewind and stale generation/flushed_at).
@@ -1789,8 +1811,9 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             lib.write_json_atomic(spath, st_fail)
             raise
 
-        if need_persist_verifier:
-            pw_salt, pw_ver = verifier.result()
+        if password_error is not None:
+            raise password_error
+        if used_ro_pw_check:
             try:
                 store.update_password_verifier(dataset_id, cfg["host_id"], int(new_rec["epoch"]), pw_salt, pw_ver)
             except s3_epoch.S3EpochError:
@@ -1800,7 +1823,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 st_ok["pw_salt"] = pw_salt
                 st_ok["pw_verifier"] = pw_ver
                 lib.write_json_atomic(spath, st_ok)
-        lib.save_password_session(cfg["runtime_dir"], dataset_id, cfg["password"], pw_salt, pw_ver)
+            lib.save_password_session(cfg["runtime_dir"], dataset_id, cfg["password"], pw_salt, pw_ver)
 
     _emit(res, cfg)
     return 0
@@ -2529,6 +2552,7 @@ def cmd_usage(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         store.publish_host_usage(month, cfg["host_id"], full_local)
         payload["fleet"] = store.aggregate_month_usage(month)
     tot_u = (payload.get("fleet") or {}).get("fleet_total") or local_u.get("total") or {}
+    import rpo_policy
     payload["cadence"] = {
         "priority": rpo_policy.compute_effective_cadence(
             int(tot_u.get("class_a") or 0),
@@ -2549,6 +2573,7 @@ def cmd_usage(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
 def cmd_cadence(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     """Compute effective RPO sync interval and budget-guard admission decision (0 S3 ops)."""
+    import rpo_policy
     overrides: Dict[str, Any] = {}
     if getattr(args, "priority_interval_secs", None) is not None:
         overrides["priority_interval_secs"] = args.priority_interval_secs
@@ -2646,7 +2671,6 @@ def _confirm_sqlite_writer(args, cfg, store, dataset_id: str, epoch: Optional[in
 
 def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     """Optional near-real-time SQLite WAL-shipping lane (disabled by default; requires --enable-sqlite-lane)."""
-    import sqlite_lane
     if not cfg.get("sqlite_lane", {}).get("enabled", False):
         raise GrailError(
             "SQLite lane is disabled by default. Pass --enable-sqlite-lane or set sqlite_lane.enabled=true in config.",
@@ -2664,6 +2688,10 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             exit_code=3,
             reason="decryption_failed" if action == "restore" else "encryption_required",
         )
+
+    if encrypt and action != "status":
+        _ensure_site()
+    import sqlite_lane
 
     try:
         db_id = sqlite_lane._safe_db_id(args.db or "", args.db_id)
@@ -2856,6 +2884,7 @@ def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         last_gc_error = None
         transient_errors = 0
         last_transient = None
+        import rpo_policy
         last_check = time.monotonic()  # ownership confirmed by _confirm_sqlite_writer
         next_sync = last_check
         try:
@@ -3258,8 +3287,9 @@ def cmd_provision_password(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int
 
 # ---------------- Parser ----------------
 
-def build_parser(command: Optional[str] = None) -> argparse.ArgumentParser:
+def build_parser(command: Optional[str] = None) -> "argparse.ArgumentParser":
     """Stop after the selected lifecycle command. Help and unknown commands get the full CLI."""
+    import argparse
     p = argparse.ArgumentParser(prog="grailctl", description="Keelstate coordinator contract CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -3417,10 +3447,64 @@ def build_parser(command: Optional[str] = None) -> argparse.ArgumentParser:
     return p
 
 
+def _fast_parse(argv):
+    """Accept only exact lifecycle options. Leave diagnostics and extensions to argparse."""
+    from types import SimpleNamespace
+
+    if not argv or argv[0] not in ("promote", "preflight", "status", "flush", "unmount"):
+        return None
+    cmd = argv[0]
+    values = dict(config=None, r2_config=None, env_file=None, pp_bin=None, registry_dir=None,
+                  runtime_dir=None, mount_root=None, guard_mode=None, dataset=None, json=False)
+    if cmd == "promote":
+        values.update(expect_epoch=None, reuse_if_owner=False, profile=None, cost_tuning=False,
+                      fencing_poll_secs=None, lease_ttl_secs=None, takeover_hook=None,
+                      takeover_hook_timeout_secs=None)
+    elif cmd == "flush":
+        values.update(epoch=None, skip_owner_update=False, pitr_source=None, pitr_tier=None,
+                      pitr_full=False, pitr_force=False, pitr_interval_secs=None)
+    elif cmd == "unmount":
+        values.update(epoch=None)
+
+    tokens = iter(argv[1:])
+    for token in tokens:
+        flag, sep, value = token.partition("=")
+        key = flag[2:].replace("-", "_")
+        if key not in values or flag != "--" + key.replace("_", "-"):
+            return None
+        if isinstance(values[key], bool):
+            if sep:
+                return None
+            values[key] = True
+            continue
+        if not sep:
+            value = next(tokens, None)
+            if value is None or value.startswith("-"):
+                return None
+        if key in ("epoch", "expect_epoch", "pitr_interval_secs"):
+            try:
+                value = int(value)
+            except ValueError:
+                return None
+        elif key.endswith("_secs"):
+            return None  # delegate floating-point options
+        elif key == "guard_mode" and value not in ("auto", "sudo", "rootless", "none"):
+            return None
+        elif key == "profile" and value not in ("default", "mirror"):
+            return None
+        elif key == "pitr_tier" and value not in ("hot", "warm", "cold"):
+            return None
+        values[key] = value
+    return SimpleNamespace(cmd=cmd, **values) if values["dataset"] is not None else None
+
+
 def main() -> int:
-    parser = build_parser(sys.argv[1] if len(sys.argv) > 1 else None)
+    if sys.argv[1:2] == ["history"]:
+        _ensure_site()
     try:
-        args = parser.parse_args()
+        args = _fast_parse(sys.argv[1:])
+        if args is None:
+            args = build_parser().parse_args()
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
 
