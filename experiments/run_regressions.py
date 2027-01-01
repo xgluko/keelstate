@@ -149,7 +149,14 @@ def start_s3_meter_proxy(backend_port: int, meter: S3Meter):
                     if kl in ("transfer-encoding", "connection", "content-length"):
                         continue
                     self.send_header(k, v)
-                self.send_header("Content-Length", str(len(resp_body)))
+                # HEAD describes the object without sending its bytes. Reporting
+                # zero here breaks ZeroFS range reads after a mid-write flush.
+                if self.command == "HEAD":
+                    length = resp.getheader("Content-Length")
+                    if length is not None:
+                        self.send_header("Content-Length", length)
+                else:
+                    self.send_header("Content-Length", str(len(resp_body)))
                 self.send_header("Connection", "close")
                 self.close_connection = True
                 self.end_headers()
@@ -527,6 +534,7 @@ def main():
             out_lines = dict(line.split(" = ", 1) for line in r0.stdout.strip().splitlines() if " = " in line)
             ok = (
                 r0.returncode == 0
+                and out_lines.get("head_matches_get") == "True"
                 and out_lines.get("put_if_none_match_star_new") == "200"
                 and out_lines.get("put_if_none_match_star_existing") == "412"
                 and out_lines.get("put_if_match_correct_etag") == "200"
