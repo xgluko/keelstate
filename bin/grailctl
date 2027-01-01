@@ -1340,7 +1340,7 @@ def cmd_preflight(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
     reg_ok = False
     try:
-        os.makedirs(cfg["registry_dir"], exist_ok=True)
+        lib.ensure_registry_dir(cfg["registry_dir"])
         lib.ensure_runtime_dir(cfg["runtime_dir"], dataset_id)
         reg_ok = os.access(cfg["registry_dir"], os.W_OK)
     except OSError:
@@ -1610,7 +1610,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     if guard_mode == "sudo" and not _sudo_nopass_available():
         raise GrailError("guard_mode=sudo requires passwordless sudo", exit_code=3, reason="sudo_unavailable")
 
-    os.makedirs(cfg["registry_dir"], exist_ok=True)
+    lib.ensure_registry_dir(cfg["registry_dir"])
     spath = _state_path(cfg, dataset_id)
 
     with lib.workspace_lock(cfg["registry_dir"], dataset_id), r2_usage.batch_ledger(cfg["registry_dir"]):
@@ -2507,7 +2507,7 @@ def cmd_flush(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 def cmd_unmount(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     dataset_id = args.dataset
     spath = _state_path(cfg, dataset_id)
-    os.makedirs(cfg["registry_dir"], exist_ok=True)
+    lib.ensure_registry_dir(cfg["registry_dir"])
 
     with lib.workspace_lock(cfg["registry_dir"], dataset_id):
         st = lib.read_json_safe(spath)

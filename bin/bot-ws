@@ -67,6 +67,7 @@ def spawn_watchdog(state_json_path: str, log_path: str) -> int:
             stdout=wlog,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
+            env=lib.sanitized_child_env(),
             start_new_session=True,
         )
     return p.pid
@@ -410,7 +411,7 @@ def cmd_checkpoint(args, cfg: dict) -> int:
             else:
                 raise ValueError(f"Unknown checkpoint action: {action}")
 
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=lib.sanitized_child_env())
             if r.returncode != 0:
                 raise RuntimeError(f"zerofs checkpoint {action} failed: {r.stdout.strip()} {r.stderr.strip()}")
             out({
@@ -1079,6 +1080,7 @@ def _start_otrace_meter(
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
             close_fds=True,
+            env=lib.sanitized_child_env(),
         )
         os.close(slave_fd)
     except Exception:

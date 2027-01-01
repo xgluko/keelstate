@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Shared library for bot-ws and grailctl (ZeroFS-on-S3 Workspace Manager)."""
 import contextlib
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -251,11 +252,24 @@ def parse_grail_bundle(bundle: str) -> Tuple[str, str, str]:
     return parts[0], parts[1], parts[2]
 
 
+_CHILD_SECRET_NAMES = frozenset({
+    "GRAIL_BUNDLE", "GRAIL_MASTER_KEY",
+    "ZEROFS_PASSWORD", "BOT_WS_PASSWORD",
+    "BOT_WS_ACCESS_KEY", "BOT_WS_SECRET_KEY",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+})
+_CHILD_SECRET_PREFIXES = ("ZEROFS_PASSWORD_", "BOT_WS_PASSWORD_")
+
+
 def sanitized_child_env() -> Dict[str, str]:
-    """Return environment copy stripped of master secrets (GRAIL_BUNDLE, GRAIL_MASTER_KEY)."""
+    """Return an environment copy without master secrets, S3 keys or volume passwords.
+
+    Children (ZeroFS, watchdogs, otrace, checkpoint tools) read credentials from the
+    0600 ZeroFS TOML, never from the environment, so none of these need to be inherited.
+    """
     return {
         k: v for k, v in os.environ.items()
-        if k not in ("GRAIL_BUNDLE", "GRAIL_MASTER_KEY")
+        if k not in _CHILD_SECRET_NAMES and not k.startswith(_CHILD_SECRET_PREFIXES)
     }
 
 
@@ -657,6 +671,38 @@ def _ensure_private_dir(path: str) -> None:
             os.fchmod(fd, 0o700)
     finally:
         os.close(fd)
+
+
+def ensure_registry_dir(registry_dir: str) -> str:
+    """Create the registry with 0700 levels and refuse one owned by another user.
+
+    The default registry lives under the shared temp directory (grail-state-<uid>/<host>),
+    so every level below it must be ours and private, or another local user could
+    pre-create it and tamper with state.json, locks or usage ledgers.
+    """
+    leaf = os.path.abspath(os.fspath(registry_dir))
+    tmp_root = os.path.abspath(tempfile.gettempdir())
+    missing = []
+    p = leaf
+    while not os.path.lexists(p):
+        missing.append(p)
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    for level in reversed(missing):
+        try:
+            os.mkdir(level, 0o700)
+        except FileExistsError:
+            pass
+    private = [leaf]
+    p = os.path.dirname(leaf)
+    while p.startswith(tmp_root + os.sep):
+        private.append(p)
+        p = os.path.dirname(p)
+    for level in private:
+        _ensure_private_dir(level)
+    return leaf
 
 
 def ensure_runtime_dir(runtime_dir: str, dataset_id: Optional[str] = None) -> str:
@@ -1324,14 +1370,30 @@ def _write_json_atomic(path: str, data: Dict[str, Any], *, fsync_file: bool = Tr
             os.unlink(tmp)
     if not fsync_dir:
         return
+    fsync_directory(parent)
+
+
+# Filesystems that cannot fsync a directory report one of these; anything else is an I/O failure.
+_DIR_FSYNC_UNSUPPORTED = frozenset(
+    getattr(errno, name) for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "EBADF") if hasattr(errno, name)
+)
+
+
+def fsync_directory(path: str) -> None:
+    """Persist a rename in path. Raise on real I/O errors, tolerate filesystems without dir fsync."""
     try:
-        dfd = os.open(parent, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
+        dfd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError as exc:
+        if exc.errno in _DIR_FSYNC_UNSUPPORTED:
+            return
+        raise
+    try:
+        os.fsync(dfd)
+    except OSError as exc:
+        if exc.errno not in _DIR_FSYNC_UNSUPPORTED:
+            raise
+    finally:
+        os.close(dfd)
 
 
 class WatchdogState(dict):

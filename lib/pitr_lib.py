@@ -11,6 +11,7 @@ v2.3.7 segment deletion and repacking remain 100% unblocked).
 from __future__ import annotations
 
 import datetime
+import errno
 from bot_ws_lib import bounded_lock
 import hashlib
 import hmac
@@ -319,6 +320,32 @@ class MeteredS3:
         return results
 
 
+def _fsync_dir(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+    finally:
+        os.close(fd)
+
+
+def fsync_tree(root: str) -> None:
+    """Persist every restored file and directory entry before the tree is published by rename."""
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            if os.path.islink(p):
+                continue
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        _fsync_dir(dirpath)
+
+
 # ---------------- SQLite Detection & Safe Backup ----------------
 
 def is_sqlite_file(path: str) -> bool:
@@ -495,6 +522,40 @@ class PitrStore:
     def packs_prefix(self) -> str:
         p = f"{self.base_prefix}/" if self.base_prefix else ""
         return f"{p}pitr/{self.dataset}/packs/"
+
+    def handover_baseline_key(self) -> str:
+        """v0.1.1 wrote frozen entries here during a handover; main no longer maintains it."""
+        p = f"{self.base_prefix}/" if self.base_prefix else ""
+        return f"{p}pitr/{self.dataset}/handover-baseline.json"
+
+    def _legacy_baseline_packs(self) -> Set[str]:
+        """Packs still referenced by an open v0.1.1 handover baseline. Fail closed on anything unreadable."""
+        st, _, data = self.s3.get(self.handover_baseline_key())
+        if st == 404:
+            return set()
+        if not (200 <= st < 300):
+            raise GCAbortError(f"Fail-closed GC abort: cannot read legacy handover baseline (HTTP {st})")
+        try:
+            base = json.loads(data.decode("utf-8"))
+        except Exception as exc:
+            raise GCAbortError(f"Fail-closed GC abort: corrupt legacy handover baseline: {exc}") from exc
+        if not isinstance(base, dict) or not verify_canonical_sha256(base):
+            raise GCAbortError("Fail-closed GC abort: legacy handover baseline checksum mismatch")
+        if not base.get("open", False):
+            return set()
+        packs: Set[str] = set()
+        for e in base.get("entries", []):
+            if not isinstance(e, dict) or not verify_canonical_sha256(e):
+                raise GCAbortError("Fail-closed GC abort: corrupt entry in legacy handover baseline")
+            try:
+                m = self.fetch_manifest(e)
+            except Exception as exc:
+                raise GCAbortError(
+                    f"Fail-closed GC abort: cannot verify legacy baseline TXG {e.get('txg')}: {exc}"
+                ) from exc
+            packs.add(e["cas_root"]["pack_key"])
+            packs.update(m.get("referenced_packs", []))
+        return packs
 
     def pending_prefix(self) -> str:
         p = f"{self.base_prefix}/" if self.base_prefix else ""
@@ -1666,7 +1727,9 @@ class PitrStore:
             if not promote:
                 if os.path.exists(dest):
                     raise PitrError(f"Destination {dest} already exists; refusing to overwrite without --promote")
+                fsync_tree(stage_dir)
                 os.rename(stage_dir, dest)
+                _fsync_dir(os.path.dirname(dest))
                 return {
                     "restored": True,
                     "mode": "extract",
@@ -1726,9 +1789,11 @@ class PitrStore:
         pending_marker = None
         try:
             try:
+                fsync_tree(stage_dir)
                 if had_old:
                     os.rename(dest, backup_old)
                 os.rename(stage_dir, dest)
+                _fsync_dir(os.path.dirname(dest))
 
                 # Commit forward Uberblock reusing all existing chunks (manifest-only delta pack)
                 valid, _ = self._valid_entries(ring)
@@ -2016,6 +2081,8 @@ class PitrStore:
             live_packs.add(e["cas_root"]["pack_key"])
             for pk in m.get("referenced_packs", []):
                 live_packs.add(pk)
+        # An interrupted v0.1.1 handover may still list entries only in its baseline.
+        live_packs |= self._legacy_baseline_packs()
 
         deleted_packs: List[str] = []
         skipped_grace: List[str] = []
