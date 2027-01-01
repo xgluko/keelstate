@@ -1737,7 +1737,15 @@ class PitrStore:
                     raise PitrError(f"Destination {dest} already exists; refusing to overwrite without --promote")
                 fsync_tree(stage_dir)
                 os.rename(stage_dir, dest)
-                _fsync_dir(os.path.dirname(dest))
+                try:
+                    _fsync_dir(os.path.dirname(dest))
+                except OSError as exc:
+                    # The restored tree is already published. Report success so a retry
+                    # does not fail because the destination now exists.
+                    warnings.append(
+                        f"Restored files to {dest}, but syncing its parent directory failed: {exc}; "
+                        "the published restore may not survive a crash"
+                    )
                 return {
                     "restored": True,
                     "mode": "extract",

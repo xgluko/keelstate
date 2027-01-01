@@ -178,7 +178,8 @@ class RegistryPermissions(unittest.TestCase):
 class ChildEnvironment(unittest.TestCase):
     SECRETS = {"GRAIL_BUNDLE": "x", "GRAIL_MASTER_KEY": "x", "ZEROFS_PASSWORD": "x", "BOT_WS_PASSWORD": "x",
                "BOT_WS_PASSWORD_VOL": "x", "ZEROFS_PASSWORD_OTHER": "x", "BOT_WS_ACCESS_KEY": "x",
-               "BOT_WS_SECRET_KEY": "x", "AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x"}
+               "BOT_WS_SECRET_KEY": "x", "AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x",
+               "AWS_SESSION_TOKEN": "x", "AWS_SECURITY_TOKEN": "x"}
 
     def test_sanitized_env_drops_keys_and_passwords_keeps_the_rest(self):
         with mock.patch.dict(os.environ, dict(self.SECRETS, PATH="/bin", HOME="/h", AWS_REGION="auto")):
@@ -429,6 +430,35 @@ class RegistryReview(unittest.TestCase):
                         and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"
                         and node.func.attr in ("run", "Popen", "call", "check_call", "check_output")):
                     self.assertTrue(any(k.arg == "env" for k in node.keywords), f"{name}:{node.lineno}")
+
+
+class SecondReview(PitrFixture):
+    def test_extract_reports_parent_sync_failure_as_warning(self):
+        self.snap("1")
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "r"
+        real = pl._fsync_dir
+        def sync(path):
+            if os.path.abspath(path) == str(out.parent):
+                raise OSError(errno.EIO, "I/O error")
+            return real(path)
+        with mock.patch.object(pl, "_fsync_dir", sync):
+            res = self.ps.restore("latest", to_dir=str(out))
+        self.assertTrue(res["restored"])
+        self.assertTrue(any("syncing its parent directory failed" in w for w in res["warnings"]))
+        self.assertEqual((out / "f1.txt").read_text(), "1" * 50)
+
+    def test_direct_usage_access_validates_existing_registry(self):
+        reg = Path(self.enterContext(tempfile.TemporaryDirectory())) / "reg"
+        reg.mkdir()
+        os.chmod(reg, 0o755)
+        ctl.r2_usage.record_ops(str(reg), "vol", {"class_a": 1})
+        self.assertEqual(stat.S_IMODE(os.stat(reg).st_mode), 0o700)
+        os.chmod(reg, 0o755)
+        ctl.r2_usage.get_month_usage(str(reg))
+        self.assertEqual(stat.S_IMODE(os.stat(reg).st_mode), 0o700)
+        with mock.patch.object(ws.os, "getuid", return_value=os.getuid() + 1):
+            with self.assertRaises(PermissionError):
+                ctl.r2_usage.get_month_usage(str(reg))
 
 
 if __name__ == "__main__":

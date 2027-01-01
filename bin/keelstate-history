@@ -59,6 +59,9 @@ def _resolve_store(args: argparse.Namespace) -> pitr_lib.PitrStore:
             "Missing R2/key config. Supply --config or --endpoint/--bucket and GRAIL_BUNDLE (access key, secret key and master key)."
         )
 
+    if registry_dir and os.path.lexists(registry_dir):
+        bot_ws_lib.ensure_registry_dir(registry_dir, create=False)
+
     client = s3_epoch.S3Client(
         endpoint,
         bucket,
