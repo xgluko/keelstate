@@ -62,6 +62,11 @@ class ROPasswordCheckError(RuntimeError):
     pass
 
 
+class ROBucketMissingError(ROPasswordCheckError):
+    """Raised when the read-only check reports that the configured S3 bucket does not exist."""
+    pass
+
+
 def parse_valid_owner_record(rec: Any) -> Optional[Tuple[str, int]]:
     """Validate owner.json payload strictly: non-empty string owner and positive int (non-bool) epoch."""
     if not isinstance(rec, dict):
@@ -1600,8 +1605,18 @@ def verify_zerofs_password_ro(
                 pass
             if proc.poll() is not None and "Cannot initialize encryption key in read-only mode" in tail:
                 return "empty"
+            if re.search(r"<Code>\s*NoSuchBucket\s*</Code>", tail):
+                bucket = redact_secrets(str(cfg.get("bucket") or ""), cfg)
+                raise ROBucketMissingError(
+                    f"bucket_missing: S3 bucket {bucket!r} does not exist (NoSuchBucket). "
+                    "Create the bucket or correct r2.bucket / GRAIL_R2_BUCKET and the S3 endpoint, then run preflight"
+                )
+            # Redact before truncating so a partial secret cannot remain at the cut.
+            safe_tail = redact_secrets(tail, cfg).strip()
+            if len(safe_tail) > 300:
+                safe_tail = "..." + safe_tail[-297:]
             raise ROPasswordCheckError(
-                f"ZeroFS read-only password check failed/timed out (rc={proc.poll()}): {tail[-300:].strip()}"
+                f"ZeroFS read-only password check failed/timed out (rc={proc.poll()}): {safe_tail}"
             )
         return "ok"
     finally:

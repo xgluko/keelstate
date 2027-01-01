@@ -100,6 +100,7 @@ jobs:
           python3 tests/test_audit_legacy_ring.py
           python3 tests/test_upgrade_followup.py
           python3 tests/test_pitr_missing_cryptography.py
+          python3 tests/test_cli_diagnostics.py
           python3 tests/test_pitr_r01_r04_races.py
           python3 tests/test_m9_lock_invariants.py
           python3 tests/test_promote_latency.py

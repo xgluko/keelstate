@@ -40,7 +40,7 @@ def _get_aesgcm():
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError as e:
         raise PitrUnavailableError(
-            f"PITR library unavailable (install cryptography>=41): {e}"
+            f"PITR library unavailable (install cryptography>=51.0.1): {e}"
         ) from e
     return AESGCM
 
@@ -230,7 +230,11 @@ def _decrypt_blob(key: bytes, blob: bytes, aad: bytes) -> bytes:
     try:
         return aesgcm(key).decrypt(nonce, ct, aad)
     except Exception as e:
-        raise VerificationError(f"AES-256-GCM authentication failed: {e}") from e
+        raise VerificationError(
+            "AES-256-GCM authentication failed: GRAIL_MASTER_KEY may be incorrect, "
+            "or the encrypted data is corrupted or belongs to a different object. "
+            "Use the master key that created this snapshot, or restore another snapshot"
+        ) from e
 
 
 # ---------------- Metered S3 Adapter ----------------

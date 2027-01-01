@@ -42,7 +42,7 @@ To fail back to **host-a**, flush and unmount on **host-b**, then run `keelstate
 
 Point-in-Time Recovery (PITR) is **experimental, off by default, and restore-to-path only**. Datasets that leave PITR disabled incur **zero** extra S3 requests.
 
-Requirements for PITR: Python `cryptography` package installed and a 32-byte base64url `GRAIL_MASTER_KEY` (store it safely outside the bucket — without it, snapshots cannot be decrypted).
+Requirements for PITR: Python package `cryptography>=51.0.1` installed and a 32-byte base64url `GRAIL_MASTER_KEY` (store it safely outside the bucket — without it, snapshots cannot be decrypted).
 
 ```bash
 export GRAIL_MASTER_KEY="$(python3 -c 'import os, base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
@@ -61,6 +61,8 @@ cat > keelstate-pitr.json <<'JSON'
 }
 JSON
 ```
+
+Set the JSON boolean `pitr_enabled` on each dataset. A dataset-level `pitr` key, or a top-level `pitr` or `pitr_enabled` key, is ignored and causes a warning on stderr; it does not enable PITR.
 
 Promote, write state, take an encrypted CoW snapshot, inspect history, and restore to a **new** directory path:
 
