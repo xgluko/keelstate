@@ -156,6 +156,8 @@ Details and assumptions: [docs/benchmarks.md#cost-model](docs/benchmarks.md#cost
 
 ## Status / Known issues
 
+- **ZFS over NBD is not crash-consistency proven yet.** Interrupted VM-NBD tests suspended pools and can leave permanent ZFS errors; `sync_writes=true` is necessary for buffering, but not proof of an end-to-end durability boundary.
+
 PITR is experimental in v0.1.1, restore-to-path only. Known issue: snapshots can drop out of history under a concurrent or delayed (>30 s) handover. Don't rely on PITR as the only backup. Fixes for the PITR handover races are planned for v0.1.2.
 
 - **Experimental history (`keelstate history`).** Off by default for every dataset (`pitr_enabled=false`). When enabled, it stores encrypted snapshots and can list, show, restore and prune them. Restore writes into a new directory (`keelstate history restore --dataset <dataset> --at txg:<N> --to <new-dir>`, or `keelstate-history restore <dataset> ...`); to put a snapshot back in place, unmount the dataset and swap the directories manually. In-place `restore --promote` is refused with exit code 2. History needs `cryptography>=41`, and pruning old snapshots should run daily (`scripts/keelstate-pitr-maintenance.py`).

@@ -5,6 +5,7 @@
 # (for example via: pp run --env-file <refs> -- experiments/zfs_nbd_poc.sh). Nothing is printed.
 # Only the canary bucket is allowed. The prefix is deleted at the end.
 set -uo pipefail
+umask 077
 
 BUCKET="${ZFS_NBD_BUCKET:-grail-canary}"
 ENDPOINT="${ZFS_NBD_ENDPOINT:?set ZFS_NBD_ENDPOINT to the R2 S3 endpoint}"
@@ -14,9 +15,12 @@ if [ "$BUCKET" != "grail-canary" ]; then echo "refusing bucket $BUCKET: only gra
 
 TS=$(date +%s)
 PREFIX="zfs-nbd-poc-$TS"
-WORK=$(mktemp -d /tmp/zfs-nbd-poc-run.XXXXXX)
 POOL="znbd$TS"
 SIZE="${ZFS_NBD_SIZE:-2G}"
+# A surviving kernel can reuse acknowledged writes after a server restart.
+SYNC_WRITES="${ZFS_NBD_SYNC_WRITES:-true}"
+case "$SYNC_WRITES" in true|false) ;; *) echo "expected true or false" >&2; exit 2;; esac
+WORK=$(mktemp -d /tmp/zfs-nbd-poc-run.XXXXXX)
 mkdir -p "$WORK"/{cache,mnt,nbd}
 echo "prefix=$PREFIX work=$WORK"
 
@@ -25,6 +29,10 @@ cat > "$WORK/zerofs.toml" <<EOF
 dir = "$WORK/cache"
 disk_size_gb = 2.0
 memory_size_gb = 0.5
+[filesystem]
+ignore_fsync = false
+[lsm]
+sync_writes = $SYNC_WRITES
 [storage]
 url = "s3://$BUCKET/$PREFIX/zs"
 encryption_password = "${ZEROFS_PASSWORD}"
@@ -48,6 +56,7 @@ SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
 
 cleanup() {
   "${ZPOOL[@]}" export "$POOL" 2>/dev/null || $SUDO "${ZPOOL[@]}" export "$POOL" 2>/dev/null
+  if [ "${OWN_NBD:-}" = yes ]; then $SUDO nbd-client -d /dev/nbd0; fi
   fusermount3 -u "$WORK/nbd" 2>/dev/null
   fusermount3 -u "$WORK/mnt" 2>/dev/null
   [ -n "${ZPID:-}" ] && kill -TERM "$ZPID" 2>/dev/null
@@ -107,7 +116,9 @@ nbdinfo "nbd+unix:///zvol0?socket=$WORK/nbd.sock" | grep -E 'export-size|can_flu
 
 DEV=""
 if $SUDO modprobe nbd 2>/dev/null && [ -b /dev/nbd0 ]; then
-  $SUDO nbd-client -unix "$WORK/nbd.sock" -N zvol0 /dev/nbd0 && DEV=/dev/nbd0
+  $SUDO nbd-client -unix "$WORK/nbd.sock" -N zvol0 /dev/nbd0 || exit 1
+  DEV=/dev/nbd0
+  OWN_NBD=yes
   echo "device: kernel nbd $DEV"
 else
   nbdfuse -o allow_other "$WORK/nbd/zvol0" "nbd+unix:///zvol0?socket=$WORK/nbd.sock" > "$WORK/nbdfuse.log" 2>&1 &
@@ -121,21 +132,28 @@ if ! $SUDO "${ZPOOL[@]}" list >/dev/null 2>&1 && [ -x /usr/sbin/zfs-fuse ]; then
   pgrep -x zfs-fuse >/dev/null || $SUDO /usr/sbin/zfs-fuse --no-kstat-mount
   sleep 2
 fi
-$SUDO "${ZPOOL[@]}" create -f "$POOL" "$DEV" || exit 1
-$SUDO "${ZFS[@]}" create "$POOL/data"
-$SUDO dd if=/dev/urandom of="/$POOL/data/payload.bin" bs=1M count=16 status=none
+$SUDO "${ZPOOL[@]}" create -o failmode=wait "$POOL" "$DEV" || exit 1
+$SUDO "${ZFS[@]}" create "$POOL/data" || exit 1
+$SUDO dd if=/dev/urandom of="/$POOL/data/payload.bin" bs=1M count=16 status=none || exit 1
 sync
-SUM1=$($SUDO sha256sum "/$POOL/data/payload.bin" | cut -d' ' -f1)
-$SUDO "${ZFS[@]}" snapshot "$POOL/data@s1"
-$SUDO "${ZPOOL[@]}" export "$POOL"
+SUM1=$($SUDO sha256sum "/$POOL/data/payload.bin" | cut -d' ' -f1) || exit 1
+$SUDO "${ZFS[@]}" snapshot "$POOL/data@s1" || exit 1
+$SUDO "${ZPOOL[@]}" export "$POOL" || exit 1
 fusermount3 -u "$WORK/nbd" 2>/dev/null
+if [ "$DEV" = /dev/nbd0 ]; then
+  $SUDO nbd-client -d "$DEV" || exit 1
+  OWN_NBD=no
+fi
 kill -9 "$ZPID"; sleep 2
 setsid "$ZEROFS" run -c "$WORK/zerofs.toml" > "$WORK/zerofs2.log" 2>&1 < /dev/null &
 ZPID=$!
 for i in $(seq 1 60); do [ -S "$WORK/nbd.sock" ] && nbdinfo --size "nbd+unix:///zvol0?socket=$WORK/nbd.sock" >/dev/null 2>&1 && break; sleep 1; done
-if [ "$DEV" = /dev/nbd0 ]; then $SUDO nbd-client -unix "$WORK/nbd.sock" -N zvol0 /dev/nbd0
+if [ "$DEV" = /dev/nbd0 ]; then
+  $SUDO nbd-client -unix "$WORK/nbd.sock" -N zvol0 /dev/nbd0 || exit 1
+  OWN_NBD=yes
 else nbdfuse -o allow_other "$WORK/nbd/zvol0" "nbd+unix:///zvol0?socket=$WORK/nbd.sock" > "$WORK/nbdfuse.log" 2>&1 & sleep 3; fi
 $SUDO "${ZPOOL[@]}" import -d "$(dirname "$DEV")" "$POOL" || exit 1
-SUM2=$($SUDO sha256sum "/$POOL/data/payload.bin" | cut -d' ' -f1)
-$SUDO "${ZFS[@]}" list -t snapshot "$POOL/data@s1" >/dev/null && echo "snapshot present"
-if [ "$SUM1" = "$SUM2" ]; then echo "PASS sha256 $SUM2"; else echo "FAIL $SUM1 != $SUM2"; exit 1; fi
+SUM2=$($SUDO sha256sum "/$POOL/data/payload.bin" | cut -d' ' -f1) || exit 1
+$SUDO "${ZFS[@]}" list -t snapshot "$POOL/data@s1" >/dev/null || exit 1
+echo "snapshot present"
+if [ -n "$SUM1" ] && [ "$SUM1" = "$SUM2" ]; then echo "PASS sha256 $SUM2"; else echo "FAIL $SUM1 != $SUM2"; exit 1; fi
