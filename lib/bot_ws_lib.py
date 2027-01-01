@@ -625,6 +625,8 @@ def workspace_lock(state_dir: str, workspace: str, *, mode: str = "lifecycle",
     if mode not in ("lifecycle", "history", "reconcile", "fence"):
         raise ValueError(f"Unknown workspace lock mode: {mode}")
     locks_dir = os.path.join(state_dir, "locks")
+    if not os.path.lexists(state_dir):
+        ensure_registry_dir(state_dir)
     os.makedirs(locks_dir, exist_ok=True)
     base = os.path.join(locks_dir, re.sub(r"[^A-Za-z0-9._\-]+", "_", workspace))
     if mode in ("reconcile", "fence"):
@@ -673,35 +675,71 @@ def _ensure_private_dir(path: str) -> None:
         os.close(fd)
 
 
-def ensure_registry_dir(registry_dir: str) -> str:
-    """Create the registry with 0700 levels and refuse one owned by another user.
+def _secure_registry_level(path: str, allow_symlink: bool) -> None:
+    info = os.lstat(path)
+    target = path
+    if stat.S_ISLNK(info.st_mode) and allow_symlink:
+        if info.st_uid != os.getuid():
+            raise PermissionError(f"Registry symlink owned by another user: {path}")
+        target = os.path.realpath(path)
+        info = os.lstat(target)
+    if not stat.S_ISDIR(info.st_mode):
+        raise PermissionError(f"Registry path is not a directory: {path}")
+    if info.st_uid != os.getuid():
+        raise PermissionError(f"Registry directory owned by another user: {path}")
+    if stat.S_IMODE(info.st_mode) == 0o700:
+        return
+    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            raise PermissionError(f"Registry directory owned by another user: {path}")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
-    The default registry lives under the shared temp directory (grail-state-<uid>/<host>),
-    so every level below it must be ours and private, or another local user could
-    pre-create it and tamper with state.json, locks or usage ledgers.
+
+def ensure_registry_dir(registry_dir: str, *, create: bool = True) -> str:
+    """Make the registry private (0700), validating managed levels from the top down.
+
+    Only the registry itself and the dedicated default /tmp/grail-state-<uid> levels are
+    changed. Existing custom parent directories keep their permissions. A user-owned
+    symlink is accepted for an explicitly configured custom registry.
     """
     leaf = os.path.abspath(os.fspath(registry_dir))
     tmp_root = os.path.abspath(tempfile.gettempdir())
-    missing = []
-    p = leaf
-    while not os.path.lexists(p):
-        missing.append(p)
-        parent = os.path.dirname(p)
-        if parent == p:
-            break
-        p = parent
-    for level in reversed(missing):
-        try:
-            os.mkdir(level, 0o700)
-        except FileExistsError:
-            pass
-    private = [leaf]
-    p = os.path.dirname(leaf)
-    while p.startswith(tmp_root + os.sep):
-        private.append(p)
-        p = os.path.dirname(p)
-    for level in private:
-        _ensure_private_dir(level)
+    default_base = os.path.join(tmp_root, f"grail-state-{os.getuid()}")
+    default = leaf == default_base or leaf.startswith(default_base + os.sep)
+    if default:
+        levels = [default_base]
+        if leaf != default_base:
+            cur = default_base
+            for part in os.path.relpath(leaf, default_base).split(os.sep):
+                cur = os.path.join(cur, part)
+                levels.append(cur)
+    else:
+        levels = [leaf]
+        if create and not os.path.lexists(leaf):
+            missing = []
+            parent = os.path.dirname(leaf)
+            while not os.path.lexists(parent):
+                missing.append(parent)
+                parent = os.path.dirname(parent)
+            for parent in reversed(missing):
+                try:
+                    os.mkdir(parent, 0o700)
+                except FileExistsError:
+                    pass
+    for level in levels:
+        if not os.path.lexists(level):
+            if not create:
+                break
+            try:
+                os.mkdir(level, 0o700)
+            except FileExistsError:
+                pass
+        _secure_registry_level(level, allow_symlink=not default and level == leaf)
     return leaf
 
 
@@ -989,7 +1027,7 @@ sys.exit(1)
     path = os.path.join(mnt, ".grail-probe-" + secrets.token_hex(16))
     try:
         proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", probe, path],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=sanitized_child_env())
         try:
             return proc.wait(timeout=timeout) == 0
         except subprocess.TimeoutExpired:
@@ -1004,7 +1042,7 @@ sys.exit(1)
 def mount_responsive(mnt: str, timeout: float = 2.0) -> bool:
     """Check if mount responds to stat within timeout (detects stale FUSE mounts without hanging)."""
     try:
-        r = subprocess.run(["stat", mnt], capture_output=True, timeout=timeout)
+        r = subprocess.run(["stat", mnt], capture_output=True, timeout=timeout, env=sanitized_child_env())
         return r.returncode == 0
     except subprocess.TimeoutExpired:
         return False
@@ -1044,10 +1082,10 @@ def ensure_guarded_mountpoint_sudo(mnt: str) -> None:
     if is_fuse_mounted(mnt):
         return
     if os.path.islink(mnt):
-        subprocess.run(["sudo", "-n", "rm", "-f", mnt], check=True, capture_output=True, timeout=10)
-    subprocess.run(["sudo", "-n", "mkdir", "-p", mnt], check=True, capture_output=True, timeout=10)
-    subprocess.run(["sudo", "-n", "chown", "root:root", mnt], check=True, capture_output=True, timeout=10)
-    subprocess.run(["sudo", "-n", "chmod", "0755", mnt], check=True, capture_output=True, timeout=10)
+        subprocess.run(["sudo", "-n", "rm", "-f", mnt], check=True, capture_output=True, timeout=10, env=sanitized_child_env())
+    subprocess.run(["sudo", "-n", "mkdir", "-p", mnt], check=True, capture_output=True, timeout=10, env=sanitized_child_env())
+    subprocess.run(["sudo", "-n", "chown", "root:root", mnt], check=True, capture_output=True, timeout=10, env=sanitized_child_env())
+    subprocess.run(["sudo", "-n", "chmod", "0755", mnt], check=True, capture_output=True, timeout=10, env=sanitized_child_env())
 
 
 def ensure_guarded_mountpoint_rootless(public_path: str, private_mnt: str) -> None:
@@ -1095,7 +1133,7 @@ def unmount_fuse(
     for flag in (("-uz",) if lazy_only else ("-u", "-uz")):
         if detached():
             return True
-        subprocess.run(prefix + ["fusermount3", flag, mnt], capture_output=True, timeout=5)
+        subprocess.run(prefix + ["fusermount3", flag, mnt], capture_output=True, timeout=5, env=sanitized_child_env())
         if _wait_until(detached, 0.15):
             return True
     return False
@@ -1114,7 +1152,7 @@ def try_clean_unmount_fuse(
     elif not is_mounted(mnt):
         return True
     prefix = ["sudo", "-n"] if use_sudo else []
-    r = subprocess.run(prefix + ["fusermount3", "-u", mnt], capture_output=True, timeout=5)
+    r = subprocess.run(prefix + ["fusermount3", "-u", mnt], capture_output=True, timeout=5, env=sanitized_child_env())
     if r.returncode != 0:
         return False
     if expected_mount_id is not None:
@@ -1176,10 +1214,10 @@ def unmount_overlay(mnt: str) -> bool:
     mnt = os.path.abspath(mnt)
     if not is_mounted(mnt):
         return True
-    subprocess.run(["sudo", "-n", "umount", mnt], capture_output=True, timeout=5)
+    subprocess.run(["sudo", "-n", "umount", mnt], capture_output=True, timeout=5, env=sanitized_child_env())
     time.sleep(0.1)
     if is_mounted(mnt):
-        subprocess.run(["sudo", "-n", "umount", "-l", mnt], capture_output=True, timeout=5)
+        subprocess.run(["sudo", "-n", "umount", "-l", mnt], capture_output=True, timeout=5, env=sanitized_child_env())
         time.sleep(0.1)
     return not is_mounted(mnt)
 
@@ -1194,12 +1232,12 @@ def terminate_pid(
         return
     def _send(sig: int) -> None:
         if use_sudo:
-            subprocess.run(["sudo", "-n", "kill", f"-{sig}", str(pid)], capture_output=True, timeout=5)
+            subprocess.run(["sudo", "-n", "kill", f"-{sig}", str(pid)], capture_output=True, timeout=5, env=sanitized_child_env())
         else:
             try:
                 os.kill(pid, sig)
             except PermissionError:
-                subprocess.run(["sudo", "-n", "kill", f"-{sig}", str(pid)], capture_output=True, timeout=5)
+                subprocess.run(["sudo", "-n", "kill", f"-{sig}", str(pid)], capture_output=True, timeout=5, env=sanitized_child_env())
             except OSError:
                 pass
     _send(signal.SIGTERM)
@@ -1373,27 +1411,29 @@ def _write_json_atomic(path: str, data: Dict[str, Any], *, fsync_file: bool = Tr
     fsync_directory(parent)
 
 
-# Filesystems that cannot fsync a directory report one of these; anything else is an I/O failure.
+# Filesystems that cannot fsync a directory may report one of these.
 _DIR_FSYNC_UNSUPPORTED = frozenset(
-    getattr(errno, name) for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "EBADF") if hasattr(errno, name)
+    getattr(errno, name) for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, name)
 )
 
 
 def fsync_directory(path: str) -> None:
-    """Persist a rename in path. Raise on real I/O errors, tolerate filesystems without dir fsync."""
-    try:
-        dfd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError as exc:
-        if exc.errno in _DIR_FSYNC_UNSUPPORTED:
+    """Persist a rename in path. The state is already published, so report failures without aborting a lifecycle transition."""
+    for attempt in range(2):
+        try:
+            dfd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dfd)
+            except OSError as exc:
+                if exc.errno not in _DIR_FSYNC_UNSUPPORTED:
+                    raise
+            finally:
+                os.close(dfd)
             return
-        raise
-    try:
-        os.fsync(dfd)
-    except OSError as exc:
-        if exc.errno not in _DIR_FSYNC_UNSUPPORTED:
-            raise
-    finally:
-        os.close(dfd)
+        except OSError as exc:
+            if attempt == 1:
+                print(f"[bot-ws] WARN directory_fsync_failed path={path}: {exc}; "
+                      "the state was replaced but may not survive a crash", file=sys.stderr)
 
 
 class WatchdogState(dict):
@@ -1536,6 +1576,7 @@ def verify_zerofs_password_ro(
         with open(log_path, "w") as lf:
             proc = subprocess.Popen(
                 [zerofs_bin, "run", "--read-only", "-c", cfg_path],
+                env=sanitized_child_env(),
                 stdout=lf,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
@@ -1663,6 +1704,7 @@ def start_zerofs_pair(
             with open(mnt_log, "a") as mlog:
                 mnt_p = subprocess.Popen(
                     mcmd,
+                    env=sanitized_child_env(),
                     pass_fds=(mount_fd,) if mount_fd is not None else (),
                     stdout=mlog,
                     stderr=subprocess.STDOUT,
@@ -1719,6 +1761,7 @@ def remount_zerofs_fuse(
     with instance_lock(binding, "mount") as mount_fd, open(mnt_log, "a") as mlog:
         mnt_p = subprocess.Popen(
             mcmd,
+            env=sanitized_child_env(),
             pass_fds=(mount_fd,) if mount_fd is not None else (),
             stdout=mlog,
             stderr=subprocess.STDOUT,
@@ -1742,7 +1785,8 @@ def zerofs_flush(zerofs_bin: str, cfg_path: str, timeout: float = 30.0, *,
                  binding: Optional[WorkspaceBinding] = None, branch=None) -> None:
     if binding is not None:
         binding.check_runtime(cfg_path, branch=branch)
-    r = subprocess.run([zerofs_bin, "flush", "-c", cfg_path], capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run([zerofs_bin, "flush", "-c", cfg_path], capture_output=True, text=True, timeout=timeout,
+                           env=sanitized_child_env())
     if r.returncode != 0:
         raise RuntimeError(f"zerofs flush failed (rc={r.returncode}): {r.stdout.strip()} {r.stderr.strip()}")
 
@@ -1879,7 +1923,7 @@ def restore_overlay_upper(src_delta_dir: str, upper_dir: str, use_sudo: bool = T
         if os.path.lexists(wpath):
             os.unlink(wpath)
         if use_sudo:
-            subprocess.run(["sudo", "-n", "mknod", wpath, "c", "0", "0"], check=True)
+            subprocess.run(["sudo", "-n", "mknod", wpath, "c", "0", "0"], check=True, env=sanitized_child_env())
         else:
             os.mknod(wpath, stat.S_IFCHR | 0o600, os.makedev(0, 0))
 
@@ -1887,7 +1931,7 @@ def restore_overlay_upper(src_delta_dir: str, upper_dir: str, use_sudo: bool = T
         opath = os.path.join(upper_dir, rel_o)
         os.makedirs(opath, exist_ok=True)
         if use_sudo:
-            subprocess.run(["sudo", "-n", "setfattr", "-n", "trusted.overlay.opaque", "-v", "y", opath], check=False)
+            subprocess.run(["sudo", "-n", "setfattr", "-n", "trusted.overlay.opaque", "-v", "y", opath], check=False, env=sanitized_child_env())
 
     return manifest
 
@@ -2113,7 +2157,7 @@ def merge_three_way(base_dir: str, branch_a_dir: str, branch_b_dir: str, out_dir
                     base_arg = pbase if sb[0] == "file" else empty_base
                     res = subprocess.run(
                         ["git", "merge-file", "-p", "-L", "branch-A", "-L", "base", "-L", "branch-B", pa, base_arg, pb],
-                        capture_output=True,
+                        capture_output=True, env=sanitized_child_env(),
                     )
                     dst = os.path.join(out_dir, p)
                     os.makedirs(os.path.dirname(dst), exist_ok=True)

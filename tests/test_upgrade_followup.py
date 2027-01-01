@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Regression tests for the v0.1.2 follow-up audit: legacy handover baseline, restore
 durability, directory fsync errors, private registry levels, child environment."""
+import ast
+import contextlib
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -116,16 +119,19 @@ class RestoreDurability(PitrFixture):
 
 
 class DirectoryFsync(unittest.TestCase):
-    def test_eio_on_directory_fsync_is_raised(self):
+    def test_eio_on_directory_fsync_is_reported(self):
         d = self.enterContext(tempfile.TemporaryDirectory())
         real = os.fsync
         def failing(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode):
                 raise OSError(errno.EIO, "I/O error")
             return real(fd)
-        with mock.patch.object(ws.os, "fsync", failing):
-            with self.assertRaises(OSError):
-                ws.write_json_atomic(os.path.join(d, "x.json"), {"a": 1})
+        err = io.StringIO()
+        with mock.patch.object(ws.os, "fsync", side_effect=failing) as spy, contextlib.redirect_stderr(err):
+            ws.write_json_atomic(os.path.join(d, "x.json"), {"a": 1})
+            self.assertEqual(spy.call_count, 2)
+        self.assertIn("directory_fsync_failed", err.getvalue())
+        self.assertEqual(json.loads(Path(d, "x.json").read_text()), {"a": 1})
 
     def test_unsupported_directory_fsync_is_tolerated(self):
         d = self.enterContext(tempfile.TemporaryDirectory())
@@ -189,6 +195,240 @@ class ChildEnvironment(unittest.TestCase):
             bot.spawn_watchdog("/nonexistent/state.json", log)
         env = popen.call_args.kwargs["env"]
         self.assertFalse(set(self.SECRETS) & set(env))
+
+
+class ReviewRegressions(PitrFixture):
+    def temp(self):
+        return Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def prune(self):
+        return self.ps.prune(keep_hot="30d", keep_daily=30, keep_weekly=4, grace_secs=0)
+
+    def test_delta_baseline_protects_older_referenced_packs(self):
+        first = self.snap("1")
+        (self.src / "delta.txt").write_text("delta")
+        second = self.ps.snapshot(str(self.src))["uberblock"]
+        refs = self.ps.fetch_manifest(second)["referenced_packs"]
+        self.assertIn(first["cas_root"]["pack_key"], refs)
+        third = self.snap("3")
+        self.put_baseline([second])
+        self.drop_from_ring({third["txg"]})
+        self.prune()
+        for pk in refs:
+            self.assertIn(pk, self.objects.data)
+
+    def test_overlapping_baseline_reuses_verified_manifests(self):
+        ubs = [self.snap(t) for t in "12"]
+        self.put_baseline(ubs)
+        with mock.patch.object(self.ps, "fetch_manifest", wraps=self.ps.fetch_manifest) as fetch:
+            self.prune()
+        self.assertEqual(fetch.call_count, 2)
+
+    def rewrite_baseline(self, **changes):
+        key = self.ps.handover_baseline_key()
+        b = json.loads(self.objects.data[key][2])
+        for k, v in changes.items():
+            if v == "__remove__":
+                b.pop(k, None)
+            else:
+                b[k] = v
+        b["sha256"] = pl.compute_canonical_sha256(b)
+        self.objects.data[key] = (200, '"b2"', pl.canonical_json_bytes(b, omit_sha256=False))
+
+    def test_invalid_baseline_structure_aborts(self):
+        ubs = [self.snap(t) for t in "12"]
+        self.drop_from_ring({2})
+        for change in ({"open": "__remove__"}, {"open": "yes"}, {"entries": "__remove__"},
+                       {"entries": {}}, {"dataset": "other"}, {"schema_version": 99}):
+            with self.subTest(change=change):
+                self.put_baseline(ubs)
+                self.rewrite_baseline(**change)
+                with self.assertRaises(pl.GCAbortError):
+                    self.prune()
+                self.assertIn(ubs[0]["cas_root"]["pack_key"], self.objects.data)
+
+    def test_baseline_http_error_and_missing_manifest_abort(self):
+        ubs = [self.snap(t) for t in "123"]
+        self.put_baseline(ubs)
+        self.drop_from_ring({3})
+        real = self.ps.s3.get
+        def get(key, *a, **kw):
+            if key == self.ps.handover_baseline_key():
+                return 500, None, b"error"
+            return real(key, *a, **kw)
+        with mock.patch.object(self.ps.s3, "get", side_effect=get):
+            with self.assertRaises(pl.GCAbortError):
+                self.prune()
+        self.objects.data.pop(ubs[0]["cas_root"]["pack_key"])
+        with self.assertRaises(pl.GCAbortError):
+            self.prune()
+        self.assertIn(ubs[1]["cas_root"]["pack_key"], self.objects.data)
+
+    def test_restricted_file_modes_restore(self):
+        # Snapshots cannot read unreadable source files, but restored modes may still be restrictive.
+        self.snap("1")
+        out = self.temp() / "r"
+        real_chmod = os.chmod
+        def chmod(path, mode, *a, **kw):
+            if os.path.basename(os.fspath(path)) == "f1.txt":
+                mode = 0
+            return real_chmod(path, mode, *a, **kw)
+        try:
+            with mock.patch.object(pl.os, "chmod", chmod):
+                self.ps.restore("latest", to_dir=str(out))
+            self.assertEqual(stat.S_IMODE(os.stat(out / "f1.txt").st_mode), 0)
+        finally:
+            if (out / "f1.txt").exists():
+                real_chmod(out / "f1.txt", 0o600)
+        self.assertEqual((out / "f1.txt").read_text(), "1" * 50)
+
+    def test_restore_fsync_or_traversal_failure_does_not_publish(self):
+        self.snap("1")
+        parent = self.temp()
+        for promote in (False, True):
+            dest = parent / ("p" if promote else "e")
+            if promote:
+                dest.mkdir()
+                (dest / "old").write_text("old")
+            real = os.fsync
+            def failing(fd):
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EIO, "I/O error")
+                return real(fd)
+            kwargs = dict(promote=True, target_dir=str(dest)) if promote else dict(to_dir=str(dest))
+            with mock.patch.object(pl.os, "fsync", failing):
+                with self.assertRaises(OSError):
+                    self.ps.restore("latest", **kwargs)
+            def badwalk(root, topdown=False, onerror=None, followlinks=False):
+                onerror(OSError(errno.EIO, "cannot list"))
+                return iter(())
+            with mock.patch.object(pl.os, "walk", badwalk):
+                with self.assertRaises(OSError):
+                    self.ps.restore("latest", **kwargs)
+            if promote:
+                self.assertEqual((dest / "old").read_text(), "old")
+            else:
+                self.assertFalse(dest.exists())
+
+    def test_promoted_restore_syncs_before_swap(self):
+        self.snap("1")
+        dest = self.temp() / "live"
+        dest.mkdir()
+        (dest / "old").write_text("old")
+        synced = set()
+        real_sync = os.fsync
+        real_rename = os.rename
+        def sync(fd):
+            synced.add((os.fstat(fd).st_dev, os.fstat(fd).st_ino))
+            return real_sync(fd)
+        def rename(a, b):
+            src = os.fspath(a)
+            if ".keelstate-partial-" in os.path.basename(src):
+                for root, dirs, files in os.walk(src):
+                    for name in files:
+                        st = os.stat(os.path.join(root, name))
+                        self.assertIn((st.st_dev, st.st_ino), synced)
+            return real_rename(a, b)
+        with mock.patch.object(pl.os, "fsync", sync), mock.patch.object(pl.os, "rename", rename):
+            self.ps.restore("latest", promote=True, target_dir=str(dest))
+        self.assertEqual((dest / "f1.txt").read_text(), "1" * 50)
+
+    def test_verify_only_does_not_fsync(self):
+        self.snap("1")
+        with mock.patch.object(pl.os, "fsync", side_effect=AssertionError("unexpected fsync")):
+            self.assertTrue(self.ps.restore("latest", verify_only=True)["verified"])
+
+
+class RegistryReview(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        os.chmod(self.root, 0o755)
+
+    def test_custom_parents_are_not_changed(self):
+        parent = self.root / "custom"
+        parent.mkdir()
+        os.chmod(parent, 0o755)
+        leaf = parent / "reg"
+        ws.ensure_registry_dir(str(leaf))
+        with mock.patch.object(ws.tempfile, "gettempdir", return_value=str(self.root)):
+            ws.ensure_registry_dir(str(leaf))
+        self.assertEqual(stat.S_IMODE(os.stat(parent).st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(os.stat(leaf).st_mode), 0o700)
+
+    def test_custom_symlink_supported_default_symlink_refused(self):
+        target = self.root / "target"
+        target.mkdir()
+        os.chmod(target, 0o755)
+        link = self.root / "link"
+        link.symlink_to(target, target_is_directory=True)
+        ws.ensure_registry_dir(str(link))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o700)
+        default = self.root / f"grail-state-{os.getuid()}"
+        default.symlink_to(target, target_is_directory=True)
+        with mock.patch.object(ws.tempfile, "gettempdir", return_value=str(self.root)):
+            with self.assertRaises(PermissionError):
+                ws.ensure_registry_dir(str(default / "host"))
+        self.assertFalse((target / "host").exists())
+
+    def test_foreign_default_parent_is_refused_before_creating_child(self):
+        default = self.root / f"grail-state-{os.getuid()}"
+        default.mkdir(mode=0o755)
+        with mock.patch.object(ws.tempfile, "gettempdir", return_value=str(self.root)):
+            with mock.patch.object(ws.os, "getuid", return_value=os.getuid()):
+                real = os.lstat
+                def fake(path, *a, **kw):
+                    st = real(path, *a, **kw)
+                    if os.fspath(path) == str(default):
+                        vals = list(st)
+                        vals[4] = st.st_uid + 1
+                        return os.stat_result(vals)
+                    return st
+                with mock.patch.object(ws.os, "lstat", fake):
+                    with self.assertRaises(PermissionError):
+                        ws.ensure_registry_dir(str(default / "host"))
+        self.assertFalse((default / "host").exists())
+
+    def test_first_use_by_lock_or_usage_creates_private_registry(self):
+        a = self.root / "a"
+        b = self.root / "b"
+        with ws.workspace_lock(str(a), "vol"):
+            pass
+        ctl.r2_usage.record_ops(str(b), "vol", {"class_a": 1})
+        for d in (a, b):
+            self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+
+    def test_cli_dispatch_checks_existing_registry_for_status_and_flush(self):
+        reg = self.root / "reg"
+        reg.mkdir()
+        for command in ("status", "flush"):
+            os.chmod(reg, 0o755)
+            args = mock.Mock(cmd=command, dataset="vol")
+            fn = mock.Mock(return_value=0)
+            with mock.patch.object(sys, "argv", ["grailctl", command]), \
+                 mock.patch.object(ctl, "_fast_parse", return_value=args), \
+                 mock.patch.object(ctl, "_resolve_config", return_value=({"registry_dir": str(reg)}, {})), \
+                 mock.patch.object(ctl, "_maybe_reexec_via_pp"), \
+                 mock.patch.object(ctl, "cmd_" + command, fn):
+                self.assertEqual(ctl._main_dispatch(), 0)
+            fn.assert_called_once()
+            self.assertEqual(stat.S_IMODE(os.stat(reg).st_mode), 0o700)
+
+    def test_zerofs_flush_does_not_inherit_credentials(self):
+        with mock.patch.dict(os.environ, ChildEnvironment.SECRETS), mock.patch.object(ws.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            ws.zerofs_flush("zerofs", "/tmp/example.toml")
+        self.assertFalse(set(ChildEnvironment.SECRETS) & set(run.call_args.kwargs["env"]))
+
+    def test_all_engine_subprocesses_set_an_environment(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in ("lib/bot_ws_lib.py", "bin/grailctl", "bin/bot-ws"):
+            tree = ast.parse((root / name).read_text())
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"
+                        and node.func.attr in ("run", "Popen", "call", "check_call", "check_output")):
+                    self.assertTrue(any(k.arg == "env" for k in node.keywords), f"{name}:{node.lineno}")
 
 
 if __name__ == "__main__":

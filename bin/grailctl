@@ -100,7 +100,7 @@ def _emit(payload: Dict[str, Any], cfg_for_redact: Optional[Dict[str, Any]] = No
 
 def _sudo_nopass_available() -> bool:
     try:
-        r = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=3)
+        r = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=3, env=lib.sanitized_child_env())
         return r.returncode == 0
     except Exception:
         return False
@@ -4935,6 +4935,8 @@ def _main_dispatch() -> int:
         # SEC-01: reject unsafe dataset identifiers before any command builds local or S3 paths.
         if getattr(args, "dataset", None) is not None:
             _validate_dataset_id(args.dataset)
+        if args.cmd != "preflight" and os.path.lexists(cfg["registry_dir"]):
+            lib.ensure_registry_dir(cfg["registry_dir"], create=False)
         if args.cmd == "preflight":
             return cmd_preflight(args, cfg, ds)
         if args.cmd == "promote":
