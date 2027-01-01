@@ -15,6 +15,7 @@ import errno
 from bot_ws_lib import bounded_lock
 import hashlib
 import hmac
+import io
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import signal
 import sqlite3
 import stat
 import struct
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -357,10 +359,63 @@ def fsync_tree(root: str) -> None:
 
 def is_sqlite_file(path: str) -> bool:
     try:
+        if os.name == "posix":
+            # Avoid constructing a buffered file object just to inspect a header.
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                header = os.read(fd, 16)
+                while header and len(header) < 16:
+                    part = os.read(fd, 16 - len(header))
+                    if not part:
+                        break
+                    header += part
+                return header == SQLITE_MAGIC
+            finally:
+                os.close(fd)
         with open(path, "rb") as f:
             return f.read(16) == SQLITE_MAGIC
     except OSError:
         return False
+
+
+def _source_is_fuse(source_dir: str) -> bool:
+    """Detect FUSE, where independent small-file reads benefit from concurrency."""
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return False
+    target = os.path.realpath(source_dir)
+    target = (target.replace("\\", "\\134").replace(" ", "\\040")
+              .replace("\t", "\\011").replace("\n", "\\012"))
+    best = -1
+    fuse = False
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                left, sep, right = line.partition(" - ")
+                if not sep:
+                    continue
+                fields = left.split()
+                other = right.split()
+                if len(fields) < 5 or not other:
+                    continue
+                mount = fields[4]
+                if target == mount or target.startswith(mount if mount.endswith("/") else mount + "/"):
+                    if len(mount) >= best:
+                        best = len(mount)
+                        fs = other[0].lower()
+                        fuse = fs == "fuse" or fs.startswith("fuse.") or "zerofs" in fs
+    except OSError:
+        return False
+    return fuse
+
+
+def _prefetch_small_file(path: str) -> Any:
+    try:
+        with open(path, "rb") as f:
+            data = f.read(DEFAULT_CHUNK_SIZE + 1)
+        # A file that grew since scanning is read by the normal chunked path.
+        return data if len(data) <= DEFAULT_CHUNK_SIZE else None
+    except OSError as exc:
+        return exc
 
 
 def backup_and_check_sqlite(src_path: str, tmp_dir: str, rel_path: str) -> Tuple[str, Dict[str, Any]]:
@@ -416,6 +471,46 @@ def decode_manifest(key: bytes, blob: bytes) -> Dict[str, Any]:
     return json.loads(raw.decode("utf-8"))
 
 
+PARALLEL_COMPRESSION_MIN_BYTES = 2 * 1024 * 1024
+DECODED_CHUNK_CACHE_BYTES = 16 * 1024 * 1024
+
+
+def _compression_workers(new_chunks: List[Tuple[str, bytes]]) -> int:
+    if len(new_chunks) < 2:
+        return 1
+    total = 0
+    for _, raw in new_chunks:
+        total += len(raw)
+        if total >= PARALLEL_COMPRESSION_MIN_BYTES:
+            break
+    else:
+        return 1
+    cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    return max(1, min(4, cpu))
+
+
+class _ChunkReader:
+    """Reuse authenticated chunks only within one verification or restore."""
+
+    def __init__(self, key: bytes) -> None:
+        self.key = key
+        self.cache: Dict[Tuple[str, int, str], bytes] = {}
+        self.size = 0
+
+    def read(self, pk: str, pack_bytes: bytes, offset: int, expected_sha256: str) -> bytes:
+        if type(pk) is not str or type(offset) is not int or type(expected_sha256) is not str:
+            return read_chunk_from_pack_bytes(self.key, pack_bytes, offset, expected_sha256)
+        k = (pk, offset, expected_sha256)
+        cached = self.cache.get(k)
+        if cached is not None:
+            return cached
+        raw = read_chunk_from_pack_bytes(self.key, pack_bytes, offset, expected_sha256)
+        if self.size + len(raw) <= DECODED_CHUNK_CACHE_BYTES and len(self.cache) < 4096:
+            self.cache[k] = raw
+            self.size += len(raw)
+        return raw
+
+
 def build_kpack(
     key: bytes,
     new_chunks: List[Tuple[str, bytes]],  # [(chunk_sha256_hex, raw_bytes)]
@@ -432,13 +527,51 @@ def build_kpack(
     buf.extend(struct.pack(">BH", COMP_ZLIB, FLAG_ENCRYPTED_AES256GCM))
 
     chunk_locs: Dict[str, Tuple[int, int, int]] = {}
-    for ch_sha, raw in new_chunks:
+
+    def append_chunk(ch_sha: str, raw: bytes, comp: bytes) -> None:
         off = len(buf)
-        comp = zlib.compress(raw, level=6)
-        enc = _encrypt_blob(key, comp, bytes.fromhex(ch_sha))
-        buf.extend(struct.pack(CHUNK_HDR_FMT, len(raw), len(enc), bytes.fromhex(ch_sha)))
+        sha_bytes = bytes.fromhex(ch_sha)
+        enc = _encrypt_blob(key, comp, sha_bytes)
+        buf.extend(struct.pack(CHUNK_HDR_FMT, len(raw), len(enc), sha_bytes))
         buf.extend(enc)
         chunk_locs[ch_sha] = (off, len(raw), len(enc))
+
+    workers = _compression_workers(new_chunks)
+    index = 0
+    if workers > 1:
+        # zlib releases the GIL. Keep the same compression level and serialize
+        # encryption and assembly in the original chunk order.
+        from concurrent.futures import ThreadPoolExecutor
+
+        def compress_batch(batch: List[Tuple[str, bytes]]) -> List[bytes]:
+            return [zlib.compress(raw, level=6) for _, raw in batch]
+
+        executor = None
+        try:
+            executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="keelstate-zlib")
+            while index < len(new_chunks):
+                end = min(len(new_chunks), index + workers * 16)
+                window = new_chunks[index:end]
+                batches = [window[i:i + 16] for i in range(0, len(window), 16)]
+                try:
+                    futures = [executor.submit(compress_batch, batch) for batch in batches]
+                except RuntimeError:
+                    # Thread creation can fail under resource pressure.
+                    break
+                pos = index
+                for future in futures:
+                    compressed = future.result()
+                    for comp in compressed:
+                        ch_sha, raw = new_chunks[pos]
+                        append_chunk(ch_sha, raw, comp)
+                        pos += 1
+                    index = pos
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+
+    for ch_sha, raw in new_chunks[index:] if index else new_chunks:
+        append_chunk(ch_sha, raw, zlib.compress(raw, level=6))
 
     # Populate chunk offsets in manifest for chunks stored in this pack (pack_idx == current_pack_idx)
     cur_idx = len(manifest["referenced_packs"]) - 1
@@ -469,7 +602,7 @@ def build_kpack(
     uber_len = len(ub_bytes)
     buf.extend(ub_bytes)
 
-    digest12 = hashlib.sha256(bytes(buf)).digest()[:12]
+    digest12 = hashlib.sha256(buf).digest()[:12]
     buf.extend(struct.pack(TRAILER_FMT, manifest_off, manifest_len, uber_off, uber_len, digest12, KPACK_END))
     return bytes(buf), ub, chunk_locs
 
@@ -1162,12 +1295,28 @@ class PitrStore:
 
     # ---- Manifest Fetch (Range-GET) ----
 
-    def fetch_manifest(self, ub: Dict[str, Any]) -> Dict[str, Any]:
+    def fetch_manifest(self, ub: Dict[str, Any], *, pack_cache: Optional[Dict[str, bytes]] = None) -> Dict[str, Any]:
         cr = ub.get("cas_root")
         if ub.get("backend") != "cas_pack" or not cr:
             raise PitrError(f"Unsupported backend in TXG {ub.get('txg')}: {ub.get('backend')}")
         off = int(cr["manifest_offset"])
         length = int(cr["manifest_length"])
+        new_chunks = cr.get("new_chunks")
+        if (pack_cache is not None and type(new_chunks) is int and new_chunks > 0
+                and off >= 0 and length > 0):
+            # Full verification and restore need this immutable pack anyway.
+            # Fetch it once and extract the manifest from the same bytes.
+            st, _, data = self.s3.get(cr["pack_key"])
+            if st == 200:
+                manifest_data = data[off:off + length]
+                if len(manifest_data) != length:
+                    raise VerificationError(
+                        f"Manifest length mismatch: got {len(manifest_data)}, expected {length}"
+                    )
+                manifest = decode_manifest(self.key, manifest_data)
+                pack_cache[cr["pack_key"]] = data
+                return manifest
+            raise VerificationError(f"Failed to GET manifest from {cr['pack_key']} (HTTP {st})")
         st, _, data = self.s3.get(cr["pack_key"], byte_range=(off, off + length - 1))
         if st not in (200, 206):
             raise VerificationError(f"Failed to Range-GET manifest from {cr['pack_key']} (HTTP {st})")
@@ -1176,6 +1325,13 @@ class PitrStore:
         if len(data) != length:
             raise VerificationError(f"Manifest length mismatch: got {len(data)}, expected {length}")
         return decode_manifest(self.key, data)
+
+    def _fetch_full_manifest(self, ub: Dict[str, Any], pack_cache: Dict[str, bytes]) -> Dict[str, Any]:
+        # Preserve callers and subclasses that customize manifest fetching.
+        fetch = self.fetch_manifest
+        if getattr(fetch, "__func__", None) is PitrStore.fetch_manifest:
+            return fetch(ub, pack_cache=pack_cache)
+        return fetch(ub)
 
     # ---- Workspace Scanner & Snapshot ----
 
@@ -1186,6 +1342,7 @@ class PitrStore:
             ex_dirs.update(excludes)
         found: List[Tuple[str, str, int, int, int]] = []
         src_root = os.path.abspath(source_dir)
+        src_prefix_len = len(src_root) if src_root.endswith(os.sep) else len(src_root) + 1
         if not os.path.isdir(src_root):
             raise PitrError(f"Snapshot source directory does not exist or is not a directory: {source_dir}")
 
@@ -1210,7 +1367,10 @@ class PitrStore:
                     raise PitrError(f"Snapshot source scan failed to stat {ap}: {e}") from e
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                rel = os.path.relpath(ap, src_root).replace(os.sep, "/")
+                if os.name == "posix":
+                    rel = ap[src_prefix_len:]
+                else:
+                    rel = os.path.relpath(ap, src_root).replace(os.sep, "/")
                 found.append((rel, ap, st.st_mode & 0o777, st.st_mtime_ns, st.st_size))
         found.sort(key=lambda x: x[0])
         return found
@@ -1257,12 +1417,46 @@ class PitrStore:
 
         raw_files = self._scan_workspace(source_dir)
         tmp_dir = tempfile.mkdtemp(prefix="keelstate-snap-")
+        read_pool = None
         try:
+            # Local files are cheaper to read serially. FUSE reads have higher
+            # latency, so overlap a bounded number of independent reads.
+            if len(raw_files) >= 128 and _source_is_fuse(source_dir):
+                from concurrent.futures import ThreadPoolExecutor
+                read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="keelstate-read")
+
+            def parallel_read(fn, paths):
+                nonlocal read_pool
+                if read_pool is not None:
+                    try:
+                        size = (len(paths) + 3) // 4
+                        size = max(1, size)
+
+                        def batch(items):
+                            return [fn(path) for path in items]
+
+                        futures = [read_pool.submit(batch, paths[i:i + size])
+                                   for i in range(0, len(paths), size)]
+                    except RuntimeError:
+                        read_pool.shutdown(wait=True, cancel_futures=True)
+                        read_pool = None
+                    else:
+                        return [value for future in futures for value in future.result()]
+                return [fn(path) for path in paths]
+
             # First pass: detect SQLite DBs so we skip their raw -wal/-shm sidecars
             sqlite_rels: Set[str] = set()
-            for rel, ap, _, _, _ in raw_files:
-                if is_sqlite_file(ap):
-                    sqlite_rels.add(rel)
+            if read_pool is not None:
+                for start in range(0, len(raw_files), 128):
+                    window = raw_files[start:start + 128]
+                    detected = parallel_read(is_sqlite_file, [item[1] for item in window])
+                    for item, is_db in zip(window, detected):
+                        if is_db:
+                            sqlite_rels.add(item[0])
+            else:
+                for rel, ap, _, _, _ in raw_files:
+                    if is_sqlite_file(ap):
+                        sqlite_rels.add(rel)
 
             sidecar_skip: Set[str] = set()
             for sr in sqlite_rels:
@@ -1290,7 +1484,17 @@ class PitrStore:
             # Placeholder for current pack key (finalized once merkle_root is known)
             CURRENT_PACK_SENTINEL = "__CURRENT_PACK__"
 
-            for rel, ap, mode, mtime_ns, _ in raw_files:
+            prefetched: Dict[str, Any] = {}
+            for file_index, (rel, ap, mode, mtime_ns, _) in enumerate(raw_files):
+                if read_pool is not None and file_index % 64 == 0:
+                    prefetched.clear()
+                    candidates = [
+                        item[1] for item in raw_files[file_index:file_index + 64]
+                        if item[0] not in sidecar_skip and item[0] not in sqlite_rels
+                        and item[4] <= DEFAULT_CHUNK_SIZE
+                    ]
+                    if candidates:
+                        prefetched = dict(zip(candidates, parallel_read(_prefetch_small_file, candidates)))
                 if rel in sidecar_skip:
                     continue
                 is_db = rel in sqlite_rels
@@ -1302,19 +1506,30 @@ class PitrStore:
                     chk = None
                     chunk_sz = DEFAULT_CHUNK_SIZE
 
-                f_hasher = hashlib.sha256()
+                f_hasher = None
+                first_block = b""
                 f_chunks: List[List[Any]] = []
                 f_size = 0
                 pages_changed = 0
 
-                with open(read_path, "rb") as f:
+                prefetched_data = prefetched.pop(ap, None) if read_pool is not None and not is_db else None
+                if isinstance(prefetched_data, OSError):
+                    raise prefetched_data
+                input_file = io.BytesIO(prefetched_data) if prefetched_data is not None else open(read_path, "rb")
+                with input_file as f:
                     while True:
                         blk = f.read(chunk_sz)
                         if not blk:
                             break
                         f_size += len(blk)
-                        f_hasher.update(blk)
                         ch_sha = hashlib.sha256(blk).hexdigest()
+                        if not f_chunks:
+                            first_block = blk
+                        else:
+                            if f_hasher is None:
+                                f_hasher = hashlib.sha256(first_block)
+                                first_block = b""
+                            f_hasher.update(blk)
                         if ch_sha in prev_chunk_index:
                             pk, off, rlen, plen = prev_chunk_index[ch_sha]
                             f_chunks.append([ch_sha, get_pack_idx(pk), off, rlen, plen])
@@ -1339,7 +1554,11 @@ class PitrStore:
                     "mode": mode,
                     "mtime_ns": mtime_ns,
                     "size": f_size,
-                    "sha256": f_hasher.hexdigest(),
+                    "sha256": (
+                        f_hasher.hexdigest() if f_hasher is not None
+                        else f_chunks[0][0] if f_chunks
+                        else hashlib.sha256(b"").hexdigest()
+                    ),
                     "sqlite": is_db,
                     "chunks": f_chunks,
                 })
@@ -1445,6 +1664,8 @@ class PitrStore:
                 "metrics": self.s3.metrics(),
             }
         finally:
+            if read_pool is not None:
+                read_pool.shutdown(wait=True, cancel_futures=True)
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # ---- History List & Show ----
@@ -1497,7 +1718,11 @@ class PitrStore:
         out: Dict[str, Any] = {"uberblock": ub, "warnings": warnings}
         manifest: Optional[Dict[str, Any]] = None
         if include_files or diff_prev or verify_chunks:
-            manifest = self.fetch_manifest(ub)
+            pack_cache: Dict[str, bytes] = {}
+            if verify_chunks:
+                manifest = self._fetch_full_manifest(ub, pack_cache)
+            else:
+                manifest = self.fetch_manifest(ub)
             if include_files:
                 out["files"] = [
                     {"path": f["path"], "size": f["size"], "sha256": f["sha256"], "sqlite": f.get("sqlite", False)}
@@ -1519,9 +1744,9 @@ class PitrStore:
             else:
                 out["diff_prev"] = None
         if verify_chunks and manifest is not None:
-            pack_cache: Dict[str, bytes] = {}
             packs = manifest["referenced_packs"]
             verified_chunks = 0
+            chunk_reader = _ChunkReader(self.key)
             for fe in manifest["files"]:
                 h = hashlib.sha256()
                 for ch_sha, p_idx, off, rlen, plen in fe["chunks"]:
@@ -1531,7 +1756,7 @@ class PitrStore:
                         if not (200 <= st < 300):
                             raise VerificationError(f"Missing pack {pk} (HTTP {st})")
                         pack_cache[pk] = pb
-                    raw = read_chunk_from_pack_bytes(self.key, pack_cache[pk], off, ch_sha)
+                    raw = chunk_reader.read(pk, pack_cache[pk], off, ch_sha)
                     h.update(raw)
                     verified_chunks += 1
                 if h.hexdigest() != fe["sha256"]:
@@ -1641,9 +1866,10 @@ class PitrStore:
         elif not verify_only and not to_dir:
             raise PitrError("restore requires --to <dir>, --verify-only, or --promote --target <dir>")
 
-        manifest = self.fetch_manifest(ub)
-        packs = manifest["referenced_packs"]
         pack_cache: Dict[str, bytes] = {}
+        manifest = self._fetch_full_manifest(ub, pack_cache)
+        packs = manifest["referenced_packs"]
+        chunk_reader = _ChunkReader(self.key)
 
         # Stage into temp dir for atomic rename & verification
         if verify_only:
@@ -1695,7 +1921,7 @@ class PitrStore:
                             if not (200 <= st < 300):
                                 raise VerificationError(f"Failed to GET pack {pk} (HTTP {st})")
                             pack_cache[pk] = pb
-                        raw = read_chunk_from_pack_bytes(self.key, pack_cache[pk], off, ch_sha)
+                        raw = chunk_reader.read(pk, pack_cache[pk], off, ch_sha)
                         out_f.write(raw)
                         h.update(raw)
                         written += len(raw)
