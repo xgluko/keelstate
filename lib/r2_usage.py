@@ -160,11 +160,15 @@ def _write_ledger_atomic(path: str, data: Dict[str, Any]) -> None:
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
-        dfd = os.open(d, os.O_RDONLY)
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            dfd = os.open(d, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            # The rename committed the ledger; don't make callers retry its deltas.
+            pass
     finally:
         if os.path.exists(tmp):
             try:
@@ -243,11 +247,21 @@ def batch_ledger(registry_dir: str) -> Iterator[None]:
     if key in batches:
         yield
         return
-    batches[key] = _Batch(key)
+    batch = _Batch(key)
+    batches[key] = batch
     try:
-        yield
+        try:
+            yield
+        except BaseException as body_error:
+            try:
+                batch.flush()
+            except Exception as flush_error:
+                body_error.add_note(f"R2 usage ledger flush failed: {flush_error}")
+            raise
+        else:
+            batch.flush()
     finally:
-        batches.pop(key).flush()
+        batches.pop(key, None)
 
 
 def flush_ledger(registry_dir: str) -> None:

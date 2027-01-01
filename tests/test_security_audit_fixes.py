@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -20,12 +21,49 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import bot_ws_lib as ws  # noqa: E402
 import pitr_lib  # noqa: E402
+import r2_usage  # noqa: E402
 import s3_epoch  # noqa: E402
 import sqlite_lane as sl  # noqa: E402
 import sqlite_lane_gc as gc_mod  # noqa: E402
 
 
 class TestRemainingAuditFindings(unittest.TestCase):
+    def test_usage_directory_fsync_failure_does_not_double_count(self):
+        real_fsync = os.fsync
+
+        def fail_directory_fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(5, "directory fsync failed")
+            return real_fsync(fd)
+
+        errors = []
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(
+            os, "fsync", side_effect=fail_directory_fsync
+        ):
+            try:
+                with r2_usage.batch_ledger(root):
+                    r2_usage.record_ops(root, "a", {"class_a": 1}, month="2026-12")
+                    try:
+                        r2_usage.flush_ledger(root)
+                    except OSError as error:
+                        errors.append(error)
+            except OSError as error:
+                errors.append(error)
+            self.assertEqual(
+                r2_usage.get_month_usage(root, month="2026-12")["total"]["class_a"],
+                1,
+            )
+            self.assertEqual(errors, [])
+
+    def test_usage_batch_preserves_body_exception_when_flush_fails(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(
+            r2_usage, "_write_ledger_atomic", side_effect=OSError("metering failure")
+        ):
+            with self.assertRaisesRegex(ValueError, "command failed"):
+                with r2_usage.batch_ledger(root):
+                    r2_usage.record_ops(root, "a", {"class_a": 1}, month="2026-12")
+                    raise ValueError("command failed")
+
     def test_sql02_reject_lossy_ids_before_accessing_backup_history(self):
         store = mock.Mock(base_prefix="root")
         for bad in ("sales 1.db", "dir/app.db", "α.db", ".", "..", ""):
