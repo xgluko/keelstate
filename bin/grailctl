@@ -13,7 +13,9 @@ Exit codes:
   7  admission control refused (max mounts, MemAvailable floor, or R2 Class A hard limit)
 """
 import argparse
+from contextlib import nullcontext
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -24,8 +26,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import tomllib
 from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -37,14 +39,20 @@ import bot_ws_lib as lib
 import r2_usage
 import rpo_policy
 import s3_epoch
-try:
-    import pitr_lib
-    _PITR_IMPORT_ERR = None
-except Exception as _e:
-    pitr_lib = None  # type: ignore[assignment]
-    _PITR_IMPORT_ERR = str(_e)
 
-import sqlite_lane
+pitr_lib = None
+_PITR_IMPORT_ERR = None
+
+
+def _pitr_available() -> bool:
+    global pitr_lib, _PITR_IMPORT_ERR
+    if pitr_lib is None and _PITR_IMPORT_ERR is None:
+        try:
+            import pitr_lib
+        except Exception as exc:
+            _PITR_IMPORT_ERR = str(exc)
+    return pitr_lib is not None
+
 
 DEFAULT_R2_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".config", "grail", "r2-config.json")
 
@@ -91,6 +99,7 @@ def _load_raw_config(config_path: Optional[str]) -> Dict[str, Any]:
         with open(cpath, "rb") as f:
             raw = f.read()
         if cpath.endswith(".toml"):
+            import tomllib
             return tomllib.loads(raw.decode("utf-8"))
         return json.loads(raw.decode("utf-8"))
     except Exception as e:
@@ -975,6 +984,10 @@ def _mount_internal(
         lib.write_json_atomic(spath, cur_st)
 
     zerofs_extra_env = _build_zerofs_cost_env(cfg, store)
+    # Stock Linux ZeroFS uses prefixed jemalloc. Return idle pages from
+    # startup and short write bursts sooner, respecting operator settings.
+    if sys.platform == "linux" and "_RJEM_MALLOC_CONF" not in os.environ:
+        zerofs_extra_env["_RJEM_MALLOC_CONF"] = "dirty_decay_ms:100"
     try:
         srv_pid, mnt_pid = lib.start_zerofs_pair(
             zerofs_bin=cfg["zerofs_bin"],
@@ -1137,6 +1150,10 @@ def _mount_internal(
         "budget_per_volume_limit": bud.get("per_volume_class_a_hard_limit"),
         "started_at": lib.now_iso(),
     }
+    # Preserve only the public salt hint on subsequent mounts. The owner GET
+    # above is authoritative. Never record a local password-check result.
+    if store is not None and not used_ro_pw_check and lib.is_v2_password_verifier(cur_post.get("pw_verifier")):
+        state["pw_salt"] = cur_post.get("pw_salt")
     lib.write_json_atomic(spath, state)
 
     _srv_head = ""
@@ -1333,6 +1350,49 @@ def _recover_rollback_before_command(spath: str, dataset_id: str, cfg: Dict[str,
     return st
 
 
+def _read_promote_owner(
+    store: s3_epoch.EpochStore, dataset_id: str, password: str, local: Optional[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[bool]]:
+    """Overlap a fresh derivation with the owner GET on returning hosts.
+
+    Only the public salt is a hint. Never use a cached verification result
+    or authorize against the local record. None means verify normally.
+    """
+    salt = (local or {}).get("pw_salt")
+    if not isinstance(salt, str) or len(salt) != 32 or not salt.isascii():
+        return store.get_owner(dataset_id)[0], None
+
+    # Keep the common returning-host path free of the executor/logging
+    # imports. A failed speculative computation cannot authorize a promote.
+    derived = None
+
+    def derive() -> None:
+        nonlocal derived
+        try:
+            _, derived = lib.make_password_verifier(dataset_id, password, salt)
+        except Exception:
+            pass  # Retry synchronously against the authoritative record.
+
+    worker = threading.Thread(target=derive)
+    worker.start()
+    try:
+        owner, _ = store.get_owner(dataset_id)
+        if not owner:
+            return owner, None
+        expected = owner.get("pw_verifier")
+        if not lib.is_v2_password_verifier(expected):
+            return owner, False
+        if owner.get("pw_salt") != salt:
+            # A changed salt invalidates the hint. Start over immediately,
+            # without serializing two full derivations on the caller.
+            return owner, lib.verify_password_verifier(
+                dataset_id, password, owner.get("pw_salt"), expected,
+            )
+    finally:
+        worker.join()
+    return owner, hmac.compare_digest(derived, expected) if derived is not None else None
+
+
 def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     dataset_id = args.dataset
     # 1. Pre-validate locally BEFORE touching S3 so a bad host/password NEVER bumps the epoch!
@@ -1359,13 +1419,13 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         _ensure_compat_verified(cfg, store)
     spath = _state_path(cfg, dataset_id)
 
-    with lib.workspace_lock(cfg["registry_dir"], dataset_id):
-        _recover_rollback_before_command(spath, dataset_id, cfg, lib.read_json_safe(spath))
+    with lib.workspace_lock(cfg["registry_dir"], dataset_id), r2_usage.batch_ledger(cfg["registry_dir"]):
+        local = _recover_rollback_before_command(spath, dataset_id, cfg, lib.read_json_safe(spath))
         _check_admission_and_budget(cfg, dataset_id)
 
-        # 2. Check existing S3 owner & pre-verify encryption password in read-only mode (0 S3 writes, never fences!)
+        # 2. Verify before any ownership change. ZeroFS may create a bucket ID on empty storage.
         try:
-            prev_rec, _ = store.get_owner(dataset_id)
+            prev_rec, owner_pw_ok = _read_promote_owner(store, dataset_id, cfg["password"], local)
         except s3_epoch.S3EpochError as e:
             raise GrailError(str(e), exit_code=e.exit_code, reason="s3_error") from e
 
@@ -1377,6 +1437,11 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                     exit_code=4,
                     reason="epoch_promote_failed",
                 )
+
+        if owner_pw_ok is None and prev_rec and prev_rec.get("pw_salt") and prev_rec.get("pw_verifier"):
+            owner_pw_ok = lib.verify_password_verifier(
+                dataset_id, cfg["password"], prev_rec["pw_salt"], prev_rec["pw_verifier"],
+            )
 
         target_s3_url = lib.workspace_s3_url(cfg, dataset_id)
         target_s3_ep = cfg.get("s3_endpoint", "")
@@ -1419,7 +1484,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 # Always verify password on reuse (fast verifier if present, fallback to RO check if missing or mismatched!)
                 pw_fast_ok = False
                 if prev_rec.get("pw_salt") and prev_rec.get("pw_verifier"):
-                    pw_fast_ok = lib.verify_password_verifier(dataset_id, cfg["password"], prev_rec["pw_salt"], prev_rec["pw_verifier"])
+                    pw_fast_ok = owner_pw_ok
                 elif prev_st.get("pw_salt") and prev_st.get("pw_verifier"):
                     pw_fast_ok = lib.verify_password_verifier(dataset_id, cfg["password"], prev_st["pw_salt"], prev_st["pw_verifier"])
                 if not pw_fast_ok:
@@ -1439,6 +1504,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                         f"Cannot reuse mount of '{dataset_id}': active profile is '{active_profile}', requested '{cfg.get('sync_profile', 'default')}'. Flush and unmount first to change profile.",
                         exit_code=2, reason="profile_mismatch",
                     )
+                r2_usage.flush_ledger(cfg["registry_dir"])
                 _emit({
                     "ok": True,
                     "dataset": dataset_id,
@@ -1457,20 +1523,12 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 }, cfg)
                 return 0
 
-        # Pre-promote password verification (0 S3 writes):
+        # Pre-promote password verification:
         # - Fast path: matching pw_verifier in owner.json -> 0 extra S3 ops.
         # - Mismatch / missing verifier / missing owner.json: fall back to fail-closed ZeroFS --read-only check
         #   so a poisoned verifier can never lock out the right password and a wrong password can never poison owner.json!
-        used_ro_pw_check = False
-        need_persist_verifier = True
-        if prev_rec is not None and prev_rec.get("pw_salt") and prev_rec.get("pw_verifier"):
-            if lib.verify_password_verifier(dataset_id, cfg["password"], prev_rec["pw_salt"], prev_rec["pw_verifier"]):
-                need_persist_verifier = False
-            else:
-                used_ro_pw_check = True
-                _verify_pw_ro_fail_closed()
-        else:
-            used_ro_pw_check = True
+        need_persist_verifier = used_ro_pw_check = not owner_pw_ok
+        if used_ro_pw_check:
             _verify_pw_ro_fail_closed()
 
         _cur_local_st = lib.read_json_safe(spath)
@@ -1502,7 +1560,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         # R-04: freeze ring writers and save the entry baseline before the owner epoch advances.
         # Datasets with PITR off must not touch the ring, so a leftover handover_pending cannot block failover.
         handover_id = None
-        pitr_handover = pitr_lib is not None and bool(ds.get("pitr_enabled", False))
+        pitr_handover = bool(ds.get("pitr_enabled", False)) and _pitr_available()
         if pitr_handover:
             try:
                 if cfg.get("master_key"):
@@ -1613,17 +1671,27 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
         spawn_tracker = {"srv_started": False}
         try:
-            res = _mount_internal(
-                cfg,
-                dataset_id,
-                guard_mode=guard_mode,
-                epoch=int(new_rec["epoch"]),
-                generation=int(new_rec["generation"]),
-                store=store,
-                handover=True,
-                spawn_tracker=spawn_tracker,
-                used_ro_pw_check=used_ro_pw_check,
-            )
+            # RO verification already succeeded. Only derive the replacement
+            # verifier here. Publish it only after RW open and the owner recheck.
+            if need_persist_verifier:
+                from concurrent.futures import ThreadPoolExecutor
+                worker = ThreadPoolExecutor(max_workers=1)
+            else:
+                worker = nullcontext()
+            with worker as pool:
+                if pool is not None:
+                    verifier = pool.submit(lib.make_password_verifier, dataset_id, cfg["password"])
+                res = _mount_internal(
+                    cfg,
+                    dataset_id,
+                    guard_mode=guard_mode,
+                    epoch=int(new_rec["epoch"]),
+                    generation=int(new_rec["generation"]),
+                    store=store,
+                    handover=True,
+                    spawn_tracker=spawn_tracker,
+                    used_ro_pw_check=used_ro_pw_check,
+                )
         except Exception:
             # If ZeroFS RW never even spawned, safely rollback owner.json via If-Match ONLY to the
             # exact record replaced by our CAS (prevents ABA rewind and stale generation/flushed_at).
@@ -1710,7 +1778,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             raise
 
         if need_persist_verifier:
-            pw_salt, pw_ver = lib.make_password_verifier(dataset_id, cfg["password"])
+            pw_salt, pw_ver = verifier.result()
             try:
                 store.update_password_verifier(dataset_id, cfg["host_id"], int(new_rec["epoch"]), pw_salt, pw_ver)
             except s3_epoch.S3EpochError:
@@ -1737,8 +1805,9 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     r2_err = None
     if cfg["s3_endpoint"] and cfg["bucket"] and cfg["access_key"] and cfg["secret_key"]:
         try:
-            store = _make_epoch_store(cfg, dataset_id)
-            rec, _ = store.get_owner(dataset_id)
+            with r2_usage.batch_ledger(cfg["registry_dir"]):
+                store = _make_epoch_store(cfg, dataset_id)
+                rec, _ = store.get_owner(dataset_id)
             r2_ok = True
             if rec:
                 r2_epoch = rec.get("epoch")
@@ -1826,7 +1895,7 @@ def cmd_flush(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     store = _make_epoch_store(cfg, dataset_id)
     spath = _state_path(cfg, dataset_id)
 
-    with lib.workspace_lock(cfg["registry_dir"], dataset_id):
+    with lib.workspace_lock(cfg["registry_dir"], dataset_id), r2_usage.batch_ledger(cfg["registry_dir"]):
         st = lib.read_json_safe(spath)
         if not st or st.get("status") in ("unmounted", "idle_unmounted", "budget_stopped"):
             raise GrailError(f"Dataset '{dataset_id}' is not mounted locally", exit_code=6, reason="not_mounted")
@@ -2182,7 +2251,7 @@ def _reconcile_profile_cfg(cfg: Dict[str, Any], ds: Dict[str, Any], st: Optional
 
 def _recover_pitr_handover_if_enabled(cfg: Dict[str, Any], ds: Dict[str, Any], dataset_id: str) -> None:
     """If PITR is on, finish an abandoned ring handover. No S3 calls when PITR is off."""
-    if pitr_lib is None or not bool(ds.get("pitr_enabled", False)):
+    if not ds.get("pitr_enabled", False) or not _pitr_available():
         return
     try:
         if cfg.get("master_key"):
@@ -2564,6 +2633,7 @@ def _confirm_sqlite_writer(args, cfg, store, dataset_id: str, epoch: Optional[in
 
 def cmd_sqlite_lane(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     """Optional near-real-time SQLite WAL-shipping lane (disabled by default; requires --enable-sqlite-lane)."""
+    import sqlite_lane
     if not cfg.get("sqlite_lane", {}).get("enabled", False):
         raise GrailError(
             "SQLite lane is disabled by default. Pass --enable-sqlite-lane or set sqlite_lane.enabled=true in config.",
@@ -2908,7 +2978,7 @@ def _refuse_unmounted_snapshot_source(cfg: Dict[str, Any], dataset_id: str, sour
         )
 
 def _make_pitr_store(cfg: Dict[str, Any], dataset_id: str, check_epoch: bool = True):
-    if pitr_lib is None:
+    if not _pitr_available():
         raise GrailError(
             f"PITR library unavailable (install cryptography>=41): {_PITR_IMPORT_ERR}",
             exit_code=3,
@@ -3175,7 +3245,8 @@ def cmd_provision_password(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int
 
 # ---------------- Parser ----------------
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(command: Optional[str] = None) -> argparse.ArgumentParser:
+    """Stop after the selected lifecycle command. Help and unknown commands get the full CLI."""
     p = argparse.ArgumentParser(prog="grailctl", description="Keelstate coordinator contract CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -3208,7 +3279,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pr.add_argument("--takeover-hook", default=None, help="Optional command/script run on OLD host when fenced (off by default)")
     sp_pr.add_argument("--takeover-hook-timeout-secs", type=float, default=None, help="Timeout in seconds for takeover hook (default 15.0)")
 
+    if command == "promote":
+        return p
+
     add_common(sub.add_parser("status", help="Show S3 authoritative owner/epoch, local mount, and R2 usage"))
+
+    if command == "status":
+        return p
 
     sp_fl = sub.add_parser("flush", help="Durability barrier to S3 and confirm generation")
     add_common(sp_fl)
@@ -3220,9 +3297,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_fl.add_argument("--pitr-force", action="store_true", help="Bypass PITR zero-delta and cadence suppression")
     sp_fl.add_argument("--pitr-interval-secs", type=int, default=None, help="Minimum seconds between PITR snapshots (cadence gate)")
 
+    if command == "flush":
+        return p
+
     sp_un = sub.add_parser("unmount", help="Idempotently unmount matching local mount")
     add_common(sp_un)
     sp_un.add_argument("--epoch", type=int, default=None)
+
+    if command == "unmount":
+        return p
 
     sp_rc = sub.add_parser("reconcile", help="Reconcile local registry after restart/VM replacement")
     add_common(sp_rc, require_dataset=False)
@@ -3322,7 +3405,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    parser = build_parser()
+    parser = build_parser(sys.argv[1] if len(sys.argv) > 1 else None)
     try:
         args = parser.parse_args()
     except SystemExit as e:

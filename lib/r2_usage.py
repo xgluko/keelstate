@@ -10,6 +10,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 from typing import Any, Dict, Iterator, Optional, Tuple
 
@@ -154,17 +155,106 @@ def _write_ledger_atomic(path: str, data: Dict[str, Any]) -> None:
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".r2_usage.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+            json.dump(data, f, separators=(",", ":"))
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     finally:
         if os.path.exists(tmp):
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+_local = threading.local()
+
+
+def _add(ledger, month, dataset, deltas):
+    mdata = ledger["months"].setdefault(month, {"total": _empty_counters(), "by_volume": {}})
+    total = mdata.setdefault("total", _empty_counters())
+    volume = mdata.setdefault("by_volume", {}).setdefault(dataset, _empty_counters())
+    for key, value in deltas.items():
+        if value and key in total:
+            total[key] = int(total[key]) + int(value)
+            volume[key] = int(volume.get(key, 0)) + int(value)
+    return {
+        "month": month,
+        "timezone": "UTC",
+        "scope": "per_host",
+        "counting_mode": "exact_otrace_plus_epoch_client",
+        "total": dict(total),
+        "dataset": dict(volume),
+    }
+
+
+def _commit(registry_dir, updates, now):
+    upath, lpath = _usage_paths(registry_dir)
+    with _usage_lock(lpath):
+        ledger = _read_ledger(upath)
+        for (month, dataset), deltas in updates.items():
+            result = _add(ledger, month, dataset, deltas)
+        ledger["timezone"] = "UTC"
+        ledger["updated_at"] = _utc_iso(now=now)
+        _write_ledger_atomic(upath, ledger)
+        return result
+
+
+class _Batch:
+    def __init__(self, registry_dir):
+        self.registry_dir = registry_dir
+        self.pending = {}
+        self.snapshot = None
+        self.now = None
+
+    def record(self, month, dataset, deltas, now):
+        # Provisional return values only. Always merge deltas into the latest
+        # locked ledger at commit so concurrent watchdog writes survive.
+        if self.snapshot is None:
+            self.snapshot = _read_ledger(_usage_paths(self.registry_dir)[0])
+        result = _add(self.snapshot, month, dataset, deltas)
+        counters = self.pending.setdefault((month, dataset), {})
+        for key, value in deltas.items():
+            if value and key in result["total"]:
+                counters[key] = counters.get(key, 0) + int(value)
+        self.now = now
+        return result
+
+    def flush(self):
+        if self.pending:
+            _commit(self.registry_dir, self.pending, self.now)
+            self.pending.clear()
+            self.snapshot = None
+
+
+@contextlib.contextmanager
+def batch_ledger(registry_dir: str) -> Iterator[None]:
+    """Combine this thread's updates until a budget read or outermost exit."""
+    key = os.path.abspath(registry_dir)
+    if not hasattr(_local, "batches"):
+        _local.batches = {}
+    batches = _local.batches
+    if key in batches:
+        yield
+        return
+    batches[key] = _Batch(key)
+    try:
+        yield
+    finally:
+        batches.pop(key).flush()
+
+
+def flush_ledger(registry_dir: str) -> None:
+    """Publish any pending counts before a budget read or an early success."""
+    batch = getattr(_local, "batches", {}).get(os.path.abspath(registry_dir))
+    if batch is not None:
+        batch.flush()
 
 
 def record_ops(
@@ -178,30 +268,10 @@ def record_ops(
     if not deltas or all(v == 0 for v in deltas.values()):
         return get_month_usage(registry_dir, dataset=dataset, month=month, now=now)
     m = month or current_month(now=now)
-    upath, lpath = _usage_paths(registry_dir)
-    with _usage_lock(lpath):
-        ledger = _read_ledger(upath)
-        mdata = ledger["months"].setdefault(m, {"total": _empty_counters(), "by_volume": {}})
-        tot = mdata.setdefault("total", _empty_counters())
-        vmap = mdata.setdefault("by_volume", {})
-        vol = vmap.setdefault(dataset, _empty_counters())
-        for k, v in deltas.items():
-            if not v:
-                continue
-            if k in tot:
-                tot[k] = int(tot.get(k, 0)) + int(v)
-                vol[k] = int(vol.get(k, 0)) + int(v)
-        ledger["timezone"] = "UTC"
-        ledger["updated_at"] = _utc_iso(now=now)
-        _write_ledger_atomic(upath, ledger)
-        return {
-            "month": m,
-            "timezone": "UTC",
-            "scope": "per_host",
-            "counting_mode": "exact_otrace_plus_epoch_client",
-            "total": dict(tot),
-            "dataset": dict(vol),
-        }
+    batch = getattr(_local, "batches", {}).get(os.path.abspath(registry_dir))
+    if batch is not None:
+        return batch.record(m, dataset, deltas, now)
+    return _commit(registry_dir, {(m, dataset): deltas}, now)
 
 
 def get_month_usage(
@@ -213,6 +283,7 @@ def get_month_usage(
     per_volume_hard_limit: Optional[int] = None,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
+    flush_ledger(registry_dir)
     m = month or current_month(now=now)
     upath, lpath = _usage_paths(registry_dir)
     with _usage_lock(lpath):
