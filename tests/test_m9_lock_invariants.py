@@ -32,9 +32,31 @@ class LockInvariants(unittest.TestCase):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             trees[path.name] = tree
             parents = {}
+            raw_lock_names = set()
+
+            def target_names(target):
+                if isinstance(target, ast.Name):
+                    return {target.id}
+                if isinstance(target, ast.Attribute):
+                    return {target.attr}
+                if isinstance(target, (ast.Tuple, ast.List)):
+                    return set().union(*(target_names(item) for item in target.elts))
+                return set()
+
             for parent in ast.walk(tree):
                 for child in ast.iter_child_nodes(parent):
                     parents[child] = parent
+                if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    value = parent.value
+                    if not isinstance(value, ast.Call):
+                        continue
+                    name = ast.unparse(value.func).split(".")[-1]
+                    if name not in {"Lock", "RLock", "Semaphore", "BoundedSemaphore"}:
+                        continue
+                    targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
+                    raw_lock_names.update(
+                        name for target in targets for name in target_names(target)
+                    )
 
             def scope(node):
                 current = node
@@ -61,6 +83,9 @@ class LockInvariants(unittest.TestCase):
                     continue
                 for item in node.items:
                     expr = item.context_expr
+                    if ((isinstance(expr, ast.Name) and expr.id in raw_lock_names)
+                            or (isinstance(expr, ast.Attribute) and expr.attr in raw_lock_names)):
+                        violations.append(f"{path.name}:{expr.lineno}: named raw synchronization context")
                     if not isinstance(expr, ast.Call):
                         continue
                     name = ast.unparse(expr.func).split(".")[-1]
@@ -84,20 +109,88 @@ class LockInvariants(unittest.TestCase):
             node for node in ast.walk(trees["bot_ws_lib.py"])
             if isinstance(node, ast.FunctionDef) and node.name == "workspace_lock"
         )
-        if not any(isinstance(node, ast.Constant) and node.value == 0 for node in ast.walk(workspace_lock)):
-            violations.append("bot_ws_lib.py: reconcile history acquisition is not nonblocking")
+        positional = workspace_lock.args.posonlyargs + workspace_lock.args.args
+        defaults = dict(zip(
+            (arg.arg for arg in positional[-len(workspace_lock.args.defaults):]),
+            workspace_lock.args.defaults,
+        ))
+        defaults.update(
+            (arg.arg, default)
+            for arg, default in zip(workspace_lock.args.kwonlyargs, workspace_lock.args.kw_defaults)
+            if default is not None
+        )
+        default_timeout = defaults.get("timeout")
+        if not (isinstance(default_timeout, ast.Constant)
+                and type(default_timeout.value) in (int, float)
+                and default_timeout.value == 60.0):
+            violations.append("bot_ws_lib.py: workspace_lock default timeout is not numeric 60 seconds")
+
+        bounded_calls = [
+            node for node in ast.walk(workspace_lock)
+            if isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] == "bounded_lock"
+        ]
+        history_timeout = next(
+            (kw.value for call in bounded_calls for kw in call.keywords
+             if kw.arg == "timeout" and isinstance(kw.value, ast.IfExp)),
+            None,
+        )
+        if not (
+            isinstance(history_timeout, ast.IfExp)
+            and isinstance(history_timeout.test, ast.Compare)
+            and isinstance(history_timeout.test.left, ast.Name)
+            and history_timeout.test.left.id == "mode"
+            and len(history_timeout.test.ops) == 1
+            and isinstance(history_timeout.test.ops[0], ast.Eq)
+            and isinstance(history_timeout.test.comparators[0], ast.Constant)
+            and history_timeout.test.comparators[0].value == "reconcile"
+            and isinstance(history_timeout.body, ast.Constant)
+            and type(history_timeout.body.value) in (int, float)
+            and history_timeout.body.value == 0
+            and isinstance(history_timeout.orelse, ast.Name)
+            and history_timeout.orelse.id == "timeout"
+        ):
+            violations.append("bot_ws_lib.py: reconcile history lock does not receive numeric timeout=0")
+        if not any(
+            any(kw.arg == "timeout" and isinstance(kw.value, ast.Name)
+                and kw.value.id == "timeout" for kw in call.keywords)
+            for call in bounded_calls
+        ):
+            violations.append("bot_ws_lib.py: lifecycle lock does not receive the bounded timeout")
+        clamp = next(
+            (node for node in ast.walk(workspace_lock)
+             if isinstance(node, ast.Assign)
+             and any(isinstance(target, ast.Name) and target.id == "timeout"
+                     for target in node.targets)
+             and isinstance(node.value, ast.Call)
+             and ast.unparse(node.value.func).split(".")[-1] == "min"),
+            None,
+        )
+        if not (
+            clamp
+            and len(clamp.value.args) == 2
+            and isinstance(clamp.value.args[0], ast.Name)
+            and clamp.value.args[0].id == "timeout"
+            and isinstance(clamp.value.args[1], ast.Constant)
+            and type(clamp.value.args[1].value) in (int, float)
+            and clamp.value.args[1].value == 0.35
+        ):
+            violations.append("bot_ws_lib.py: reconcile/fence timeout is not capped at 0.35 seconds")
         self.assertEqual(violations, [])
 
     def test_reconcile_progresses_while_history_snapshot_holds_lock(self):
         with tempfile.TemporaryDirectory(prefix="m9-history-lock-") as root:
             start = time.monotonic()
             with ws.history_lock(root, "dataset"):
-                with ws.workspace_lock(root, "dataset", mode="reconcile", timeout=0.35) as history_locked:
+                with ws.workspace_lock(root, "dataset", mode="reconcile") as history_locked:
                     self.assertFalse(history_locked)
                     self.assertLess(time.monotonic() - start, 0.2)
+                    fence_started = time.monotonic()
                     with self.assertRaises(ws.LockTimeout):
-                        with ws.workspace_lock(root, "dataset", mode="fence", timeout=0.02):
+                        with ws.workspace_lock(root, "dataset", mode="fence"):
                             self.fail("fence acquired a lifecycle lock already held by reconcile")
+                    fence_elapsed = time.monotonic() - fence_started
+                    self.assertGreaterEqual(fence_elapsed, 0.25)
+                    self.assertLess(fence_elapsed, 0.7)
 
     def test_timeout_returns_six_and_usage_spill_is_durable_and_counted_once(self):
         with tempfile.TemporaryDirectory(prefix="m9-usage-lock-") as root:

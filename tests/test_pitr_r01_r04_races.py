@@ -155,6 +155,8 @@ class PitrHandoverRaces(unittest.TestCase):
         self.assertEqual(self.restore_text(self.writer_b), "txg-two")
 
     def test_r02_snapshot_committed_at_freeze_cas_survives_retries_and_pitr_off_takeover(self):
+        owner_store = s3_epoch.EpochStore(self.client, "m9")
+        owner_store.promote_epoch("races", "writer-a", initial_owner=(None, None))
         self.snapshot(self.writer_a, "txg-one", 1)
         original_request = self.client.request
         injected = {"done": False}
@@ -179,11 +181,41 @@ class PitrHandoverRaces(unittest.TestCase):
 
         self.owner.epoch, self.owner.owner = 2, "writer-b"
         self.writer_b.fence_ring_after_handover(2, freeze["handover_id"])
+        owner_store.promote_epoch("races", "writer-b", expect_epoch=1, extra_fields={"pitr_ring": True})
         # A PITR-off successor still has to advance the existing ring fence.
-        # The controller-port tests assert its off-mode dispatch and identity gate.
         self.owner.epoch, self.owner.owner = 3, "writer-c"
-        self.writer_c.prepare_ring_handover()
-        self.writer_c.fence_ring_after_handover(3)
+        registry = Path(self.tmp.name, "registry-pitr-off")
+        cfg = {
+            "registry_dir": str(registry),
+            "runtime_dir": str(registry / "runtime"),
+            "mount_root": str(registry / "mount"),
+            "bucket": "bucket",
+            "prefix": "m9",
+            "s3_url": "s3://bucket/m9",
+            "s3_endpoint": self.endpoint,
+            "host_id": "writer-c",
+            "access_key": ACCESS_KEY,
+            "secret_key": SECRET_KEY,
+            "region": "us-east-1",
+            "master_key": MASTER_KEY,
+            "zerofs_bin": str(ZEROFS),
+            "password": "test-password",
+            "guard_mode": "rootless",
+            "bot_ws_bin": "bot-ws",
+        }
+        ctl = _load_grailctl()
+        args = ctl.build_parser().parse_args(["promote", "--dataset", "races"])
+        original_exists = os.path.exists
+        with mock.patch.object(ctl, "_prepare_promote", return_value=(True, None)), \
+                mock.patch.object(ctl, "_mount_internal", return_value={"ok": True}) as mount, \
+                mock.patch.object(ctl.shutil, "which", return_value="fusermount3"), \
+                mock.patch.object(ctl.os.path, "exists",
+                                  side_effect=lambda path: path == "/dev/fuse" or original_exists(path)), \
+                mock.patch.object(ctl.lib, "save_password_session"):
+            self.assertEqual(ctl.cmd_promote(args, cfg, {"pitr_enabled": False}), 0)
+        self.assertIsNotNone(mount.call_args.kwargs["pre_spawn_hook"])
+        promoted, _ = owner_store.get_owner("races")
+        self.assertEqual((promoted["owner"], promoted["epoch"]), ("writer-c", 3))
         self.assertEqual([e["txg"] for e in self.ring(self.writer_c)["entries"]], [1, 2])
         self.assertEqual(self.restore_text(self.writer_c), "txg-two")
 
@@ -216,7 +248,7 @@ class PitrHandoverRaces(unittest.TestCase):
         self.assertEqual(final["owner_epoch"], 2)
 
     def test_r03_repair_requires_confirmation_and_matching_identity_in_both_modes(self):
-        registry = Path(self.tmp.name, "registry")
+        registry = Path(self.tmp.name, "registry-template")
         cfg = {
             "registry_dir": str(registry),
             "runtime_dir": str(registry / "runtime"),
@@ -234,33 +266,39 @@ class PitrHandoverRaces(unittest.TestCase):
             "guard_mode": "rootless",
             "_monitor_config": {"known": True},
         }
-        binding = ws.WorkspaceBinding(cfg, "races")
-        directory = Path(binding.directory)
-        directory.mkdir(parents=True)
         s3_epoch.EpochStore(self.client, "m9").promote_epoch("races", "writer-a")
         self.snapshot(self.writer_a, "pitr-baseline", 1)
         self.writer_a.fence_ring_after_handover(2)
-        ws.write_json_atomic(directory / "pitr-storage.json", binding.backend)
-        ws.write_json_atomic(directory / "pitr-reset-gen.json", {"generation": 1})
-        ws.write_json_atomic(
-            directory / "pitr-migration.json",
-            {"generation": 1, "backend": binding.backend, "verified": False},
-        )
 
         ctl = _load_grailctl()
         for enabled in (False, True):
             with self.subTest(pitr_enabled=enabled):
+                registry = Path(self.tmp.name, f"registry-{enabled}")
+                mode_cfg = dict(cfg, registry_dir=str(registry),
+                                runtime_dir=str(registry / "runtime"),
+                                mount_root=str(registry / "mount"))
+                binding = ws.WorkspaceBinding(mode_cfg, "races")
+                directory = Path(binding.directory)
+                directory.mkdir(parents=True)
+                ws.write_json_atomic(directory / "pitr-storage.json", binding.backend)
+                ws.write_json_atomic(directory / "pitr-reset-gen.json", {"generation": 1})
+                ws.write_json_atomic(
+                    directory / "pitr-migration.json",
+                    {"generation": 1, "backend": binding.backend, "verified": False},
+                )
                 ws.write_json_atomic(directory / "pitr-enabled.json", {"pitr_enabled": enabled})
                 with self.assertRaises(ws.StorageBindingError):
                     binding.check()
+                with self.assertRaises(ws.StorageBindingError):
+                    binding.check(allow_ring_repair=True)
                 args = ctl.build_parser().parse_args(
                     ["pitr-check", "--dataset", "races", "--confirm", "2", "--interval", "0"]
                     + ([] if enabled else ["--include-pitr-off"])
                 )
                 dataset = {"pitr_enabled": enabled}
-                with mock.patch.object(ctl, "_resolve_config", return_value=(cfg, dataset)), \
+                with mock.patch.object(ctl, "_resolve_config", return_value=(mode_cfg, dataset)), \
                         mock.patch.object(ctl, "_emit") as emit:
-                    self.assertEqual(ctl.cmd_pitr_check(args, cfg, dataset), 8)
+                    self.assertEqual(ctl.cmd_pitr_check(args, mode_cfg, dataset), 8)
                 self.assertTrue(emit.call_args.args[0]["pitr_health"]["confirmed"])
                 migration = ws.read_json_safe(str(directory / "pitr-migration.json"))
                 self.assertIs(migration["verified"], False)
@@ -268,7 +306,7 @@ class PitrHandoverRaces(unittest.TestCase):
                 with self.assertRaises(ws.StorageBindingError):
                     binding.check()
                 self.assertEqual(binding.check(allow_ring_repair=True), migration["repair"])
-                wrong = ws.WorkspaceBinding(dict(cfg, prefix="different"), "races")
+                wrong = ws.WorkspaceBinding(dict(mode_cfg, prefix="different"), "races")
                 with self.assertRaises(ws.StorageBindingError):
                     wrong.check(allow_ring_repair=True)
                 with self.assertRaises(ws.RetirementUnconfirmed):
@@ -276,6 +314,65 @@ class PitrHandoverRaces(unittest.TestCase):
                         "srv_pid": os.getpid(),
                         "srv_starttime": ws.read_proc_starttime(os.getpid()),
                     })
+
+    def test_promote_refuses_replacement_while_predecessor_is_live(self):
+        registry = Path(self.tmp.name, "registry-live-predecessor")
+        cfg = {
+            "registry_dir": str(registry),
+            "runtime_dir": str(registry / "runtime"),
+            "mount_root": str(registry / "mount"),
+            "bucket": "bucket",
+            "prefix": "m9",
+            "s3_url": "s3://bucket/m9",
+            "s3_endpoint": self.endpoint,
+            "host_id": "writer-a",
+            "access_key": ACCESS_KEY,
+            "secret_key": SECRET_KEY,
+            "region": "us-east-1",
+            "master_key": MASTER_KEY,
+            "zerofs_bin": str(ZEROFS),
+            "password": "test-password",
+            "guard_mode": "rootless",
+            "bot_ws_bin": "bot-ws",
+        }
+        owner_store = s3_epoch.EpochStore(self.client, "m9")
+        owner_store.promote_epoch("races", "writer-a", initial_owner=(None, None))
+        spath = Path(cfg["registry_dir"], "workspaces", "races", "state.json")
+        spath.parent.mkdir(parents=True)
+        predecessor = dict(
+            ws.storage_identity(cfg),
+            workspace="races",
+            host_id="writer-a",
+            epoch=1,
+            generation=1,
+            status="mounted",
+            srv_pid=os.getpid(),
+            srv_starttime=ws.read_proc_starttime(os.getpid()),
+        )
+        ws.write_json_atomic(spath, predecessor)
+
+        ctl = _load_grailctl()
+        args = ctl.build_parser().parse_args(["promote", "--dataset", "races"])
+        original_exists = os.path.exists
+        with mock.patch.object(ctl, "_prepare_promote", return_value=(True, None)), \
+                mock.patch.object(ctl, "_mount_internal", wraps=ctl._mount_internal) as mount, \
+                mock.patch.object(ctl.lib, "stop_local_instance",
+                                  side_effect=ws.RetirementUnconfirmed("predecessor is still live")), \
+                mock.patch.object(ctl.lib, "ensure_guarded_mountpoint_rootless") as ensure_mount, \
+                mock.patch.object(ctl.shutil, "which", return_value="fusermount3"), \
+                mock.patch.object(ctl.os.path, "exists",
+                                  side_effect=lambda path: path == "/dev/fuse" or original_exists(path)), \
+                mock.patch.object(ctl.lib, "save_password_session"):
+            with self.assertRaises(ws.RetirementUnconfirmed):
+                ctl.cmd_promote(args, cfg, {"pitr_enabled": False})
+
+        mount.assert_called_once()
+        ensure_mount.assert_not_called()
+        state = ws.read_json_safe(str(spath))
+        self.assertEqual(state["srv_pid"], predecessor["srv_pid"])
+        self.assertEqual(state["srv_starttime"], predecessor["srv_starttime"])
+        self.assertEqual(state["epoch"], predecessor["epoch"])
+        self.assertEqual(state["target_epoch"], 2)
 
     def test_stock_engine_is_the_expected_release(self):
         result = subprocess.run(
