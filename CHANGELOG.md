@@ -4,6 +4,9 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+- Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history.
+
 ### Changed
 - `promote` gives a clear message when the read-only ZeroFS check finds that the S3 bucket does not exist, without printing the raw log XML. Exit code `5` and reason `ro_password_check_failed` are unchanged.
 - `pitr-check` returns exit code `2` when unknown or missing datasets are the only errors (apart from uninitialized datasets), matching the nested result.
