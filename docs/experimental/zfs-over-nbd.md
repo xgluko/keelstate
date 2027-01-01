@@ -1,6 +1,8 @@
 # Experimental: real ZFS over ZeroFS NBD
 
 Status: experimental proof of concept, planned for v0.1.2. Not supported, off by default, and not part of any release.
+See [kernel crash recovery and replicated log measurements](zfs-replication.md) before trying this experiment.
+
 
 Keelstate stores data in ZeroFS, a log-structured filesystem on S3. The name "ZFS on S3" from the research phase refers to a ZFS-inspired ownership record, not to ZFS itself. This page records a test of whether **real ZFS** can run on top of Keelstate: ZeroFS exports block devices over NBD, and a `zpool` is created on one of them, with the data ending up in S3 (Cloudflare R2).
 

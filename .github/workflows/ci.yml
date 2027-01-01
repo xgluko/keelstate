@@ -78,6 +78,7 @@ jobs:
           ln -sfn "$HOME/.local/share/keelstate/bin/zerofs" bin/zerofs   # tests look for ./bin/zerofs; the file is gitignored
           python3 experiments/run_regressions.py
           python3 experiments/test_m2_gates.py
+          python3 experiments/test_zfs_peer_log.py
           python3 experiments/test_harness_no_orphans.py
           for t in experiments/test_m8_*.py experiments/test_pitr_unit.py experiments/test_rpo_*.py experiments/test_sqlite_lane_*.py experiments/test_orphan_deletion.py; do
             echo "== $t"

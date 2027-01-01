@@ -77,6 +77,7 @@ nav:
       - Known Issues: known-issues.md
   - Experimental:
       - ZFS over ZeroFS NBD: experimental/zfs-over-nbd.md
+      - ZFS crash recovery and replication: experimental/zfs-replication.md
 
 extra:
   social:
