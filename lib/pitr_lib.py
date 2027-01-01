@@ -11,6 +11,7 @@ v2.3.7 segment deletion and repacking remain 100% unblocked).
 from __future__ import annotations
 
 import datetime
+import errno
 from bot_ws_lib import bounded_lock
 import hashlib
 import hmac
@@ -319,6 +320,25 @@ class MeteredS3:
         return results
 
 
+def _fsync_dir(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+    finally:
+        os.close(fd)
+
+
+def fsync_tree(root: str) -> None:
+    """Persist directories after restored files have been synced through their original descriptors."""
+    def fail(exc):
+        raise exc
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, onerror=fail, followlinks=False):
+        _fsync_dir(dirpath)
+
+
 # ---------------- SQLite Detection & Safe Backup ----------------
 
 def is_sqlite_file(path: str) -> bool:
@@ -495,6 +515,51 @@ class PitrStore:
     def packs_prefix(self) -> str:
         p = f"{self.base_prefix}/" if self.base_prefix else ""
         return f"{p}pitr/{self.dataset}/packs/"
+
+    def handover_baseline_key(self) -> str:
+        """v0.1.1 wrote frozen entries here during a handover; main no longer maintains it."""
+        p = f"{self.base_prefix}/" if self.base_prefix else ""
+        return f"{p}pitr/{self.dataset}/handover-baseline.json"
+
+    def _legacy_baseline_packs(self, verified_manifests: Optional[Set[str]] = None) -> Set[str]:
+        """Packs still referenced by an open v0.1.1 handover baseline. Fail closed on anything unreadable."""
+        st, _, data = self.s3.get(self.handover_baseline_key())
+        if st == 404:
+            return set()
+        if not (200 <= st < 300):
+            raise GCAbortError(f"Fail-closed GC abort: cannot read legacy handover baseline (HTTP {st})")
+        try:
+            base = json.loads(data.decode("utf-8"))
+        except Exception as exc:
+            raise GCAbortError(f"Fail-closed GC abort: corrupt legacy handover baseline: {exc}") from exc
+        if not isinstance(base, dict) or not verify_canonical_sha256(base):
+            raise GCAbortError("Fail-closed GC abort: legacy handover baseline checksum mismatch")
+        if (base.get("schema_version") != SCHEMA_VERSION or base.get("dataset") != self.dataset
+                or not isinstance(base.get("open"), bool) or not isinstance(base.get("entries"), list)):
+            raise GCAbortError("Fail-closed GC abort: invalid legacy handover baseline structure")
+        if not base["open"]:
+            return set()
+        cache = verified_manifests if verified_manifests is not None else set()
+        packs: Set[str] = set()
+        for e in base["entries"]:
+            if not isinstance(e, dict) or not verify_canonical_sha256(e):
+                raise GCAbortError("Fail-closed GC abort: corrupt entry in legacy handover baseline")
+            try:
+                ident = e["sha256"]
+                if ident in cache:
+                    continue  # An identical committed entry was verified; its packs are already in live_packs.
+                m = self.fetch_manifest(e)
+                pk = e["cas_root"]["pack_key"]
+                refs = m.get("referenced_packs", [])
+                if not isinstance(pk, str) or not isinstance(refs, list) or not all(isinstance(x, str) for x in refs):
+                    raise ValueError("invalid pack references")
+            except Exception as exc:
+                raise GCAbortError(
+                    f"Fail-closed GC abort: cannot verify legacy baseline TXG {e.get('txg')}: {exc}"
+                ) from exc
+            packs.add(pk)
+            packs.update(refs)
+        return packs
 
     def pending_prefix(self) -> str:
         p = f"{self.base_prefix}/" if self.base_prefix else ""
@@ -1621,21 +1686,26 @@ class PitrStore:
                         h.update(raw)
                         written += len(raw)
 
-                actual_sha = h.hexdigest()
-                if actual_sha != fe["sha256"] or written != int(fe["size"]):
-                    raise VerificationError(f"Restored file verification failed for {rel}")
-                os.chmod(out_path, int(fe["mode"]) & 0o777)
-                if fe.get("mtime_ns"):
-                    try:
-                        os.utime(out_path, ns=(fe["mtime_ns"], fe["mtime_ns"]))
-                    except OSError:
-                        pass
+                    out_f.flush()
+                    actual_sha = h.hexdigest()
+                    if actual_sha != fe["sha256"] or written != int(fe["size"]):
+                        raise VerificationError(f"Restored file verification failed for {rel}")
+                    os.chmod(out_path, int(fe["mode"]) & 0o777)
+                    if fe.get("mtime_ns"):
+                        try:
+                            os.utime(out_path, ns=(fe["mtime_ns"], fe["mtime_ns"]))
+                        except OSError:
+                            pass
 
-                if fe.get("sqlite"):
-                    ok, msg = verify_restored_sqlite(out_path)
-                    if not ok:
-                        raise VerificationError(f"SQLite integrity_check failed on restored {rel}: {msg}")
-                    sqlite_verified.append({"path": rel, "integrity_check": msg})
+                    if fe.get("sqlite"):
+                        ok, msg = verify_restored_sqlite(out_path)
+                        if not ok:
+                            raise VerificationError(f"SQLite integrity_check failed on restored {rel}: {msg}")
+                        sqlite_verified.append({"path": rel, "integrity_check": msg})
+
+                    if not verify_only:
+                        out_f.flush()
+                        os.fsync(out_f.fileno())
 
                 reconstructed_entries.append({
                     "path": rel,
@@ -1666,7 +1736,17 @@ class PitrStore:
             if not promote:
                 if os.path.exists(dest):
                     raise PitrError(f"Destination {dest} already exists; refusing to overwrite without --promote")
+                fsync_tree(stage_dir)
                 os.rename(stage_dir, dest)
+                try:
+                    _fsync_dir(os.path.dirname(dest))
+                except OSError as exc:
+                    # The restored tree is already published. Report success so a retry
+                    # does not fail because the destination now exists.
+                    warnings.append(
+                        f"Restored files to {dest}, but syncing its parent directory failed: {exc}; "
+                        "the published restore may not survive a crash"
+                    )
                 return {
                     "restored": True,
                     "mode": "extract",
@@ -1680,6 +1760,8 @@ class PitrStore:
                     "metrics": self.s3.metrics(),
                 }
 
+            # Persist the staged tree before taking the promotion lock.
+            fsync_tree(stage_dir)
             # Round 3 (R-03): serialize promotions into the same target across processes.
             # Fixed host-wide location so processes with different TMPDIR share the same lock.
             lock_dir = os.path.join("/var/tmp", "keelstate-promote-locks")
@@ -1729,6 +1811,13 @@ class PitrStore:
                 if had_old:
                     os.rename(dest, backup_old)
                 os.rename(stage_dir, dest)
+                try:
+                    _fsync_dir(os.path.dirname(dest))
+                except OSError as exc:
+                    warnings.append(
+                        f"Restored files to {dest}, but syncing its parent directory failed: {exc}; "
+                        "the published restore may not survive a crash"
+                    )
 
                 # Commit forward Uberblock reusing all existing chunks (manifest-only delta pack)
                 valid, _ = self._valid_entries(ring)
@@ -2006,6 +2095,7 @@ class PitrStore:
                 "Fail-closed GC abort: committed ring integrity check failed (" + "; ".join(c_warns + c_ewarns) + ")"
             )
         live_packs: Set[str] = set()
+        verified_manifests: Set[str] = set()
         for e in committed_entries:
             try:
                 m = self.fetch_manifest(e)
@@ -2013,9 +2103,13 @@ class PitrStore:
                 raise GCAbortError(
                     f"Fail-closed GC abort: cannot fetch/verify manifest for retained TXG {e['txg']}: {exc}"
                 ) from exc
+            if isinstance(e.get("sha256"), str):
+                verified_manifests.add(e["sha256"])
             live_packs.add(e["cas_root"]["pack_key"])
             for pk in m.get("referenced_packs", []):
                 live_packs.add(pk)
+        # An interrupted v0.1.1 handover may still list entries only in its baseline.
+        live_packs |= self._legacy_baseline_packs(verified_manifests)
 
         deleted_packs: List[str] = []
         skipped_grace: List[str] = []

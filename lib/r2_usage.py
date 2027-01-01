@@ -18,7 +18,7 @@ from functools import lru_cache
 from itertools import chain
 from typing import Any, Dict, Iterator, Optional, Tuple
 
-from bot_ws_lib import LockTimeout, bounded_lock, read_json_safe, read_proc_starttime, safe_dataset_id
+from bot_ws_lib import LockTimeout, bounded_lock, ensure_registry_dir, read_json_safe, read_proc_starttime, safe_dataset_id
 
 DEFAULT_CLASS_A_WARN = 700_000
 DEFAULT_CLASS_A_HARD_LIMIT = 950_000
@@ -144,8 +144,23 @@ def _empty_counters() -> Dict[str, int]:
     }
 
 
+_validated_usage_registries: Dict[str, Tuple[int, int, int]] = {}
+
+
 def _usage_paths(registry_dir: str) -> Tuple[str, str]:
-    os.makedirs(registry_dir, exist_ok=True)
+    if not os.path.lexists(registry_dir):
+        ensure_registry_dir(registry_dir)
+    else:
+        info = os.stat(registry_dir)
+        link = os.lstat(registry_dir)
+        key = os.path.abspath(registry_dir)
+        ident = (link.st_dev, link.st_ino, info.st_ino)
+        if (_validated_usage_registries.get(key) != ident
+                or (info.st_mode & 0o7777) != 0o700 or info.st_uid != os.getuid()):
+            ensure_registry_dir(registry_dir, create=False)
+            info = os.stat(registry_dir)
+            link = os.lstat(registry_dir)
+            _validated_usage_registries[key] = (link.st_dev, link.st_ino, info.st_ino)
     locks_dir = os.path.join(registry_dir, "locks")
     os.makedirs(locks_dir, exist_ok=True)
     return os.path.join(registry_dir, "r2_usage.json"), os.path.join(locks_dir, "r2_usage.lock")

@@ -100,7 +100,7 @@ def _emit(payload: Dict[str, Any], cfg_for_redact: Optional[Dict[str, Any]] = No
 
 def _sudo_nopass_available() -> bool:
     try:
-        r = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=3)
+        r = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=3, env=lib.sanitized_child_env())
         return r.returncode == 0
     except Exception:
         return False
@@ -361,6 +361,10 @@ def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[
     pp_fields_cfg = r2.get("pp_fields") if isinstance(r2.get("pp_fields"), dict) else {}
 
     host_id = os.environ.get("GRAIL_HOST_ID") or raw.get("host_id") or os.uname().nodename
+    if not (getattr(args, "registry_dir", None) or os.environ.get("GRAIL_REGISTRY_DIR") or raw.get("registry_dir")):
+        if not isinstance(host_id, str) or not lib.safe_dataset_id(host_id):
+            raise GrailError("host_id must be a single safe path component when using the default registry directory",
+                             exit_code=2, reason="invalid_config")
     registry_dir = (
         getattr(args, "registry_dir", None)
         or os.environ.get("GRAIL_REGISTRY_DIR")
@@ -1340,7 +1344,7 @@ def cmd_preflight(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
     reg_ok = False
     try:
-        os.makedirs(cfg["registry_dir"], exist_ok=True)
+        lib.ensure_registry_dir(cfg["registry_dir"])
         lib.ensure_runtime_dir(cfg["runtime_dir"], dataset_id)
         reg_ok = os.access(cfg["registry_dir"], os.W_OK)
     except OSError:
@@ -1610,7 +1614,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     if guard_mode == "sudo" and not _sudo_nopass_available():
         raise GrailError("guard_mode=sudo requires passwordless sudo", exit_code=3, reason="sudo_unavailable")
 
-    os.makedirs(cfg["registry_dir"], exist_ok=True)
+    lib.ensure_registry_dir(cfg["registry_dir"])
     spath = _state_path(cfg, dataset_id)
 
     with lib.workspace_lock(cfg["registry_dir"], dataset_id), r2_usage.batch_ledger(cfg["registry_dir"]):
@@ -2507,7 +2511,7 @@ def cmd_flush(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 def cmd_unmount(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     dataset_id = args.dataset
     spath = _state_path(cfg, dataset_id)
-    os.makedirs(cfg["registry_dir"], exist_ok=True)
+    lib.ensure_registry_dir(cfg["registry_dir"])
 
     with lib.workspace_lock(cfg["registry_dir"], dataset_id):
         st = lib.read_json_safe(spath)
@@ -3416,7 +3420,8 @@ def cmd_reconcile(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     import copy
     sdir = cfg["registry_dir"]
     wroot = os.path.join(sdir, "workspaces")
-    os.makedirs(wroot, exist_ok=True)
+    lib.ensure_registry_dir(sdir)
+    os.makedirs(wroot, mode=0o700, exist_ok=True)
     target_ids = [args.dataset] if args.dataset is not None else sorted(os.listdir(wroot))
 
     actions = []
@@ -4935,6 +4940,8 @@ def _main_dispatch() -> int:
         # SEC-01: reject unsafe dataset identifiers before any command builds local or S3 paths.
         if getattr(args, "dataset", None) is not None:
             _validate_dataset_id(args.dataset)
+        if args.cmd != "preflight" and os.path.lexists(cfg["registry_dir"]):
+            lib.ensure_registry_dir(cfg["registry_dir"], create=False)
         if args.cmd == "preflight":
             return cmd_preflight(args, cfg, ds)
         if args.cmd == "promote":
