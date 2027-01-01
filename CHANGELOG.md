@@ -2,6 +2,11 @@
 
 All notable changes to Keelstate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Experimental plan for v0.1.2: real ZFS on a ZeroFS NBD export backed by S3. Proof-of-concept results and limitations are in `docs/experimental/zfs-over-nbd.md`; the prototype script is `experiments/zfs_nbd_poc.sh`. Not supported and off by default.
+
 ## [0.1.1] - 2027-01-01
 
 ### Added
