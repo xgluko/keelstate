@@ -32,4 +32,4 @@ cd keelstate
 - **[Failover Runbook](failover-runbook.md)** — Step-by-step standby takeover, verification, and failback procedures.
 - **[Benchmarks & Cost Model](benchmarks.md)** — Live Cloudflare R2 Class A/B request counts and monthly cost projections.
 - **[Comparison](comparison.md)** — How Keelstate compares to backup tools, SQLite replicators, and managed agent state platforms.
-- **[Known Issues](known-issues.md)** — Current limitations and v0.1.0 caveats.
+- **[Known Issues](known-issues.md)** — Current limitations and v0.1.1 caveats.

@@ -1,10 +1,10 @@
-# Known issues in Keelstate v0.1.0
+# Known issues in Keelstate v0.1.1
 
-This page lists known issues of the v0.1.0 release, including experimental features that are off by default. General limitations are in the [README](https://github.com/xgluko/keelstate#limitations).
+This page lists known issues of the v0.1.1 release, including experimental features that are off by default. General limitations are in the [README](https://github.com/xgluko/keelstate#limitations).
 
 ## Defaults
 
-| Feature | v0.1.0 default |
+| Feature | v0.1.1 default |
 |---|---|
 | Point-in-time history (PITR), `keelstate history` | Off (`pitr_enabled=false`) |
 | SQLite WAL lane, `keelstate sqlite-lane` | Off (needs `--enable-sqlite-lane` or `sqlite_lane.enabled=true`) |
@@ -13,9 +13,9 @@ This page lists known issues of the v0.1.0 release, including experimental featu
 
 ## Experimental history (PITR)
 
-PITR is experimental in v0.1.0, restore-to-path only. Known issue: snapshots can drop out of history under a concurrent or delayed (>30 s) handover. Don't rely on PITR as the only backup.
+PITR is experimental in v0.1.1, restore-to-path only. Known issue: snapshots can drop out of history under a concurrent or delayed (>30 s) handover. Don't rely on PITR as the only backup.
 
-PITR is off by default. The races below apply when PITR is enabled. They are the first item planned for v0.1.1, and enabling history on all volumes is postponed until after this release.
+PITR is off by default. The races below apply when PITR is enabled. They remain open in v0.1.1, and enabling history on all volumes remains postponed.
 
 - **R-01.** A live handover that pauses for more than 30 s before saving its baseline can resume and drop newer snapshots.
 - **R-02.** Snapshots committed during a handover can be removed by the ring fence. This was found with mixed old and new writers, or with a writer that has PITR off in the early window of a handover.
@@ -23,7 +23,7 @@ PITR is off by default. The races below apply when PITR is enabled. They are the
 - **R-04 (partly open).** A standby with PITR off that takes over a dataset with PITR history does not fence the PITR ring, so an in-flight ring write from the old owner can become the latest.
 - Two review findings on the history fixes (a stale open baseline, and a snapshot taken with PITR off during a handover with PITR on) are fixed in the straightforward sequence, but they are tied to R-02 and R-03, which remain open. The last history fix was not independently re-reviewed.
 - Lower severity: the string `"false"` in `pitr_enabled` is treated as enabled. Use a JSON boolean.
-- In-place `restore --promote` is refused with exit code 2 unless both `--experimental-promote` and `KEELSTATE_EXPERIMENTAL_PROMOTE=1` are set. That code is experimental and not part of v0.1.0.
+- In-place `restore --promote` is refused with exit code 2 unless both `--experimental-promote` and `KEELSTATE_EXPERIMENTAL_PROMOTE=1` are set. That code is experimental and not part of v0.1.1.
 - History needs the Python package `cryptography>=41`. Without it, the other `keelstate` commands still work.
 - Without pruning, the history index grows: at a 5-minute snapshot cadence, one month is 8,928 entries (6.4 MB); after pruning it is 302 entries (218 KB). Run `scripts/keelstate-pitr-maintenance.py` daily when history is enabled. Keep the prune grace at 3,600 s or more, and do not snapshot from a paused or suspended host.
 

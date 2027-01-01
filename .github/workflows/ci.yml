@@ -66,7 +66,7 @@ jobs:
             case "$t" in
               experiments/test_m8_codex_default.py|experiments/test_m8_fencing.py|experiments/test_m8_unreconciled_rollback.py|experiments/test_m8_v010_default.py|experiments/test_orphan_deletion.py)
                 if [ ! -e bin/zerofs-patched ] && [ ! -L bin/zerofs-patched ]; then
-                  echo "[SKIP] $t: requires patched ZeroFS build (not distributed in v0.1.0)"
+                  echo "[SKIP] $t: requires patched ZeroFS build (not distributed in v0.1.1)"
                   continue
                 fi
                 ;;
