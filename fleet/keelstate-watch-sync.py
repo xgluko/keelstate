@@ -221,14 +221,15 @@ def reconcile_resume_epoch(
 
 
 def clear_resume_authorization(ds_state: Dict[str, Any]) -> None:
-    for key in ("resume_accept_epoch", "resume_epoch", "resume_reconcile_pending"):
+    for key in ("resume_accept_epoch", "resume_epoch", "resume_reconcile_pending", "resume_seen_failures"):
         ds_state.pop(key, None)
 
 
 def resume_epoch_matches(ds_state: Dict[str, Any], st_json: Dict[str, Any]) -> bool:
-    """A reconciled resume authorizes only the epoch it recorded."""
+    """A resume authorizes only the epoch it reconciled. An unreconciled resume
+    (transient status failure or foreign owner at resume time) authorizes nothing."""
     if "resume_epoch" not in ds_state:
-        return True
+        return False
     r2_epoch = st_json.get("r2_epoch")
     return r2_epoch is not None and r2_epoch == ds_state.get("resume_epoch")
 
@@ -1097,9 +1098,13 @@ def main() -> int:
             safe = True
         if not safe and resume_accepts_unmounted_fence(ds_st, reason, st_json, host_id):
             safe = True
-        if ds_st.get("resume_accept_epoch") and safe and st_json.get("r2_owner") in (None, host_id):
+        resume_guard_passed = bool(
+            ds_st.get("resume_accept_epoch") and safe and st_json.get("r2_owner") in (None, host_id)
+        )
+        if resume_guard_passed:
             ds_st["known_epoch"] = st_json.get("r2_epoch")
-            clear_resume_authorization(ds_st)
+            if st_json.get("mounted"):
+                clear_resume_authorization(ds_st)
         if not safe:
             if st_json.get("_transient"):
                 f = int(ds_st.get("failures", 0)) + 1
@@ -1184,6 +1189,8 @@ def main() -> int:
                 return {"dataset_id": ds_id, "action": event, "rc": prc, "error": reason[:160]}
             ds_st["known_epoch"] = pjson.get("epoch")
             ds_st["mounted"] = True
+            if resume_guard_passed:
+                clear_resume_authorization(ds_st)
             ds_st["last_mount_ts"] = now
         else:
             if st_json.get("r2_epoch") is not None:
@@ -1338,12 +1345,19 @@ def main() -> int:
     for ds in datasets:
         ds_id = ds["dataset_id"]
         ds_st = state["datasets"].get(ds_id) or {}
-        if (ds_st.get("resume_accept_epoch") and "resume_epoch" not in ds_st
-                and ds_id not in args.resume_dataset):
+        if (ds_st.get("resume_accept_epoch") and ds_id not in args.resume_dataset
+                and "resume_epoch" not in ds_st):
             outcome, why = reconcile_resume_epoch(args.grailctl, args.config, ds_id, host_id, ds_st, env)
             startup_reconciled = True
             log_event(log_path, {"event": "resume_epoch_reconcile", "dataset": ds_id, "epoch_reconcile": outcome,
                                  "reason": str(why)[:160], "known_epoch": ds_st.get("known_epoch"), "startup": True})
+    if args.mode == "once":
+        # One retry of a reconciliation deferred by a transient status failure.
+        for ds in datasets:
+            ds_st = state["datasets"].get(ds["dataset_id"]) or {}
+            if ds_st.get("resume_accept_epoch") and ds_st.get("resume_reconcile_pending"):
+                reconcile_resume_epoch(args.grailctl, args.config, ds["dataset_id"], host_id, ds_st, env)
+                startup_reconciled = True
     if startup_reconciled:
         save_state(state_path, state)
 

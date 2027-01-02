@@ -241,12 +241,94 @@ class ResumeIdleEpochTests(unittest.TestCase):
     def test_once_mode_resume_dataset_failback_unchanged_source_not_paused(self):
         s = self.sim
         s.idle_after_failback()
-        s.once = True
+        s.daemon_mode = "once"
         s.offline_resume()
         s.at(5000)
         s.run()
         self.assertNotIn("paused_reason", s.ds(), s.ds())
         self.assertEqual(s.ds().get("known_epoch"), 10, s.ds())
+
+
+    def test_transient_promote_failure_keeps_failback_resume_for_retry(self):
+        s = self.sim
+        s.idle_after_failback()
+        st = {"failed": False}
+        orig = s.command
+
+        def command(cmd, env, timeout=120):
+            c = [str(x) for x in cmd]
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "promote" and not st["failed"]:
+                st["failed"] = True
+                s.calls.append(("promote", c))
+                return 5, {"reason": "owner_check_failed"}
+            return orig(cmd, env, timeout)
+        s.command = command
+        s.at(5000, s.live_resume)
+        s.at(6000, lambda: s.write("image.png", "after failback"))
+        s.at(6400)
+        s.at(7000)
+        s.at(8000)
+        s.at(9000)
+        s.at(10000)
+        s.run()
+        self.assertTrue(st["failed"])
+        self.assertNotIn("paused_reason", s.ds(), s.events_list())
+        self.assertGreaterEqual(s.ops().count("promote"), 2, s.ops())
+        self.assertEqual(s.live.get("image.png"), "after failback")
+
+    def test_unreconciled_resume_does_not_bypass_genuine_fence(self):
+        # Resume while the standby owns the dataset: nothing is reconciled.
+        # Later this host owns it again, but the local state is genuinely fenced.
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        s.owner = "standby"
+        s.at(5000, s.live_resume)
+        s.at(5040)
+
+        def back_and_fenced():
+            s.owner = HOST
+            s.r2_epoch = 12
+            s.vol["epoch"] = 12
+            s.save_vol()
+        s.at(5500, back_and_fenced)
+        orig = s.command
+
+        def command(cmd, env, timeout=120):
+            rc, out = orig(cmd, env, timeout)
+            c = [str(x) for x in cmd]
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0 and s.owner == HOST and s.r2_epoch == 12:
+                out = dict(out, fenced=True, mount_state="fenced", fenced_reason="lease_expired")
+            return rc, out
+        s.command = command
+        s.at(6000, lambda: s.write("image.png", "after"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("promote", s.ops())
+        self.assertNotIn("export", s.ops())
+
+    def test_second_offline_resume_reconciles_new_epoch(self):
+        s = self.sim
+        s.idle_after_failback()
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.run()
+        self.assertEqual(s.ds().get("resume_epoch"), 10, s.ds())
+        # Daemon stopped; epoch moved to 12; operator runs offline resume again.
+        s.r2_epoch = 12
+        s.vol["epoch"] = 12
+        s.save_vol()
+        st = json.loads(s.statep.read_text())
+        d = st["datasets"][DS]
+        d["resume_accept_epoch"] = True
+        d.pop("resume_epoch", None)  # what keelstate-sync-daemon.sh resume now does
+        d["failures"] = 0
+        s.statep.write_text(json.dumps(st))
+        s.at(6000)
+        s.at(6040)
+        s.run()
+        self.assertEqual(s.ds().get("known_epoch"), 12, s.ds())
+        self.assertEqual(s.ds().get("resume_epoch"), 12, s.ds())
 
 
 if __name__ == "__main__":
