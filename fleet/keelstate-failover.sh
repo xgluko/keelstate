@@ -231,7 +231,11 @@ added_on_standby, modified_on_standby = [], []
 if ds:
     src_entries = []
     for s in ds.get("sources", []):
-        dr = (s.get("dest_rel") or s.get("dest") or s.get("dest_name") or s.get("name") or os.path.basename(s["path"].rstrip("/"))).strip("/")
+        # An explicit empty dest_rel maps the source to the dataset root.
+        raw_dr = s.get("dest_rel")
+        if raw_dr is None:
+            raw_dr = s.get("dest") or s.get("dest_name") or s.get("name") or os.path.basename(s["path"].rstrip("/"))
+        dr = raw_dr.strip("/")
         src_entries.append((dr, s["path"]))
     for d in ds.get("sqlite_dbs", []):
         dr = (d.get("dest_rel") or "").strip("/")
@@ -243,13 +247,24 @@ if ds:
             fp = os.path.join(root, fn)
             rel = os.path.relpath(fp, cur).replace(os.sep, "/")
             live_p = None
+            root_fallback = None
             for dr, sp in src_entries:
-                if rel == dr:
-                    live_p = sp
-                    break
-                if rel.startswith(dr + "/"):
-                    live_p = os.path.join(sp, rel[len(dr) + 1:])
-                    break
+                if dr:
+                    if rel == dr:
+                        live_p = sp
+                        break
+                    if rel.startswith(dr + "/"):
+                        live_p = os.path.join(sp, rel[len(dr) + 1:])
+                        break
+                else:
+                    cand = os.path.join(sp, rel)
+                    if os.path.exists(cand):
+                        live_p = cand
+                        break
+                    if root_fallback is None:
+                        root_fallback = cand
+            if live_p is None:
+                live_p = root_fallback
             if not live_p or not os.path.exists(live_p):
                 added_on_standby.append(rel)
             elif os.path.isfile(live_p) and sha(fp) != sha(live_p):

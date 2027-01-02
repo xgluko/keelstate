@@ -50,6 +50,9 @@ jobs:
           python3 tests/test_merge_back_symlinks.py
           python3 tests/test_migrate_symlink_replacement.py
 
+      - name: Pull-back and budget reporting regression tests
+        run: python3 tests/test_pullback_budget_reporting.py
+
       - name: Scorecard harness starts (no benchmarks)
         run: |
           python3 -m py_compile bench/*.py

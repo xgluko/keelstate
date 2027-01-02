@@ -23,6 +23,8 @@ The installer verifies the pinned stock ZeroFS 2.3.7 binary against its SHA-256 
 
 Requirements: Linux x86-64, Python 3.11+, `/dev/fuse`, `fusermount3`, and an S3-compatible bucket that supports conditional writes (`If-Match` and `If-None-Match`).
 
+For a Cloudflare R2 bucket, use `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`. If the bucket is in the EU jurisdiction, set `GRAIL_R2_ENDPOINT` (or `r2.endpoint` in the configuration) to `https://<ACCOUNT_ID>.eu.r2.cloudflarestorage.com`.
+
 ```bash
 git clone https://github.com/xgluko/keelstate.git
 cd keelstate
