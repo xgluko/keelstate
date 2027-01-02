@@ -285,7 +285,7 @@ def _recorded_pid_alive(local: Dict[str, Any], role: str) -> bool:
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
             stat = f.read()
-    except ProcessLookupError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     except OSError:
         return True
@@ -313,6 +313,9 @@ def own_ambiguous_promotion(cfg_path: str, ds_id: str, host_id: str, ds_state: D
     """
     try:
         if st.get("mounted") is not False or st.get("r2_owner") != host_id:
+            return False
+        # A fence from the registry status or the server log is independent evidence.
+        if st.get("fenced") and st.get("fenced_epoch_lag_only") is not True:
             return False
         # An operator resume authorizes only the epoch it reconciled; never adopt past it here.
         if ds_state.get("resume_accept_epoch") or ds_state.get("resume_reconcile_pending"):

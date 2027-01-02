@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -62,9 +63,13 @@ class AdoptOwnPromote(ControllerFixture):
     def status(self):
         rec = self.store.get_owner("vol")[0]
         local = json.loads(self.path.read_text())
+        lag = int(rec["epoch"]) > int(local.get("epoch") or 0)
+        recorded = local.get("status") == "fenced" or bool(getattr(self, "log_fenced", False))
+        foreign = rec.get("owner") != "a"
         return {"r2_ok": True, "r2_owner": rec.get("owner"), "r2_epoch": rec.get("epoch"),
                 "r2_promote_id": rec.get("promote_id"), "local_epoch": local.get("epoch"),
-                "mounted": False, "fenced": rec.get("owner") != "a" or int(rec["epoch"]) > int(local.get("epoch") or 0)}
+                "mounted": False, "fenced": foreign or lag or recorded,
+                "fenced_epoch_lag_only": lag and not recorded and not foreign}
 
     def guard(self, ds_state, status=None):
         status = status or self.status()
@@ -162,6 +167,75 @@ class AdoptOwnPromote(ControllerFixture):
 
     def test_status_json_includes_promote_id(self):
         self.assertEqual(self.status()["r2_promote_id"], self.store.get_owner("vol")[0]["promote_id"])
+
+    def test_log_fencing_still_pauses(self):
+        self.ambiguous_promote()
+        self.log_fenced = True
+        st = self.status()
+        self.assertTrue(st["fenced"])
+        self.assertFalse(st["fenced_epoch_lag_only"])
+        safe, reason, _ = self.guard({"known_epoch": self.known}, st)
+        self.assertFalse(safe)
+
+    def test_registry_fenced_status_still_pauses(self):
+        self.ambiguous_promote()
+        local = json.loads(self.path.read_text())
+        local["status"] = "fenced"
+        self.path.write_text(json.dumps(local))
+        safe, reason, _ = self.guard({"known_epoch": self.known})
+        self.assertFalse(safe)
+
+    def test_status_without_fencing_cause_still_pauses(self):
+        self.ambiguous_promote()
+        st = self.status()
+        st.pop("fenced_epoch_lag_only")
+        safe, reason, _ = self.guard({"known_epoch": self.known}, st)
+        self.assertFalse(safe)
+
+    def test_dead_recorded_pid_does_not_block_adoption(self):
+        self.ambiguous_promote()
+        local = json.loads(self.path.read_text())
+        local["srv_pid"] = 2**22 + 12345  # above pid_max on Linux: /proc entry cannot exist
+        local["srv_starttime"] = 1
+        self.path.write_text(json.dumps(local))
+        self.assertFalse(Path(f"/proc/{local['srv_pid']}").exists())
+        safe, reason, _ = self.guard({"known_epoch": self.known})
+        self.assertTrue(safe, reason)
+
+    def test_live_recorded_pid_blocks_adoption(self):
+        self.ambiguous_promote()
+        local = json.loads(self.path.read_text())
+        local["srv_pid"] = os.getpid()
+        self.path.write_text(json.dumps(local))
+        safe, reason, _ = self.guard({"known_epoch": self.known})
+        self.assertFalse(safe)
+
+    def real_status(self):
+        self.cfg.setdefault("budget", dict(class_a_warn=100, class_a_hard_limit=200))
+        self.emit.reset_mock()
+        ctl.cmd_status(ctl.build_parser().parse_args(["status", "--dataset", "vol", "--json"]),
+                       self.cfg, {"pitr_enabled": True})
+        return self.emit.call_args.args[0]
+
+    def test_real_status_reports_promote_id_and_fencing_cause(self):
+        s = self.real_status()
+        self.assertEqual(s["r2_promote_id"], self.store.get_owner("vol")[0]["promote_id"])
+        self.assertFalse(s["fenced"])
+        self.ambiguous_promote()
+        s = self.real_status()
+        self.assertEqual(s["r2_promote_id"], self.store.get_owner("vol")[0]["promote_id"])
+        self.assertTrue(s["fenced"])
+        self.assertTrue(s["fenced_epoch_lag_only"])
+        safe, reason, _ = self.guard({"known_epoch": self.known}, s)
+        self.assertTrue(safe, reason)
+        local = json.loads(self.path.read_text())
+        local["status"] = "fenced"
+        self.path.write_text(json.dumps(local))
+        s = self.real_status()
+        self.assertTrue(s["fenced"])
+        self.assertFalse(s["fenced_epoch_lag_only"])
+        safe, reason, _ = self.guard({"known_epoch": self.known}, s)
+        self.assertFalse(safe)
 
 
 if __name__ == "__main__":
