@@ -8,6 +8,13 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 - `reconcile --autostart` now restarts independent datasets concurrently. Use `--parallel 1` for sequential restarts.
 - The storage format is unchanged from `v0.1.2`. Before upgrading or rolling back, flush and unmount all volumes. `v0.1.2` does not support `reconcile --parallel`, `status --fail-on-remote-error` or `sweep-orphans`; remove these from scripts before rolling back.
 
+### Fixed
+- Fleet sync daemon: a PITR snapshot deferred by the cadence interval is now completed when the interval expires, before idle or hot-cap unmount, and for datasets left unmounted by the previous daemon (approach of the Grail fix 1c1ab32). Deferred completion does not snapshot a destination left partial by a failed or interrupted export and repairs it through the normal export path, respects priority-cadence budget pauses, bounds retries after rc=6 not_mounted, holds retries when the source is empty, keeps pending intent if the registry cannot be read around an export, and resolves the registry directory and list-form datasets like grailctl.
+- PITR snapshots no longer treat a database as a plain file when the SQLite header probe fails (for example EMFILE during parallel detection on FUSE). Resource errors retry detection serially and abort the snapshot if they persist; other read errors abort it. A database detected from its contents in the single-pass path now also excludes its `-wal`/`-shm` sidecars.
+- Parallel PITR compression and chunk decoding fall back to `os.cpu_count()` when `sched_getaffinity` fails.
+- `reconcile --p PATH` again means `--pp-bin PATH`, as before `--parallel` was added.
+- Parallel `reconcile --autostart` re-checks Class A headroom (host and per-volume limits) before admitting each concurrent restart.
+
 ### Added
 - Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history (#35).
 - Documentation for concurrent reconciliation, orphan sweeping, PITR restore and pruning, and a troubleshooting section for their errors.
