@@ -67,6 +67,14 @@ class EpochConflictError(S3EpochError):
     exit_code = 4
 
 
+class _StaleFlushEtag(Exception):
+    """Internal: a flush If-Match lost to a non-fencing owner-record change."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
+
+
 class S3RemoteTimeoutError(S3EpochError):
     exit_code = 5
 
@@ -805,9 +813,40 @@ class EpochStore:
         dataset: str,
         host_id: str,
         epoch: int,
+        initial_owner: Optional[Tuple[Optional[Dict[str, Any]], Optional[str]]] = None,
     ) -> Dict[str, Any]:
-        """Confirm ownership matches (host_id, epoch) and advance generation/flushed_at via If-Match."""
+        """Confirm ownership matches (host_id, epoch) and advance generation/flushed_at via If-Match.
+
+        ``initial_owner`` is an owner record and ETag the caller already read (for example
+        the pre-flush fence check). Reusing it saves one GET. The If-Match PUT then also
+        proves that the owner record did not change since that earlier read. If that PUT
+        loses with 409/412 while the owner is still (host_id, epoch), it falls back to a
+        fresh read-and-PUT, so a benign concurrent update is not reported as fencing.
+        """
+        if initial_owner is not None:
+            cur0, etag0 = initial_owner
+            if (cur0 is not None and etag0 and int(cur0.get("epoch", 0)) == epoch
+                    and cur0.get("owner") == host_id):
+                try:
+                    return self._record_flush_from(dataset, host_id, epoch, cur0, etag0)
+                except _StaleFlushEtag:
+                    pass
         cur, etag = self.get_owner(dataset)
+        try:
+            return self._record_flush_from(dataset, host_id, epoch, cur, etag)
+        except _StaleFlushEtag as e:
+            raise EpochConflictError(
+                f"Writer fenced during flush (HTTP {e.status}) for '{dataset}' at epoch {epoch}"
+            ) from None
+
+    def _record_flush_from(
+        self,
+        dataset: str,
+        host_id: str,
+        epoch: int,
+        cur: Optional[Dict[str, Any]],
+        etag: Optional[str],
+    ) -> Dict[str, Any]:
         if cur is None:
             raise EpochConflictError(f"Dataset '{dataset}' has no owner record in S3")
         cur_epoch = int(cur.get("epoch", 0))
@@ -864,9 +903,18 @@ class EpochStore:
             try:
                 c3, _ = self.get_owner(dataset)
             except S3EpochError:
-                c3 = None
+                # Unknown outcome: the caller re-reads (and surfaces the real error) or
+                # reports fencing, exactly as before.
+                raise _StaleFlushEtag(st) from None
             if c3 is not None and c3.get("flush_id") == fid:
                 return c3
+            try:
+                c3_epoch = int(c3.get("epoch", 0)) if c3 is not None else None
+            except (TypeError, ValueError, OverflowError):
+                c3_epoch = None
+            if c3_epoch is not None and c3_epoch == cur_epoch and c3.get("owner") == host_id:
+                # Same owner and epoch, only the ETag moved: let the caller decide.
+                raise _StaleFlushEtag(st)
             raise EpochConflictError(
                 f"Writer fenced during flush (HTTP {st}) for '{dataset}' at epoch {epoch}"
             )

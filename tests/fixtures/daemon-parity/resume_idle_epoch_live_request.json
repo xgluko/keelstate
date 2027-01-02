@@ -1,0 +1,113 @@
+{
+  "schema": "keelstate.daemon-parity/v1",
+  "name": "resume_idle_epoch_live_request",
+  "summary": "Resume: a live resume request on an idle dataset whose epoch moved on this host reconciles known_epoch without promoting.",
+  "setup": {
+    "preset": "idle_after_same_host_promote",
+    "status_reports_fencing": true
+  },
+  "runs": [
+    [
+      {
+        "t": 5000,
+        "actions": [
+          {
+            "type": "live_resume"
+          }
+        ]
+      },
+      {
+        "t": 5040,
+        "actions": []
+      }
+    ]
+  ],
+  "expect": {
+    "calls": [
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--json": true
+        },
+        "op": "status"
+      }
+    ],
+    "events": [
+      {
+        "event": "start",
+        "mode": "watch"
+      },
+      {
+        "dataset": "test-dataset",
+        "epoch_reconcile": "adopted",
+        "event": "resumed_by_operator",
+        "known_epoch": 10,
+        "reason": "epoch_moved_externally:known=9,r2=10"
+      },
+      {
+        "event": "priority_cadence",
+        "interval_secs": 90,
+        "reason": "no_priority_datasets",
+        "status": "fallback",
+        "tier": null
+      },
+      {
+        "event": "budget_tier",
+        "interval_secs": 300,
+        "tier": "normal",
+        "used_class_a": 0
+      }
+    ],
+    "volume": {
+      "epoch": 10,
+      "flushed_at": "2027-01-02T03:47:54+00:00",
+      "host_id": "test-host",
+      "pitr_head_txg": 2,
+      "pitr_last_snapshot_ts": 1798861775.818559,
+      "status": "unmounted"
+    },
+    "dataset": {
+      "failures": 0,
+      "known_epoch": 10,
+      "last_fp": "<opaque>",
+      "last_sync_ts": 1798861671.818559,
+      "mounted": false,
+      "resume_accept_epoch": true,
+      "resume_epoch": 10,
+      "resume_prev_known": 9
+    },
+    "snapshots": 2,
+    "snapshot_matches_live": true,
+    "last_snapshot": {
+      "initial.txt": "initial",
+      "__db": "db0",
+      "image.png": "synthetic image"
+    },
+    "runs": [
+      {
+        "calls": 1,
+        "volume": {
+          "epoch": 10,
+          "flushed_at": "2027-01-02T03:47:54+00:00",
+          "host_id": "test-host",
+          "pitr_head_txg": 2,
+          "pitr_last_snapshot_ts": 1798861775.818559,
+          "status": "unmounted"
+        },
+        "dataset": {
+          "failures": 0,
+          "known_epoch": 10,
+          "last_fp": "<opaque>",
+          "last_sync_ts": 1798861671.818559,
+          "mounted": false,
+          "resume_accept_epoch": true,
+          "resume_epoch": 10,
+          "resume_prev_known": 9
+        },
+        "snapshots": 2
+      }
+    ]
+  }
+}
