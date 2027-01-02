@@ -342,7 +342,10 @@ def collect_dataset_files(ds: dict, filter_rules: dict) -> tuple[list[tuple[Path
             # Missing source root must not be treated as "everything deleted".
             missing_sources.append(str(src_path))
             continue
-        if src_path.is_file() and not src_path.is_symlink():
+        if src_path.is_symlink():
+            skipped += 1
+            ds.setdefault("_symlink_rels", set()).add(dest_rel.strip("/"))
+        elif src_path.is_file():
             sz = src_path.lstat().st_size
             if not is_agent and (src_path.name.lower() in excl_names or src_path.suffix.lower() in excl_exts or sz > max_file):
                 skipped += 1
@@ -352,10 +355,21 @@ def collect_dataset_files(ds: dict, filter_rules: dict) -> tuple[list[tuple[Path
             for root, dirs, files in os.walk(src_path, followlinks=False):
                 if not is_agent:
                     dirs[:] = [d for d in dirs if d not in excl_dirs and not d.startswith((".venv", "venv"))]
+                for dn in dirs:
+                    dp = Path(root) / dn
+                    if dp.is_symlink():
+                        # os.walk does not descend into symlinked directories.
+                        ds.setdefault("_symlink_rels", set()).add(
+                            os.path.join(dest_rel, os.path.relpath(dp, src_path)).replace(os.sep, "/"))
                 for fn in files:
                     fp = Path(root) / fn
                     if fp.is_symlink() or not fp.is_file():
                         skipped += 1
+                        if fp.is_symlink():
+                            # Remember skipped symlinks: a regular file replaced by a symlink
+                            # must not be treated as deleted from the source (see export).
+                            ds.setdefault("_symlink_rels", set()).add(
+                                os.path.join(dest_rel, os.path.relpath(fp, src_path)).replace(os.sep, "/"))
                         continue
                     try:
                         sz = fp.lstat().st_size
@@ -687,7 +701,15 @@ def cmd_export(
             tot_bytes += st.st_size
 
         # Remove files deleted from source (saving them into delta rollback)
+        symlink_rels = {r.replace(os.sep, "/") for r in ds.pop("_symlink_rels", set())}
         for old_rel in set(prev_files_map.keys()) - desired_rels:
+            old_norm = old_rel.replace(os.sep, "/")
+            parts = old_norm.split("/")
+            if old_norm in symlink_rels or any("/".join(parts[:i]) in symlink_rels for i in range(1, len(parts))):
+                # Source entry still exists but is now a symlink, which is never replicated.
+                # Keep the last replicated regular-file copy instead of deleting it.
+                new_receipt_files.append(prev_files_map[old_rel])
+                continue
             old_p = current_dir / old_rel
             if old_p.exists():
                 _reset_rollback()

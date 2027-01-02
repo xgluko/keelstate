@@ -74,6 +74,8 @@ dataset with `--expect-epoch 0`, and verify local ownership and mount health
 before publishing the manifest. Each new dataset is unmounted after its seed so that batches larger than the mount limit can finish. Add `--seed-new` to copy data before publication. A failed seed
 or promotion leaves the live manifest unchanged. Fix the reported issue and
 rerun with the same options to resume from the adjacent `.pending.json` file.
+The journal records each dataset's owner and epoch. A retry stops if either changed,
+and remounts only with the recorded epoch (`promote --expect-epoch`).
 Backups go in a `backups` directory beside each file unless you set `--backup-dir`.
 
 For a custom manifest, pass `--config` and, if roster sync should manage the

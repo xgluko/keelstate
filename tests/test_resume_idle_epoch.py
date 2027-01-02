@@ -419,5 +419,154 @@ class ResumeIdleEpochTests(unittest.TestCase):
         self.assertIn("paused_reason", s.ds(), s.ds())
 
 
+    # known_epoch absent before the resume: the failback comparison used to be skipped,
+    # and a legitimate unmounted failback paused with local_mount_fenced.
+    def drop_known(self, s):
+        st = json.loads(s.statep.read_text())
+        st["datasets"].setdefault(DS, {}).pop("known_epoch", None)
+        s.statep.write_text(json.dumps(st))
+
+    def test_failback_resume_without_known_epoch_is_accepted(self):
+        s = self.sim
+        s.idle_after_failback()
+        self.drop_known(s)
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "after failback"))
+        s.at(6400)
+        s.at(7000)
+        s.at(7600)
+        s.run()
+        self.assertNotIn("paused_reason", s.ds(), s.events_list())
+        self.assertIn("promote", s.ops())
+        self.assertGreaterEqual(s.ds().get("known_epoch"), 10)
+
+    def test_failback_offline_resume_without_known_epoch_is_accepted(self):
+        s = self.sim
+        s.idle_after_failback()
+        self.drop_known(s)
+        s.offline_resume()
+        s.at(5000)
+        s.at(6000, lambda: s.write("image.png", "after failback"))
+        s.at(6400)
+        s.at(7000)
+        s.at(7600)
+        s.run()
+        self.assertNotIn("paused_reason", s.ds(), s.events_list())
+        self.assertIn("promote", s.ops())
+
+    def test_failback_without_known_epoch_and_without_resume_still_pauses(self):
+        s = self.sim
+        s.idle_after_failback()
+        self.drop_known(s)
+        s.at(5000)
+        s.at(6000, lambda: s.write("image.png", "after failback"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("promote", s.ops())
+        self.assertNotIn("export", s.ops())
+        self.assertIn("paused_reason", s.ds(), s.ds())
+
+    def test_resume_without_known_epoch_still_pauses_on_later_epoch_move(self):
+        s = self.sim
+        s.idle_after_failback()
+        self.drop_known(s)
+        s.at(5000, s.live_resume)
+        s.at(5040)
+
+        def moved():
+            s.r2_epoch = 12
+            s.vol["epoch"] = 12
+            s.save_vol()
+        s.at(5500, moved)
+        s.at(6000, lambda: s.write("image.png", "y"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("promote", s.ops())
+        self.assertNotIn("export", s.ops())
+        self.assertIn("paused_reason", s.ds(), s.ds())
+
+    def test_resume_without_known_epoch_does_not_adopt_foreign_owner(self):
+        s = self.sim
+        s.idle_after_failback()
+        self.drop_known(s)
+        s.owner = "other-host"
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "y"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("promote", s.ops())
+        self.assertNotIn("export", s.ops())
+        self.assertTrue(str(s.ds().get("paused_reason", "")).startswith("standby_took_over"), s.ds())
+
+    def test_resume_without_known_epoch_pauses_when_foreign_owner_arrives_later(self):
+        s = self.sim
+        s.idle_after_failback()
+        self.drop_known(s)
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(5500, lambda: setattr(s, "owner", "other-host"))
+        s.at(6000, lambda: s.write("image.png", "y"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("promote", s.ops())
+        self.assertNotIn("export", s.ops())
+        self.assertIn("paused_reason", s.ds(), s.ds())
+
+    def test_unmounted_genuine_fence_without_known_epoch_is_not_accepted(self):
+        # local epoch 10 == remote epoch 10, explicit lease_expired fence.
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        self.drop_known(s)
+        orig = s.command
+
+        def command(cmd, env, timeout=120):
+            rc, out = orig(cmd, env, timeout)
+            c = [str(x) for x in cmd]
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0:
+                out = dict(out, fenced=True, fenced_reason="lease_expired")
+            return rc, out
+        s.command = command
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "x"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("promote", s.ops())
+        self.assertNotIn("export", s.ops())
+        self.assertIn("paused_reason", s.ds(), s.ds())
+
+    def test_mounted_fenced_writer_without_known_epoch_is_not_exported_after_resume(self):
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        s.vol.update(status="mounted", epoch=9)
+        s.save_vol()
+        self.drop_known(s)
+        orig = s.command
+
+        def command(cmd, env, timeout=120):
+            rc, out = orig(cmd, env, timeout)
+            c = [str(x) for x in cmd]
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0:
+                out = dict(out, mounted=True, fenced=True, mount_state="fenced", fenced_reason="lease_expired")
+            return rc, out
+        s.command = command
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "x"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("export", s.ops())
+        self.assertNotIn("promote", s.ops())
+        self.assertIn("paused_reason", s.ds(), s.ds())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
