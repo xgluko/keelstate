@@ -52,13 +52,46 @@ fi
 DAEMON+=(--target-root "$TARGET_ROOT")
 
 mkdir -p "$STATE_DIR"
-running() { [[ -f "$1" ]] && kill -0 "$(cat "$1")" 2>/dev/null; }
-daemon_pids() { pgrep -f "$WATCH.*--mode watch" || true; }
+# A pid file can outlive its process; later the same pid may belong to an unrelated
+# process. Only trust a pid whose command line is ours (never kill by pid alone).
+proc_args() { [[ -r "/proc/$1/cmdline" ]] && tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null; }
+supervisor_running() {
+  local pid self a prev=""
+  [[ -f "$SUPF" ]] || return 1
+  pid=$(cat "$SUPF" 2>/dev/null); [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  proc_args "$pid" | grep -qxF supervise || return 1
+  self=$(readlink -f "$0")
+  while IFS= read -r a; do
+    if [[ "$prev" == *bash || "$prev" == *"/sh" || "$prev" == sh ]] && [[ -n "$a" ]] && [[ "$(readlink -f "$a" 2>/dev/null)" == "$self" ]]; then
+      return 0
+    fi
+    prev="$a"
+  done < <(proc_args "$pid")
+  return 1
+}
+daemon_pids() {
+  # pgrep -f is a regex over the whole command line, so an editor or `tail -f` naming the
+  # script also matched and was treated (and killed by stop) as the daemon. Check argv.
+  local p args prev a is_py is_watch is_mode
+  for p in $(pgrep -f -- "--mode watch" 2>/dev/null); do
+    args=$(proc_args "$p") || continue
+    prev=""; is_py=0; is_watch=0; is_mode=0
+    while IFS= read -r a; do
+      [[ "$a" == python* || "$a" == */python* ]] && is_py=1
+      [[ "$a" == "$WATCH" ]] && is_watch=1
+      [[ "$prev" == --mode && "$a" == watch ]] && is_mode=1
+      prev="$a"
+    done <<< "$args"
+    if (( is_py && is_watch && is_mode )); then echo "$p"; fi
+  done
+  return 0
+}
 
 do_start() {
   exec 8>"$START_LOCK"
   flock -x 8
-  if [[ -n "$(daemon_pids)" ]] && running "$SUPF"; then
+  if [[ -n "$(daemon_pids)" ]] && supervisor_running; then
     echo "already running: supervisor=$(cat "$SUPF") daemon=$(daemon_pids | tr '\n' ' ')"
     return 0
   fi
@@ -67,13 +100,13 @@ do_start() {
     echo "FAIL: keelstate CLI ($CTL), config ($CONFIG) or manifest ($MANIFEST) missing" >&2
     return 1
   fi
-  if [[ -n "$(daemon_pids)" ]] && ! running "$SUPF"; then
+  if [[ -n "$(daemon_pids)" ]] && ! supervisor_running; then
     echo "already running (unsupervised): daemon=$(daemon_pids | tr '\n' ' ')"
     return 0
   fi
   setsid -f nohup "$0" supervise >>"$LOG" 2>&1 </dev/null 8>&-
   sleep 2
-  if [[ -n "$(daemon_pids)" ]] && running "$SUPF"; then
+  if [[ -n "$(daemon_pids)" ]] && supervisor_running; then
     echo "started: supervisor=$(cat "$SUPF") daemon=$(daemon_pids | tr '\n' ' ')"
     return 0
   fi
@@ -98,7 +131,7 @@ case "${1:-status}" in
     done
     ;;
   stop)
-    if running "$SUPF"; then kill -TERM "$(cat "$SUPF")" 2>/dev/null || true; fi
+    if supervisor_running; then kill -TERM "$(cat "$SUPF")" 2>/dev/null || true; fi
     for p in $(daemon_pids); do kill -TERM "$p" 2>/dev/null || true; done
     sleep 2
     rm -f "$SUPF"
@@ -155,9 +188,9 @@ else:
 PY
     ;;
   status)
-    if running "$SUPF"; then echo "supervisor=$(cat "$SUPF")"; else echo "supervisor=none"; fi
+    if supervisor_running; then echo "supervisor=$(cat "$SUPF")"; else echo "supervisor=none"; fi
     echo "daemon_pids=$(daemon_pids | tr '\n' ' ')"
-    if [[ -n "$(daemon_pids)" ]] && running "$SUPF"; then exit 0; else exit 1; fi
+    if [[ -n "$(daemon_pids)" ]] && supervisor_running; then exit 0; else exit 1; fi
     ;;
   *) echo "usage: $0 start|stop|restart|ensure-running|resume <ds>|status|supervise" >&2; exit 2 ;;
 esac

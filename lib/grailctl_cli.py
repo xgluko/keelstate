@@ -4945,7 +4945,13 @@ def _pp_item_exists(pp_bin: str, vault: str, title: str) -> bool:
     env.setdefault("GROK_BOT_NAME", "Keelstate")
     r = subprocess.run([pp_bin, "find", "--vault", vault, title], env=env, capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
-        return False
+        # A successful lookup with no match exits 0 with no output. A failed lookup
+        # must not be treated as absence, or provisioning would create another item.
+        raise GrailError(
+            f"pp find failed (rc={r.returncode}); refusing to provision a password without a successful lookup",
+            exit_code=3,
+            reason="pp_lookup_failed",
+        )
     for line in r.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) >= 3 and parts[0] == vault and parts[2] == title:

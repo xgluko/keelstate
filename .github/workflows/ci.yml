@@ -133,6 +133,9 @@ jobs:
           python3 tests/test_audit013_fixes.py
           python3 tests/test_cli_startup_launcher.py
           python3 tests/test_deferred_pitr_daemon.py
+          python3 tests/test_sync_daemon_pid_identity.py
+          python3 tests/test_fleet_ops_failures.py
+          python3 tests/test_provision_password_lookup.py
           python3 tests/test_promote_transient_marker.py
           python3 tests/test_ambiguous_promote_readback.py
           python3 tests/test_daemon_adopt_own_promote.py

@@ -21,3 +21,13 @@ if [[ -z "${KEELSTATE_CTL:-}" ]]; then
     KEELSTATE_CTL="$KEELSTATE_ROOT/bin/keelstate"
   fi
 fi
+
+# Expand a leading ~/ so a quoted "~/..." override resolves like keelstate_paths.py does.
+for _ks_var in KEELSTATE_CONFIG_DIR KEELSTATE_STATE_DIR KEELSTATE_CONFIG KEELSTATE_MANIFEST KEELSTATE_IMPORT_DIR; do
+  _ks_value="${!_ks_var}"
+  case "$_ks_value" in
+    "~") printf -v "$_ks_var" '%s' "$HOME" ;;
+    "~/"*) printf -v "$_ks_var" '%s/%s' "$HOME" "${_ks_value#??}" ;;
+  esac
+done
+unset _ks_var _ks_value
