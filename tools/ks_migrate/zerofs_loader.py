@@ -112,9 +112,8 @@ class _DieWithParentPopen(_REAL_POPEN):  # type: ignore[misc,valid-type]
     """Popen that arms PR_SET_PDEATHSIG in ZeroFS children started by zfs-migrate."""
 
     def __init__(self, args: Any, *a: Any, **kw: Any) -> None:
-        argv = args if isinstance(args, (list, tuple)) else [args]
-        prog = os.path.basename(os.fsdecode(argv[0])) if argv else ""
-        if prog.startswith("zerofs") and kw.get("preexec_fn") is None and sys.platform.startswith("linux"):
+        # Every child started while a migration ZeroFS operation runs (the binary may have any name).
+        if kw.get("preexec_fn") is None and sys.platform.startswith("linux"):
             kw["preexec_fn"] = _pdeathsig_preexec(os.getpid())
         super().__init__(args, *a, **kw)
 
