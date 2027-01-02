@@ -53,7 +53,7 @@ class BackendOpError(BackendError):
 
 
 # ---------------------------------------------------------------------------
-# Versioned KDF (memory-hard scrypt for passwords, HKDF-SHA256 for 32B+ raw keys)
+# Versioned KDF (memory-hard scrypt for low-entropy inputs, HKDF-SHA256 for 32B+ raw keys)
 # ---------------------------------------------------------------------------
 
 ZFS_SCRYPT_SALT_PREFIX = b"keelstate-zfs-scrypt-v1:"
@@ -77,7 +77,7 @@ def derive_zfs_raw_key(
     """Derive a 32-byte raw AES-256-GCM key for OpenZFS.
 
     - kdf="scrypt-v1" (default): memory-hard RFC 7914 scrypt (N=32768, r=8, p=1),
-      safe for user passwords and passphrases.
+      memory-hard derivation suitable for low-entropy inputs.
     - kdf="hkdf-v1": RFC 5869 HKDF-SHA256, strictly requires >= 32 bytes of
       high-entropy raw key material (rejects shorter secrets).
     """
@@ -98,11 +98,15 @@ def derive_zfs_raw_key(
     if kdf == "hkdf-v1":
         if len(key_material) < 32:
             raise BackendAuthError(
-                "hkdf-v1 requires >= 32 bytes of high-entropy key material; use scrypt-v1 for passwords"
+                "hkdf-v1 requires >= 32 bytes of high-entropy key material; use scrypt-v1 for low-entropy inputs"
             )
         salt = ZFS_HKDF_SALT_PREFIX + dataset_id.encode("utf-8")
-        prk = hmac.new(salt, bytes(key_material), hashlib.sha256).digest()
-        return hmac.new(prk, ZFS_HKDF_INFO + b"\x01", hashlib.sha256).digest()[:32]
+        try:
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        except ImportError as e:
+            raise BackendConfigError("hkdf-v1 requires the 'cryptography' package") from e
+        return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=ZFS_HKDF_INFO).derive(bytes(key_material))
     raise BackendConfigError(f"Unsupported ZFS KDF: {kdf!r} (expected 'scrypt-v1' or 'hkdf-v1')")
 
 
