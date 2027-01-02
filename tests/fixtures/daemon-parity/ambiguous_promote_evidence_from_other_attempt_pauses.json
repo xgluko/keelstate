@@ -1,0 +1,204 @@
+{
+  "schema": "keelstate.daemon-parity/v1",
+  "name": "ambiguous_promote_evidence_from_other_attempt_pauses",
+  "summary": "Ambiguous promote with evidence: the handover names a different promote_id than owner.json (another attempt on this host moved the epoch); the daemon pauses.",
+  "setup": {
+    "preset": "legacy_unmounted",
+    "promote_evidence": true
+  },
+  "faults": [
+    {
+      "id": "amb",
+      "op": "promote",
+      "rc": 5,
+      "out": {
+        "ok": false,
+        "exit_code": 5,
+        "reason": "epoch_promote_failed",
+        "error": "S3 network/timeout error on PUT /bucket/owner.json: timed out"
+      },
+      "count": 1,
+      "commit": true,
+      "evidence": "other_attempt"
+    }
+  ],
+  "runs": [
+    [
+      {
+        "t": 5000,
+        "actions": [
+          {
+            "type": "fault",
+            "id": "amb",
+            "on": true
+          }
+        ]
+      },
+      {
+        "t": 5601,
+        "actions": []
+      },
+      {
+        "t": 7601,
+        "actions": []
+      },
+      {
+        "t": 9601,
+        "actions": []
+      }
+    ]
+  ],
+  "expect": {
+    "calls": [
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--json": true
+        },
+        "op": "status"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--expect-epoch": "9",
+          "--json": true,
+          "--profile": "mirror",
+          "--reuse-if-owner": true
+        },
+        "op": "promote"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--json": true
+        },
+        "op": "status"
+      }
+    ],
+    "events": [
+      {
+        "event": "start",
+        "mode": "watch"
+      },
+      {
+        "event": "priority_cadence",
+        "interval_secs": 90,
+        "reason": "no_priority_datasets",
+        "status": "fallback",
+        "tier": null
+      },
+      {
+        "event": "budget_tier",
+        "interval_secs": 300,
+        "tier": "normal",
+        "used_class_a": 0
+      },
+      {
+        "dataset": "test-dataset",
+        "event": "promote_transient_retry",
+        "rc": 5,
+        "reason": "epoch_promote_failed"
+      },
+      {
+        "dataset": "test-dataset",
+        "event": "pitr_deferred_retry",
+        "rc": null,
+        "reason": "promote_transient_retry",
+        "retry_in_s": 60
+      },
+      {
+        "dataset": "test-dataset",
+        "event": "pitr_deferred_retry",
+        "rc": null,
+        "reason": "paused_epoch_guard",
+        "retry_in_s": 120
+      }
+    ],
+    "volume": {
+      "epoch": 9,
+      "flushed_at": "2027-01-02T03:47:54+00:00",
+      "host_id": "test-host",
+      "pitr_head_txg": 1,
+      "pitr_last_snapshot_ts": 1798861375.818559,
+      "s3_bucket": "bucket",
+      "s3_endpoint": "https://s3.example.test",
+      "s3_prefix": "base",
+      "status": "unmounted"
+    },
+    "dataset": {
+      "failures": 1,
+      "known_epoch": 9,
+      "last_attempt_ts": 1798866375.818559,
+      "last_fp": "<opaque>",
+      "last_sync_ts": 1798861671.818559,
+      "mounted": false,
+      "next_retry_ts": 1798866435.818559,
+      "paused_at": 1798866976,
+      "paused_reason": "epoch_moved_externally:known=9,r2=10",
+      "pitr_failures": 2,
+      "pitr_pending": {
+        "since": 1798861674.0,
+        "snapshot_before": 1798861375.818559
+      },
+      "pitr_retry_ts": 1798867096.818559
+    },
+    "snapshots": 1,
+    "snapshot_matches_live": false,
+    "last_snapshot": {
+      "initial.txt": "initial",
+      "__db": "db0"
+    },
+    "promote_handover": {
+      "host_id": "test-host",
+      "promote_id": "promote-0001",
+      "target_epoch": 10,
+      "backend": {
+        "s3_endpoint": "https://s3.example.test",
+        "s3_bucket": "bucket",
+        "s3_prefix": "base"
+      },
+      "local_epoch": 9
+    },
+    "remote_promote_id": "promote-0002",
+    "runs": [
+      {
+        "calls": 3,
+        "volume": {
+          "epoch": 9,
+          "flushed_at": "2027-01-02T03:47:54+00:00",
+          "host_id": "test-host",
+          "pitr_head_txg": 1,
+          "pitr_last_snapshot_ts": 1798861375.818559,
+          "s3_bucket": "bucket",
+          "s3_endpoint": "https://s3.example.test",
+          "s3_prefix": "base",
+          "status": "unmounted"
+        },
+        "dataset": {
+          "failures": 1,
+          "known_epoch": 9,
+          "last_attempt_ts": 1798866375.818559,
+          "last_fp": "<opaque>",
+          "last_sync_ts": 1798861671.818559,
+          "mounted": false,
+          "next_retry_ts": 1798866435.818559,
+          "paused_at": 1798866976,
+          "paused_reason": "epoch_moved_externally:known=9,r2=10",
+          "pitr_failures": 2,
+          "pitr_pending": {
+            "since": 1798861674.0,
+            "snapshot_before": 1798861375.818559
+          },
+          "pitr_retry_ts": 1798867096.818559
+        },
+        "snapshots": 1
+      }
+    ]
+  }
+}

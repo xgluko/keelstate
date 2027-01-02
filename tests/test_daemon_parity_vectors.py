@@ -115,6 +115,16 @@ SCENARIOS = [
      "setup": {"preset": "legacy_unmounted"},
      "faults": [{"id": "amb", "op": "promote", "rc": 5, "out": CAS_TIMEOUT, "count": 1, "commit": True}],
      "runs": [run((5000, {"type": "fault", "id": "amb", "on": True}), (5601,), (7601,), (9601,))]},
+    {"name": "ambiguous_promote_own_committed_with_evidence_adopted",
+     "summary": "Ambiguous promote: this host's promote commits owner.json but reports a CAS timeout; promote_handover.json proves the commit, so the daemon adopts the new epoch instead of pausing.",
+     "setup": {"preset": "legacy_unmounted", "promote_evidence": True},
+     "faults": [{"id": "amb", "op": "promote", "rc": 5, "out": CAS_TIMEOUT, "count": 1, "commit": True, "evidence": True}],
+     "runs": [run((5000, {"type": "fault", "id": "amb", "on": True}), (5601,), (7601,), (9601,))]},
+    {"name": "ambiguous_promote_evidence_from_other_attempt_pauses",
+     "summary": "Ambiguous promote with evidence: the handover names a different promote_id than owner.json (another attempt on this host moved the epoch); the daemon pauses.",
+     "setup": {"preset": "legacy_unmounted", "promote_evidence": True},
+     "faults": [{"id": "amb", "op": "promote", "rc": 5, "out": CAS_TIMEOUT, "count": 1, "commit": True, "evidence": "other_attempt"}],
+     "runs": [run((5000, {"type": "fault", "id": "amb", "on": True}), (5601,), (7601,), (9601,))]},
     {"name": "resume_idle_epoch_live_request",
      "summary": "Resume: a live resume request on an idle dataset whose epoch moved on this host reconciles known_epoch without promoting.",
      "setup": {"preset": "idle_after_same_host_promote", "status_reports_fencing": True},
@@ -199,6 +209,56 @@ def replay(vec, daemon=None):
             s.budget = setup["budget"]
 
         faults = {f["id"]: dict(f, on=False, used=0) for f in vec.get("faults", [])}
+        # setup.promote_evidence models grailctl promote's durable attempt record:
+        # promote_handover.json next to the registry state, promote_id in owner.json,
+        # and status reporting r2_promote_id and the cause of fencing.
+        evidence = setup.get("promote_evidence", False)
+        ws = s.vp.parent
+        handover = ws / "promote_handover.json"
+        backend = {"s3_endpoint": "https://s3.example.test", "s3_bucket": "bucket", "s3_prefix": "base"}
+        if evidence:
+            c = json.loads(s.config.read_text())
+            c.update(s3_endpoint=backend["s3_endpoint"], bucket=backend["s3_bucket"], prefix=backend["s3_prefix"])
+            s.config.write_text(json.dumps(c))
+            s.vol.update(backend)
+            s.save_vol()
+        ids = {"n": 0, "remote": "promote-initial"}
+
+        def new_id():
+            ids["n"] += 1
+            return f"promote-{ids['n']:04d}"
+
+        def record_attempt(pid):
+            handover.write_text(json.dumps({"host_id": HOST, "promote_id": pid,
+                                            "target_epoch": s.r2_epoch + 1, "backend": backend,
+                                            "local_epoch": s.vol.get("epoch")}))
+
+        base_command = s.command
+
+        def evidence_command(cmd, env, timeout=120):
+            c = [str(x) for x in cmd]
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "promote":
+                pid = new_id()
+                record_attempt(pid)
+                rc, out = base_command(cmd, env, timeout)
+                if rc == 0:
+                    ids["remote"] = pid
+                return rc, out
+            rc, out = base_command(cmd, env, timeout)
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "unmount" and rc == 0:
+                # Real grailctl unmount removes the attempt record.
+                handover.unlink(missing_ok=True)
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0:
+                local = s.vol.get("epoch")
+                lag = local is not None and int(s.r2_epoch) > int(local)
+                recorded = s.vol.get("status") == "fenced"
+                foreign = bool(s.owner) and s.owner != HOST
+                out = dict(out, r2_promote_id=ids["remote"], local_epoch=local,
+                           fenced=bool(foreign or lag or recorded),
+                           fenced_epoch_lag_only=bool(lag and not recorded and not foreign))
+            return rc, out
+        if evidence:
+            s.command = evidence_command
         fencing_status = setup.get("status_reports_fencing", False)
         orig = s.command
 
@@ -210,6 +270,10 @@ def replay(vec, daemon=None):
                     f["used"] += 1
                     s.calls.append((op, c))
                     if f.get("commit"):
+                        if f.get("evidence") and evidence:
+                            pid = new_id()
+                            record_attempt(pid)
+                            ids["remote"] = pid if f["evidence"] is True else new_id()
                         s.r2_epoch += 1
                     return f["rc"], copy.deepcopy(f["out"])
             rc, out = orig(cmd, env, timeout)
@@ -269,6 +333,8 @@ def replay(vec, daemon=None):
             "snapshots": len(s.snapshots),
             "snapshot_matches_live": s.snapshot == s.live,
             "last_snapshot": s.snapshot,
+            **({"promote_handover": json.loads(handover.read_text()) if handover.exists() else None,
+                "remote_promote_id": ids["remote"]} if evidence else {}),
             "runs": checkpoints,
         }
     finally:
@@ -302,12 +368,14 @@ class DaemonParityVectors(unittest.TestCase):
 
     def test_python_daemon_reproduces_vectors(self):
         vectors = load_vectors()
-        self.assertGreaterEqual(len(vectors), 18)
+        self.assertGreaterEqual(len(vectors), 20)
         for v in vectors:
             with self.subTest(v["name"]):
                 got = replay(v)
                 for key in ("calls", "volume", "dataset", "events", "snapshots", "snapshot_matches_live",
-                            "last_snapshot", "runs"):
+                            "last_snapshot", "runs", "promote_handover", "remote_promote_id"):
+                    if key in ("promote_handover", "remote_promote_id") and key not in v["expect"]:
+                        continue
                     self.assertEqual(got[key], v["expect"][key], f"{v['name']}: {key} differs")
 
 
