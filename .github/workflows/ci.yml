@@ -140,6 +140,7 @@ jobs:
         run: |
           python3 tests/test_zfs_backend_unit.py
           python3 tests/test_zfs_lease_unit.py
+          python3 tests/test_fencing_lease_property.py
           python3 tests/test_zfs_round6_unit.py
           python3 tests/test_zfs_round7_model.py
           python3 tests/test_zfs_round8_unit.py
