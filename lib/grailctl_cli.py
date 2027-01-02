@@ -72,6 +72,26 @@ def _pitr_available() -> bool:
 DEFAULT_R2_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".config", "grail", "r2-config.json")
 
 
+def _transient_storage_cause(exc: BaseException) -> bool:
+    """True when exc or one of its causes is a transient S3/network failure.
+
+    Uses exception types and the structured ``transient_storage`` attribute set
+    where PITR raises HTTP failures, never the message text.
+    """
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, s3_epoch.S3RemoteTimeoutError) or getattr(cur, "transient_storage", False) is True:
+            return True
+        cur = cur.__cause__ or (None if cur.__suppress_context__ else cur.__context__)
+    return False
+
+
+def _transient_extra(exc: BaseException) -> Optional[Dict[str, Any]]:
+    return {"transient": True} if _transient_storage_cause(exc) else None
+
+
 class GrailError(Exception):
     def __init__(self, message: str, exit_code: int = 6, reason: Optional[str] = None, extra: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(message)
@@ -1246,7 +1266,7 @@ def _mount_internal(
         if os.path.exists(cfg_path):
             try: os.unlink(cfg_path)
             except OSError: pass
-        raise GrailError(str(e), exit_code=6, reason="mount_failed") from e
+        raise GrailError(str(e), exit_code=6, reason="mount_failed", extra=_transient_extra(e)) from e
 
     started = {
         "srv_pid": srv_pid, "srv_starttime": lib.read_proc_starttime(srv_pid),
@@ -1927,6 +1947,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                     f"PITR ring fence failed before ownership change for {dataset_id}: {exc}; ownership was not changed",
                     exit_code=6,
                     reason="pitr_ring_fence_failed",
+                    extra=_transient_extra(exc),
                 ) from exc
 
         if repair is not None and (not pitr_ring_fenced or fenced_ring_epoch != repair["ring_owner_epoch"]):
@@ -1961,7 +1982,9 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 )
             except s3_epoch.S3EpochError as e:
                 # Ring stays fenced at target_epoch (never downgraded); retry promote finishes owner.json idempotently.
-                raise GrailError(str(e), exit_code=e.exit_code, reason="epoch_promote_failed") from e
+                raise GrailError(
+                    str(e), exit_code=e.exit_code, reason="epoch_promote_failed", extra=_transient_extra(e),
+                ) from e
 
             if pitr_enabled_ds and not _has_pitr_marker(cfg, dataset_id):
                 marker_path = os.path.join(os.path.dirname(spath), "pitr-enabled.json")
@@ -2104,6 +2127,7 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                     f"PITR ring fence failed before ZeroFS spawn for {dataset_id}: {exc}; not mounting, retry promote or fence before use",
                     exit_code=6,
                     reason="pitr_ring_fence_failed",
+                    extra=_transient_extra(exc),
                 ) from exc
 
         try:

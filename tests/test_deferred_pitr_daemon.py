@@ -1088,6 +1088,105 @@ class ReviewFindingTests(unittest.TestCase):
         self.assertTrue(str(s.ds().get("paused_reason")).startswith("epoch_moved_during_promote"), s.ds())
         self.assertEqual(s.ops().count("promote"), 1, s.ops())
 
+    def event_names(self, s):
+        if not s.events.exists():
+            return []
+        return [json.loads(l).get("event") for l in s.events.read_text().splitlines() if l.strip()]
+
+    def sequence_setup(self, s, kinds):
+        """Backlog whose cold promote fails with the given kinds, one per attempt."""
+        s.legacy_unmounted()
+        orig = s.command
+        seq = list(kinds)
+        payloads = {
+            "dead": (1, {"ok": False, "error": "promote failed"}),
+            "cas_timeout": (5, {"ok": False, "reason": "epoch_promote_failed", "exit_code": 5,
+                                "transient": True,
+                                "error": "S3 network/timeout error on PUT /bucket/owner.json: timed out"}),
+            "ring_outage": (6, {"ok": False, "reason": "pitr_ring_fence_failed", "exit_code": 6,
+                                "transient": True,
+                                "error": "PITR ring fence failed before ownership change: S3 network/timeout error"}),
+        }
+
+        def command(cmd, env, timeout=120):
+            c = [str(x) for x in cmd]
+            if seq and c[0] == "fake-grailctl" and c[1] == "promote":
+                rc, payload = payloads[seq.pop(0)]
+                s.calls.append(("promote", c))
+                return rc, dict(payload)
+            return orig(cmd, env, timeout)
+        s.command = command
+        for k in range(30):
+            s.at(5601 + 2000 * k)
+        return seq
+
+    def test_backlog_mixed_counted_and_transient_failures_pause_on_fifth_counted(self):
+        s = self.sim
+        # Four counted failures, three transient storage failures, then counted failures.
+        seq = self.sequence_setup(s, ["dead"] * 4 + ["cas_timeout", "ring_outage", "cas_timeout"] + ["dead"] * 5)
+        # Stop right after the transient failures: the counter must still be 4.
+        s.actions = s.actions[:7]
+        s.run()
+        self.assertEqual(s.ds().get("pitr_rc6_retries"), 4, s.ds())
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        # Continue: the fifth counted failure pauses the dataset.
+        for k in range(30):
+            s.at(30000 + 2000 * k)
+        s.run()
+        self.assertEqual(s.ds().get("paused_reason"), "not_mounted_rc6_retry_exhausted", s.ds())
+        self.assertEqual(s.ops().count("promote"), 8, s.ops())
+        self.assertEqual(len(seq), 4, seq)
+
+    def test_backlog_transient_storage_promote_logs_transient_retry(self):
+        s = self.sim
+        self.cas_timeout_setup(s, recover_after=3)
+        s.run()
+        names = self.event_names(s)
+        self.assertEqual(names.count("promote_transient_retry"), 3, names)
+        self.assertNotIn("promote_failed", names)
+
+    def test_backlog_ring_fence_storage_outage_is_not_counted_and_recovers(self):
+        s = self.sim
+        seq = self.sequence_setup(s, ["ring_outage"] * 12)
+        s.run()
+        self.assertEqual(seq, [], seq)
+        self.assertFalse(s.ds().get("pitr_rc6_retries"), s.ds())
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        self.assertEqual(s.snapshot, s.live)
+        self.assertNotIn("pitr_pending", s.ds())
+
+    def test_backlog_ring_fence_failure_without_marker_is_still_bounded(self):
+        s = self.sim
+        self.promote_failure_setup(s, 6, {"ok": False, "reason": "pitr_ring_fence_failed", "exit_code": 6,
+                                          "error": "PITR ring fence refused: ring belongs to another active handover"})
+        s.run()
+        self.assertEqual(s.ds().get("paused_reason"), "not_mounted_rc6_retry_exhausted", s.ds())
+        self.assertEqual(s.ops().count("promote"), 5, s.ops())
+
+    def test_backlog_mount_storage_outage_marker_is_not_counted(self):
+        s = self.sim
+        self.promote_failure_setup(s, 6, {"ok": False, "reason": "mount_failed", "exit_code": 6,
+                                          "transient": True, "error": "mount failed"})
+        s.run()
+        self.assertFalse(s.ds().get("pitr_rc6_retries"), s.ds())
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        self.assertGreater(s.ops().count("promote"), 6, s.ops())
+
+    def test_backlog_permanent_wrapped_storage_failure_backs_off_and_is_visible(self):
+        s = self.sim
+        # A corrupt owner record read back inside the CAS is rc=5 epoch_promote_failed too.
+        self.promote_failure_setup(s, 5, {"ok": False, "reason": "epoch_promote_failed", "exit_code": 5,
+                                          "transient": True,
+                                          "error": "Corrupted owner record JSON for 'test-dataset': x"})
+        s.run()
+        ds = s.ds()
+        self.assertFalse(ds.get("paused_reason"), ds)
+        # Not paused, but retried with exponential backoff (capped) and counted in
+        # "failures", which the healthcheck reports as repeated_failures from 3.
+        self.assertGreaterEqual(int(ds.get("failures") or 0), 3, ds)
+        self.assertGreater(float(ds.get("next_retry_ts") or 0), float(ds.get("last_attempt_ts") or 0), ds)
+        self.assertLessEqual(float(ds["next_retry_ts"]) - float(ds["last_attempt_ts"]), 1800, ds)
+
 class FollowupFindingTests(unittest.TestCase):
     def setUp(self):
         self.sim = Sim()

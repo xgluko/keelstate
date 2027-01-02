@@ -1182,10 +1182,15 @@ def main() -> int:
                 # A CAS/S3 failure inside promote is wrapped as rc=5 reason=epoch_promote_failed
                 # (the timeout text stays in "error"), so that pair is transient storage too.
                 # rc=4 epoch conflicts never reach here; they pause as an epoch guard above.
+                # grailctl marks storage outages in other promote steps (ring fence rc=6,
+                # mount rc=6) with the structured field "transient": true.
                 transient_promote_net = (
                     prc == 124 or "s3_error" in reason or "command_timeout" in reason
                     or (prc == 5 and pjson.get("reason") == "epoch_promote_failed")
+                    or pjson.get("transient") is True
                 )
+                if transient_promote_net and event == "promote_failed":
+                    event = "promote_transient_retry"
                 if (args.mode == "watch" and prc != 7 and event != "promote_transient_retry"
                         and not transient_promote_net
                         and (ds_st.get("pitr_force_cold") or cold_pitr_recovery)):
