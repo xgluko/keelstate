@@ -89,7 +89,11 @@ class Sim:
         return datetime.datetime.fromtimestamp(self.now).astimezone().replace(microsecond=0).isoformat()
 
     def load_hook(self):
-        tree = ast.parse(Path(GRAILCTL).read_text())
+        src = Path(GRAILCTL).read_text()
+        if "def cmd_flush" not in src:
+            # grailctl became a launcher; the implementation lives in lib/grailctl_cli.py.
+            src = (HERE.parent / "lib" / "grailctl_cli.py").read_text()
+        tree = ast.parse(src)
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "cmd_flush")
         start = next(i for i,n in enumerate(fn.body)
                      if isinstance(n, ast.Assign) and any(isinstance(t,ast.Name) and t.id=="pitr_result" for t in n.targets))
