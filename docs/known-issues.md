@@ -53,4 +53,4 @@ postponed.
 
 ## Orphan segment sweeper (unreleased, on main)
 
-`keelstate sweep-orphans` supports only standard, independent datasets on stock ZeroFS 2.3.7. Its final checks and DELETE are not atomic, so apply deletions only during a maintenance window. See [Orphan segment sweeper](orphan-sweeper.md).
+`keelstate sweep-orphans` supports only standard, independent datasets on stock ZeroFS 2.3.7. Its final checks and DELETE are not atomic. Apply runs keep a verified quarantine copy of every deleted segment, restore it when a change is detected right after DELETE or when a later run finds it referenced again, and expire copies after the grace period. A reference that appears after the copy expired cannot be restored, so apply deletions only during a maintenance window. See [Orphan segment sweeper](orphan-sweeper.md).

@@ -278,7 +278,7 @@ class OrphanSweeperHardeningTests(unittest.TestCase):
 
     def test_cap_during_final_check_reports_completed_delete_and_resets(self):
         sweeper = self.sweeper()
-        report = sweeper.run(enabled=True, apply=True, max_class_a=9)
+        report = sweeper.run(enabled=True, apply=True, max_class_a=19)
         self.assertEqual(report["reason"], "class_a_budget_exhausted")
         self.assertEqual([item["key"] for item in report["deleted"]], [base.ORPHAN])
         self.assertNotIn("delete_outcome_unknown", report)

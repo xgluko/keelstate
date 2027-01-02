@@ -35,8 +35,40 @@ Enabling it without `--apply` performs a dry run. `--apply` without
 S3 deletion is not an atomic transaction with ownership or manifest changes.
 Each final read covers a different point in time. A change after the relevant
 read can still race with DELETE, even while the other checks are running.
-Run destructive sweeps only during a maintenance window. A delayed upload
-that lands after a sweep is left for a later sweep.
+
+## Quarantine and restore
+
+To make such a race recoverable, `--apply` first copies each candidate with a
+server-side copy to `<prefix>_grail_meta/<dataset>/orphan-quarantine/`, outside
+the dataset and PITR roots, and verifies the copy byte for byte. It repeats the
+final checks, then deletes the segment. After the DELETE it lists the key and
+checks ownership, metadata and references again. If anything changed, or the
+check itself fails, the segment is copied back from quarantine (only if the key
+is still absent) and the run stops with `concurrent_change` or the original
+error. The report lists these segments in `restored` and keeps them out of
+`deleted`. If the restore fails, the run stops with `restore_failed` and
+`restore_failed.quarantine` names the copy to recover from.
+
+Every later `--apply` inspects the quarantine first. A quarantined segment that
+is missing from `segments/` but referenced again, for example because a delayed
+WAL landed after the sweep, is restored and reported in `restored`. A copy is
+removed once it is older than the grace period and its segment is either still
+present or still unreferenced (`quarantine_expired`). Copies younger than that
+are listed in `quarantined`. Dry runs never write, restore or expire copies.
+
+If a DELETE fails with an unknown outcome, its quarantine copy is kept, because
+the DELETE may still complete later. Copies are created only if absent, and a
+copy reused from an earlier run is refreshed so the recovery period starts at
+the new deletion. Before expiring a copy whose segment is missing, the sweeper
+re-reads ownership, metadata and references; if the segment exists again, the
+copy is removed only when both are byte-identical.
+
+Each deletion adds one copy, a listing, verification reads and the post-delete
+checks, so an apply run uses more Class A requests than before.
+
+A reference that appears only after the quarantine copy has expired cannot be
+restored automatically. Run destructive sweeps during a maintenance window.
+A delayed upload that lands after a sweep is left for a later sweep.
 
 ## Options and credentials
 
@@ -164,6 +196,7 @@ deletions are listed in `deleted`.
 | `class_a_budget_exhausted` | 7 | Another Class A request would exceed `--max-class-a` |
 | `r2_usage_unavailable` | 7 | The sweeper could not check or record usage |
 | `sweeper_unavailable` | 3 | A required dependency is missing or too old |
+| `restore_failed` | 6 | A deleted segment had to be restored and the restore failed; recover it from the quarantine copy named in the report |
 
 See [Troubleshooting the 0.1.3 commands](troubleshooting.md#troubleshooting-the-013-commands) for recovery steps.
 
@@ -173,6 +206,7 @@ See [Troubleshooting the 0.1.3 commands](troubleshooting.md#troubleshooting-the-
 python3 tests/test_orphan_sweeper.py
 python3 tests/test_orphan_sweeper_faults.py
 python3 tests/test_orphan_sweeper_hardening.py
+python3 tests/test_orphan_sweeper_atomicity.py
 ```
 
 The tests use a fixture created by stock ZeroFS 2.3.7 from synthetic data. The
