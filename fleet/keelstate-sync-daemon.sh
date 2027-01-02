@@ -112,6 +112,14 @@ case "${1:-status}" in
     DS="${2:-}"
     CONFIRM="${3:-}"
     if [[ -z "$DS" ]]; then echo "usage: $0 resume <dataset_id> [--confirm-merged]" >&2; exit 2; fi
+    # Require a single path component, as the storage engine does.
+    case "$DS" in
+      .|..|*/*|*\\*)
+        echo "ERROR: invalid dataset name: $DS" >&2; exit 2 ;;
+    esac
+    if [[ "$DS" == *[[:cntrl:]]* ]]; then
+      echo "ERROR: invalid dataset name: $DS" >&2; exit 2
+    fi
     STAGE_DIR="$IMPORT_ROOT/$DS"
     if [[ -d "$STAGE_DIR" ]] && [[ "$CONFIRM" != "--confirm-merged" ]]; then
       UNACK=$(find "$STAGE_DIR" -mindepth 1 -maxdepth 1 -type d ! -exec test -f '{}/.merged-ack' \; -print | head -n 1)

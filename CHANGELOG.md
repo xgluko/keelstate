@@ -3,6 +3,7 @@
 All notable changes to Keelstate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+- Security: branch restore rejects whiteout and opaque-directory paths that escape the upper directory or pass through restored symlinks; failover and sync-daemon resume reject dataset names that are not a single path component before making changes.
 - Upgrade: data, PITR snapshots and S3-only configs from `v0.1.3` remain compatible in both directions; see [Upgrading from v0.1.3](docs/examples.md#upgrading-from-v013-to-the-upcoming-014).
 - Added: experimental reverse migration from ZFS to S3/ZeroFS, retaining PITR history and saving entries omitted by PITR in an encrypted sidecar (#66).
 - Added: mixed S3/ZFS fleets with per-dataset `backend` and `zfs` settings; conflicting ZFS snapshot names get a `-rN` suffix (#67).
