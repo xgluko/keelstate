@@ -41,6 +41,12 @@ jobs:
           python3 -m py_compile bin/grailctl bin/bot-ws lib/*.py fleet/*.py tests/regression/run-regression.py
           for f in fleet/*.sh scripts/*.sh demo/*.sh tests/regression/run-regression.sh; do bash -n "$f"; done
 
+      - name: Scorecard harness starts (no benchmarks)
+        run: |
+          python3 -m py_compile bench/*.py
+          for s in scorecard.py rust_vs_python.py workload.py score.py; do python3 "bench/$s" --help > /dev/null; done
+          python3 tests/test_scorecard_harness.py
+
       - name: Install pinned ZeroFS
         run: |
           scripts/install-keelstate.sh
