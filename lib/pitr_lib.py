@@ -10,9 +10,11 @@ v2.3.7 segment deletion and repacking remain 100% unblocked).
 
 from __future__ import annotations
 
+import contextvars
 import datetime
 import errno
-from bot_ws_lib import bounded_lock
+from bot_ws_lib import bounded_lock, bounded_mutex
+import functools
 import hashlib
 import hmac
 import io
@@ -176,10 +178,15 @@ def parse_duration_secs(spec: str) -> float:
     return sign * val * mult
 
 
+_CANONICAL_ENCODE = json.JSONEncoder(
+    sort_keys=True, separators=(",", ":"), ensure_ascii=True
+).encode
+
+
 def canonical_json_bytes(obj: Dict[str, Any], omit_sha256: bool = True) -> bytes:
     if omit_sha256 and "sha256" in obj:
         obj = {k: v for k, v in obj.items() if k != "sha256"}
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return _CANONICAL_ENCODE(obj).encode("utf-8")
 
 
 def compute_canonical_sha256(obj: Dict[str, Any]) -> str:
@@ -191,6 +198,117 @@ def verify_canonical_sha256(obj: Dict[str, Any]) -> bool:
     if not isinstance(expected, str) or len(expected) != 64:
         return False
     return hmac.compare_digest(expected, compute_canonical_sha256(obj))
+
+
+_RING_VERIFY_SCOPE: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "keelstate_ring_verify_scope", default=None
+)
+
+
+def _reuse_ring_verification(fn):
+    # Cache is confined to one public operation; each fresh S3 read replaces it.
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        readers: List[Any] = []
+        token = _RING_VERIFY_SCOPE.set({"readers": readers})
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            try:
+                for reader in readers:
+                    reader.close()
+            finally:
+                _RING_VERIFY_SCOPE.reset(token)
+    return wrapper
+
+
+def _clear_ring_verification(scope: Dict[str, Any]) -> None:
+    readers = scope.get("readers")
+    scope.clear()
+    if readers is not None:
+        scope["readers"] = readers
+
+
+COMBINED_RING_VERIFY_MIN_ENTRIES = 64
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _combined_ring_verification(
+    ring: Any,
+) -> Optional[Tuple[bool, List[Dict[str, Any]], List[str]]]:
+    """Verify a large ring and its entries with one serialization per entry.
+
+    Unusual or malformed rings use the original verification path.
+    """
+    if type(ring) is not dict:
+        return None
+    entries = ring.get("entries")
+    if type(entries) is not list or len(entries) < COMBINED_RING_VERIFY_MIN_ENTRIES:
+        return None
+    if any(type(k) is not str for k in ring):
+        return None
+    envelope_sha = ring.get("sha256")
+    if not isinstance(envelope_sha, str) or not _HEX64_RE.fullmatch(envelope_sha):
+        return None
+
+    serialized: List[str] = []
+    validity: List[bool] = []
+    envelope = hashlib.sha256()
+    try:
+        for entry in entries:
+            if type(entry) is not dict or any(type(k) is not str for k in entry):
+                return None
+            expected = entry.get("sha256")
+            if type(expected) is not str or not _HEX64_RE.fullmatch(expected):
+                return None
+            full = _CANONICAL_ENCODE(entry)
+            needle = '"sha256":"' + expected + '"'
+            i = full.find(needle)
+            if i < 1 or full.find(needle, i + 1) >= 0:
+                return None
+            j = i + len(needle)
+            if full[i - 1] == ",":
+                body = full[:i - 1] + full[j:]
+            elif full[i - 1] == "{" and full[j:j + 1] == ",":
+                body = full[:i] + full[j + 1:]
+            elif full[i - 1] == "{" and full[j:j + 1] == "}":
+                body = full[:i] + full[j:]
+            else:
+                return None
+            validity.append(hmac.compare_digest(expected, hashlib.sha256(body.encode("utf-8")).hexdigest()))
+            serialized.append(full)
+
+        envelope.update(b"{")
+        first = True
+        for k in sorted(ring):
+            if k == "sha256":
+                continue
+            if not first:
+                envelope.update(b",")
+            first = False
+            envelope.update(_CANONICAL_ENCODE(k).encode("utf-8"))
+            envelope.update(b":")
+            if k == "entries":
+                envelope.update(b"[")
+                for i, part in enumerate(serialized):
+                    if i:
+                        envelope.update(b",")
+                    envelope.update(part.encode("utf-8"))
+                envelope.update(b"]")
+            else:
+                envelope.update(_CANONICAL_ENCODE(ring[k]).encode("utf-8"))
+        envelope.update(b"}")
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    valid: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    for entry, ok in zip(entries, validity):
+        if ok:
+            valid.append(entry)
+        else:
+            warnings.append(f"Corrupt Uberblock skipped: txg={entry.get('txg')}")
+    return hmac.compare_digest(envelope_sha, envelope.hexdigest()), valid, warnings
 
 
 def derive_pitr_key(master_key: str, dataset: str) -> bytes:
@@ -336,6 +454,17 @@ class MeteredS3:
         return results
 
 
+def _same_etag(a: str, b: Any) -> bool:
+    if not isinstance(b, str) or not b or b.startswith("W/"):
+        return False
+    def unquote(v: str) -> str:
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            return v[1:-1]
+        return v
+    aa, bb = unquote(a), unquote(b)
+    return bool(aa) and aa == bb
+
+
 def _fsync_dir(path: str) -> None:
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
@@ -353,6 +482,129 @@ def fsync_tree(root: str) -> None:
         raise exc
     for dirpath, dirnames, filenames in os.walk(root, topdown=False, onerror=fail, followlinks=False):
         _fsync_dir(dirpath)
+
+
+PARALLEL_RESTORE_MIN_FILES = 32
+
+
+class _SyncBatch:
+    __slots__ = ("fds", "future")
+
+    def __init__(self, fds: List[int]) -> None:
+        self.fds = fds
+        self.future: Any = None
+
+
+class _RestoreSyncer:
+    """Sync a bounded number of duplicates of the original descriptors in the background.
+
+    Duplicating preserves the open file description, so writeback errors are still
+    reported through the descriptor that wrote the file.
+    """
+
+    BATCH_SIZE = 8
+    MAX_BATCHES = 8
+
+    def __init__(self) -> None:
+        import threading
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="keelstate-sync")
+        self.current: List[int] = []
+        self.batches = deque()
+        self.error: Optional[BaseException] = None
+        self.disabled = False
+        self.closed = False
+
+    def _execute(self, batch: _SyncBatch, discard: bool = False) -> None:
+        with bounded_mutex(self.lock, timeout=5.0):
+            fds, batch.fds = batch.fds, []
+        for fd in fds:
+            try:
+                if not discard:
+                    os.fsync(fd)
+            except BaseException as exc:
+                if self.error is None:
+                    self.error = exc
+            finally:
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    if self.error is None:
+                        self.error = exc
+
+    def _check(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+    def _wait_oldest(self) -> None:
+        batch = self.batches[0]
+        if batch.future is not None:
+            batch.future.result()
+        else:
+            self._execute(batch)
+        self.batches.popleft()
+
+    def _submit(self) -> None:
+        if not self.current:
+            return
+        batch = _SyncBatch(self.current)
+        self.batches.append(batch)
+        self.current = []
+        if self.disabled:
+            self._execute(batch)
+            return
+        try:
+            batch.future = self.pool.submit(self._execute, batch)
+        except RuntimeError:
+            # A failed thread start may still have queued this batch. Each batch
+            # has a single owner, so claiming remaining batches here is safe.
+            self.disabled = True
+            self.pool.shutdown(wait=True)
+            for pending in self.batches:
+                self._execute(pending)
+
+    def add(self, fd: int) -> None:
+        self._check()
+        if self.disabled:
+            os.fsync(fd)
+            return
+        try:
+            duplicate = os.dup(fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EMFILE, errno.ENFILE, errno.ENOMEM):
+                raise
+            self.finish()
+            os.fsync(fd)
+            return
+        self.current.append(duplicate)
+        if len(self.current) >= self.BATCH_SIZE:
+            self._submit()
+            while len(self.batches) >= self.MAX_BATCHES:
+                self._wait_oldest()
+            # Retire completed batches as well.
+            while self.batches and self.batches[0].future is not None and self.batches[0].future.done():
+                self._wait_oldest()
+        self._check()
+
+    def finish(self) -> None:
+        self._submit()
+        while self.batches:
+            self._wait_oldest()
+        self._check()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.pool.shutdown(wait=True)
+        for batch in self.batches:
+            self._execute(batch, discard=True)
+        self.batches.clear()
+        self._execute(_SyncBatch(self.current), discard=True)
+        self.current = []
 
 
 # ---------------- SQLite Detection & Safe Backup ----------------
@@ -489,6 +741,9 @@ def _compression_workers(new_chunks: List[Tuple[str, bytes]]) -> int:
     return max(1, min(4, cpu))
 
 
+PARALLEL_DECOMPRESSION_MIN_BYTES = 2 * 1024 * 1024
+
+
 class _ChunkReader:
     """Reuse authenticated chunks only within one verification or restore."""
 
@@ -496,19 +751,171 @@ class _ChunkReader:
         self.key = key
         self.cache: Dict[Tuple[str, int, str], bytes] = {}
         self.size = 0
+        self.pool: Any = None
+        self.workers = 1
+        self.refs: Any = None
+        self.next_ref: Any = None
+        self.ahead: Any = None
+        self.pack_cache: Dict[str, bytes] = {}
+
+    def enable_parallel(self, manifest: Dict[str, Any], pack_cache: Dict[str, bytes]) -> None:
+        try:
+            from collections import deque
+            cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+            workers = min(4, cpu)
+            if workers <= 1:
+                return
+            total = 0
+            count = 0
+            for fe in manifest["files"]:
+                chunks = fe["chunks"]
+                for ch in chunks:
+                    count += 1
+                    length = ch[3]
+                    if type(length) is int and length > 0:
+                        total += length
+                    if total >= PARALLEL_DECOMPRESSION_MIN_BYTES and count >= 2:
+                        break
+                if total >= PARALLEL_DECOMPRESSION_MIN_BYTES and count >= 2:
+                    break
+            if total < PARALLEL_DECOMPRESSION_MIN_BYTES or count < 2:
+                return
+            scope = _RING_VERIFY_SCOPE.get()
+            if scope is None:
+                return
+            packs = manifest["referenced_packs"]
+            files = manifest["files"]
+
+            def references():
+                for fe in files:
+                    for ch_sha, p_idx, off, rlen, plen in fe["chunks"]:
+                        pk = packs[p_idx]
+                        yield (pk, off, ch_sha), rlen
+
+            from concurrent.futures import ThreadPoolExecutor
+            self.refs = references()
+            self.ahead = deque()
+            self.pack_cache = pack_cache
+            self.workers = workers
+            self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="keelstate-decode")
+            scope.setdefault("readers", []).append(self)
+            self._advance()
+        except (KeyError, TypeError, AttributeError, RuntimeError):
+            self.close()
+
+    def _advance(self) -> None:
+        try:
+            self.next_ref = next(self.refs)
+        except StopIteration:
+            self.next_ref = None
+        except Exception:
+            # The consuming loop raises the original error when it reaches this entry.
+            self.next_ref = None
+            self.refs = None
+
+    def _fill(self) -> None:
+        window: List[Tuple[str, int, str]] = []
+        tasks: Dict[Tuple[str, int, str], None] = {}
+        budget = 0
+        while self.next_ref is not None and len(window) < 64:
+            k, length = self.next_ref
+            if (type(k[0]) is not str or type(k[1]) is not int or type(k[2]) is not str
+                    or k[0] not in self.pack_cache):
+                break
+            estimate = length if type(length) is int and length > 0 else DEFAULT_CHUNK_SIZE
+            if window and budget + estimate > 8 * 1024 * 1024:
+                break
+            window.append(k)
+            budget += estimate
+            if k not in self.cache:
+                tasks[k] = None
+            self._advance()
+
+        if not window:
+            self.close()
+            return
+
+        decoded: Dict[Tuple[str, int, str], Any] = {}
+
+        def decode_batch(batch):
+            out = []
+            for k in batch:
+                try:
+                    value = read_chunk_from_pack_bytes(self.key, self.pack_cache[k[0]], k[1], k[2])
+                    out.append((k, value))
+                except Exception as exc:
+                    out.append((k, exc))
+            return out
+
+        items = list(tasks)
+        futures = []
+        submitted = 0
+        if len(items) > 1 and self.pool is not None:
+            size = max(1, (len(items) + self.workers * 2 - 1) // (self.workers * 2))
+            try:
+                for i in range(0, len(items), size):
+                    batch = items[i:i + size]
+                    futures.append(self.pool.submit(decode_batch, batch))
+                    submitted += len(batch)
+            except RuntimeError:
+                for f in futures:
+                    decoded.update(f.result())
+                futures = []
+                self.pool.shutdown(wait=True)
+                self.pool = None
+        for f in futures:
+            decoded.update(f.result())
+        # Remaining unique chunks are decoded on demand by the consuming path,
+        # preserving error ordering after a thread startup failure.
+        for k in window:
+            if k in decoded:
+                self.ahead.append((k, True, decoded[k]))
+            else:
+                self.ahead.append((k, False, None))
+        if self.pool is None:
+            # Keep current window, then use serial decoding.
+            self.refs = None
+            self.next_ref = None
+
+    def _remember(self, k: Tuple[str, int, str], raw: bytes) -> bytes:
+        if self.size + len(raw) <= DECODED_CHUNK_CACHE_BYTES and len(self.cache) < 4096:
+            self.cache[k] = raw
+            self.size += len(raw)
+        return raw
 
     def read(self, pk: str, pack_bytes: bytes, offset: int, expected_sha256: str) -> bytes:
         if type(pk) is not str or type(offset) is not int or type(expected_sha256) is not str:
             return read_chunk_from_pack_bytes(self.key, pack_bytes, offset, expected_sha256)
         k = (pk, offset, expected_sha256)
+        predecoded = False
+        raw: Any = None
+        if self.ahead is not None:
+            if not self.ahead and self.refs is not None:
+                self._fill()
+            if self.ahead:
+                expected_k, predecoded, raw = self.ahead.popleft()
+                if expected_k != k:
+                    self.close()
+                    predecoded = False
         cached = self.cache.get(k)
         if cached is not None:
             return cached
+        if predecoded:
+            if isinstance(raw, Exception):
+                raise raw
+            return self._remember(k, raw)
         raw = read_chunk_from_pack_bytes(self.key, pack_bytes, offset, expected_sha256)
-        if self.size + len(raw) <= DECODED_CHUNK_CACHE_BYTES and len(self.cache) < 4096:
-            self.cache[k] = raw
-            self.size += len(raw)
-        return raw
+        return self._remember(k, raw)
+
+    def close(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            self.pool = None
+        self.refs = None
+        self.next_ref = None
+        if self.ahead is not None:
+            self.ahead.clear()
+        self.ahead = None
 
 
 def build_kpack(
@@ -755,12 +1162,18 @@ class PitrStore:
             protected.add(pk)
         return protected, stale
 
-    def _assert_ring_intact(self, ring: Optional[Dict[str, Any]], warnings: List[str], op: str) -> None:
+    def _assert_ring_intact(
+        self,
+        ring: Optional[Dict[str, Any]],
+        warnings: List[str],
+        op: str,
+        checked_entries: Optional[Tuple[List[Dict[str, Any]], List[str]]] = None,
+    ) -> None:
         """R-06: writers fail closed on a corrupt ring instead of rewriting it with a fresh checksum."""
         if ring is None:
             return
         problems = list(warnings)
-        _, e_warns = self._valid_entries(ring)
+        _, e_warns = checked_entries if checked_entries is not None else self._valid_entries(ring)
         problems.extend(e_warns)
         txgs = [int(e.get("txg", -1)) for e in ring.get("entries", []) if isinstance(e, dict)]
         if len(txgs) != len(set(txgs)):
@@ -810,19 +1223,51 @@ class PitrStore:
 
     def read_ring(self, verify: bool = True) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str]]:
         """Read ring.json (1 Class B GET). Returns (ring_dict, etag, warnings)."""
+        ring, etag, warnings, _ = self._read_ring(verify=verify, combine=False)
+        return ring, etag, warnings
+
+    def _read_ring(
+        self, verify: bool, combine: bool
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str], Optional[Tuple[bool, List[Dict[str, Any]], List[str]]]]:
         st, etag, data = self.s3.get(self.ring_key())
         if st == 404:
-            return None, None, []
+            return None, None, [], None
         if not (200 <= st < 300):
             raise PitrError(f"Failed to read ring.json (HTTP {st}): {data.decode(errors='replace')[:200]}")
         ring = json.loads(data.decode("utf-8"))
         warnings: List[str] = []
-        if verify and not verify_canonical_sha256(ring):
+        scope = _RING_VERIFY_SCOPE.get()
+        if scope is not None:
+            _clear_ring_verification(scope)
+        use_combined = combine or (
+            scope is not None
+            and getattr(self.read_ring, "__func__", None) is PitrStore.read_ring
+            and getattr(self._valid_entries, "__func__", None) is PitrStore._valid_entries
+        )
+        combined = _combined_ring_verification(ring) if verify and use_combined else None
+        if scope is not None and combined is not None:
+            scope.update(store=self, ring=ring, entries=ring["entries"], combined=combined)
+        if verify and not (combined[0] if combined is not None else verify_canonical_sha256(ring)):
             warnings.append("ring.json envelope sha256 mismatch")
-        return ring, etag, warnings
+        return ring, etag, warnings, combined
+
+    def _read_ring_with_entries(
+        self,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str], Optional[Tuple[bool, List[Dict[str, Any]], List[str]]]]:
+        # Preserve customized readers and validators.
+        if (getattr(self.read_ring, "__func__", None) is not PitrStore.read_ring
+                or getattr(self._valid_entries, "__func__", None) is not PitrStore._valid_entries):
+            ring, etag, warnings = self.read_ring(verify=True)
+            return ring, etag, warnings, None
+        ring, etag, warnings, combined = self._read_ring(verify=True, combine=True)
+        return ring, etag, warnings, combined
 
     def _valid_entries(self, ring: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
         """Return valid Uberblocks (ascending by txg), skipping any corrupt entries with warnings."""
+        scope = _RING_VERIFY_SCOPE.get()
+        if (scope and scope.get("store") is self and scope.get("ring") is ring
+                and scope.get("entries") is ring.get("entries")):
+            return self._sorted_verified_entries(scope["combined"])
         valid: List[Dict[str, Any]] = []
         warnings: List[str] = []
         for entry in ring.get("entries", []):
@@ -832,6 +1277,14 @@ class PitrStore:
                 warnings.append(f"Corrupt Uberblock skipped: txg={entry.get('txg')}")
         valid.sort(key=lambda e: int(e["txg"]))
         return valid, warnings
+
+    @staticmethod
+    def _sorted_verified_entries(
+        combined: Tuple[bool, List[Dict[str, Any]], List[str]],
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        valid = list(combined[1])
+        valid.sort(key=lambda e: int(e["txg"]))
+        return valid, list(combined[2])
 
     @staticmethod
     def _ring_owner_epoch(ring: Optional[Dict[str, Any]]) -> int:
@@ -1191,12 +1644,54 @@ class PitrStore:
             f"PITR ring handover remained active for {self.dataset}; refusing {context}"
         )
 
+    def _read_prune_ring(
+        self,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str], Optional[Tuple[bool, List[Dict[str, Any]], List[str]]]]:
+        if (getattr(self._read_unfrozen_ring_for_write, "__func__", None) is not PitrStore._read_unfrozen_ring_for_write
+                or getattr(self.read_ring, "__func__", None) is not PitrStore.read_ring
+                or getattr(self._valid_entries, "__func__", None) is not PitrStore._valid_entries):
+            ring, etag, warnings = self._read_unfrozen_ring_for_write("prune")
+            return ring, etag, warnings, None
+        # Same recovery loop as _read_unfrozen_ring_for_write for prune.
+        for _ in range(4):
+            ring, prev_etag, warns, combined = self._read_ring_with_entries()
+            if ring is None or not ring.get("handover_pending"):
+                return ring, prev_etag, warns, combined
+            rec = self.recover_abandoned_handover()
+            if rec.get("recovered") or rec.get("reason") == "not_pending":
+                continue
+            raise RingConflictError(f"PITR ring handover is in progress for {self.dataset}; refusing prune")
+        raise RingConflictError(f"PITR ring handover remained active for {self.dataset}; refusing prune")
+
+    def _prune_manifest_key(self, e: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+        try:
+            cr = e.get("cas_root")
+            if e.get("backend") != "cas_pack" or not isinstance(cr, dict):
+                return None
+            pk = cr.get("pack_key")
+            if type(pk) is not str:
+                return None
+            return (pk, int(cr["manifest_offset"]), int(cr["manifest_length"]))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+    def _check_prune_ring(
+        self, ring: Dict[str, Any], valid: List[Dict[str, Any]], entry_warnings: List[str], op: str
+    ) -> None:
+        if getattr(self._assert_ring_intact, "__func__", None) is PitrStore._assert_ring_intact:
+            self._assert_ring_intact(ring, [], op, checked_entries=(valid, entry_warnings))
+        else:
+            self._assert_ring_intact(ring, [], op)
+
     def _put_ring_cas(
         self,
         ring: Dict[str, Any],
         prev_etag: Optional[str],
         prev_ring: Optional[Dict[str, Any]] = None,
     ) -> str:
+        scope = _RING_VERIFY_SCOPE.get()
+        if scope is not None:
+            _clear_ring_verification(scope)
         # Never allow a non-handover mutator to bypass or clear an active handover freeze.
         if (prev_ring is not None and prev_ring.get("handover_pending")) or ring.get("handover_pending"):
             raise RingConflictError(
@@ -1295,7 +1790,13 @@ class PitrStore:
 
     # ---- Manifest Fetch (Range-GET) ----
 
-    def fetch_manifest(self, ub: Dict[str, Any], *, pack_cache: Optional[Dict[str, bytes]] = None) -> Dict[str, Any]:
+    def fetch_manifest(
+        self,
+        ub: Dict[str, Any],
+        *,
+        pack_cache: Optional[Dict[str, bytes]] = None,
+        _etag_out: Optional[List[Optional[str]]] = None,
+    ) -> Dict[str, Any]:
         cr = ub.get("cas_root")
         if ub.get("backend") != "cas_pack" or not cr:
             raise PitrError(f"Unsupported backend in TXG {ub.get('txg')}: {ub.get('backend')}")
@@ -1317,14 +1818,17 @@ class PitrStore:
                 pack_cache[cr["pack_key"]] = data
                 return manifest
             raise VerificationError(f"Failed to GET manifest from {cr['pack_key']} (HTTP {st})")
-        st, _, data = self.s3.get(cr["pack_key"], byte_range=(off, off + length - 1))
+        st, manifest_etag, data = self.s3.get(cr["pack_key"], byte_range=(off, off + length - 1))
         if st not in (200, 206):
             raise VerificationError(f"Failed to Range-GET manifest from {cr['pack_key']} (HTTP {st})")
         if st == 200 and len(data) > length:
             data = data[off : off + length]
         if len(data) != length:
             raise VerificationError(f"Manifest length mismatch: got {len(data)}, expected {length}")
-        return decode_manifest(self.key, data)
+        manifest = decode_manifest(self.key, data)
+        if _etag_out is not None:
+            _etag_out.append(manifest_etag)
+        return manifest
 
     def _fetch_full_manifest(self, ub: Dict[str, Any], pack_cache: Dict[str, bytes]) -> Dict[str, Any]:
         # Preserve callers and subclasses that customize manifest fetching.
@@ -1375,6 +1879,7 @@ class PitrStore:
         found.sort(key=lambda x: x[0])
         return found
 
+    @_reuse_ring_verification
     def snapshot(
         self,
         source_dir: str,
@@ -1444,19 +1949,21 @@ class PitrStore:
                         return [value for future in futures for value in future.result()]
                 return [fn(path) for path in paths]
 
-            # First pass: detect SQLite DBs so we skip their raw -wal/-shm sidecars
+            # Only databases with WAL/SHM companions need a separate detection
+            # pass. Other files are classified while their contents are read.
             sqlite_rels: Set[str] = set()
-            if read_pool is not None:
-                for start in range(0, len(raw_files), 128):
-                    window = raw_files[start:start + 128]
-                    detected = parallel_read(is_sqlite_file, [item[1] for item in window])
-                    for item, is_db in zip(window, detected):
-                        if is_db:
-                            sqlite_rels.add(item[0])
-            else:
+            sidecar_bases: Set[str] = set()
+            for item in raw_files:
+                name = item[0]
+                if name.endswith(("-wal", "-shm")):
+                    sidecar_bases.add(name[:-4])
+            prechecked_sqlite: Set[str] = set()
+            if sidecar_bases:
                 for rel, ap, _, _, _ in raw_files:
-                    if is_sqlite_file(ap):
-                        sqlite_rels.add(rel)
+                    if rel in sidecar_bases:
+                        prechecked_sqlite.add(rel)
+                        if is_sqlite_file(ap):
+                            sqlite_rels.add(rel)
 
             sidecar_skip: Set[str] = set()
             for sr in sqlite_rels:
@@ -1516,9 +2023,29 @@ class PitrStore:
                 if isinstance(prefetched_data, OSError):
                     raise prefetched_data
                 input_file = io.BytesIO(prefetched_data) if prefetched_data is not None else open(read_path, "rb")
+                pending_block: Optional[bytes] = None
+                if not is_db:
+                    try:
+                        initial_block = input_file.read(DEFAULT_CHUNK_SIZE)
+                    except BaseException:
+                        input_file.close()
+                        raise
+                    if initial_block.startswith(SQLITE_MAGIC):
+                        input_file.close()
+                        is_db = True
+                        read_path, chk = backup_and_check_sqlite(ap, tmp_dir, rel)
+                        chunk_sz = int(chk["page_size"]) or 4096
+                        input_file = open(read_path, "rb")
+                    else:
+                        pending_block = initial_block
+
                 with input_file as f:
                     while True:
-                        blk = f.read(chunk_sz)
+                        if pending_block is not None:
+                            blk = pending_block
+                            pending_block = None
+                        else:
+                            blk = f.read(chunk_sz)
                         if not blk:
                             break
                         f_size += len(blk)
@@ -1677,10 +2204,17 @@ class PitrStore:
         limit: Optional[int] = None,
         verify: bool = True,
     ) -> Dict[str, Any]:
-        ring, _, warnings = self.read_ring(verify=verify)
+        combined = None
+        if verify:
+            ring, _, warnings, combined = self._read_ring_with_entries()
+        else:
+            ring, _, warnings = self.read_ring(verify=verify)
         if ring is None:
             return {"dataset": self.dataset, "entries": [], "warnings": warnings, "metrics": self.s3.metrics()}
-        entries, e_warns = self._valid_entries(ring) if verify else (list(ring.get("entries", [])), [])
+        if combined is not None:
+            entries, e_warns = self._sorted_verified_entries(combined)
+        else:
+            entries, e_warns = self._valid_entries(ring) if verify else (list(ring.get("entries", [])), [])
         warnings.extend(e_warns)
         if tier:
             entries = [e for e in entries if e.get("tier") == tier]
@@ -1703,6 +2237,7 @@ class PitrStore:
             "metrics": self.s3.metrics(),
         }
 
+    @_reuse_ring_verification
     def show_snapshot(
         self,
         selector: str,
@@ -1747,6 +2282,7 @@ class PitrStore:
             packs = manifest["referenced_packs"]
             verified_chunks = 0
             chunk_reader = _ChunkReader(self.key)
+            chunk_reader.enable_parallel(manifest, pack_cache)
             for fe in manifest["files"]:
                 h = hashlib.sha256()
                 for ch_sha, p_idx, off, rlen, plen in fe["chunks"]:
@@ -1831,6 +2367,7 @@ class PitrStore:
 
     # ---- Restore (--to or --promote) ----
 
+    @_reuse_ring_verification
     def restore(
         self,
         selector: str,
@@ -1882,7 +2419,16 @@ class PitrStore:
         sqlite_verified: List[Dict[str, Any]] = []
         reconstructed_entries: List[Dict[str, Any]] = []
         seen_out_paths: set = set()
+        syncer: Optional[_RestoreSyncer] = None
         try:
+            chunk_reader.enable_parallel(manifest, pack_cache)
+            if (not verify_only and os.name == "posix"
+                    and len(manifest["files"]) >= PARALLEL_RESTORE_MIN_FILES):
+                try:
+                    syncer = _RestoreSyncer()
+                except RuntimeError:
+                    syncer = None
+            created_dirs: Set[str] = set()
             for fe in manifest["files"]:
                 rel = fe["path"]
                 # Prevent path traversal while allowing legitimate names like '..notes'.
@@ -1909,7 +2455,10 @@ class PitrStore:
                 if out_path in seen_out_paths:
                     raise VerificationError(f"Duplicate path in manifest: {rel!r}")
                 seen_out_paths.add(out_path)
-                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                parent_dir = os.path.dirname(out_path)
+                if parent_dir not in created_dirs:
+                    os.makedirs(parent_dir, exist_ok=True)
+                    created_dirs.add(parent_dir)
 
                 h = hashlib.sha256()
                 written = 0
@@ -1945,7 +2494,10 @@ class PitrStore:
 
                     if not verify_only:
                         out_f.flush()
-                        os.fsync(out_f.fileno())
+                        if syncer is not None:
+                            syncer.add(out_f.fileno())
+                        else:
+                            os.fsync(out_f.fileno())
 
                 reconstructed_entries.append({
                     "path": rel,
@@ -1971,6 +2523,11 @@ class PitrStore:
                     "warnings": warnings,
                     "metrics": self.s3.metrics(),
                 }
+
+            if syncer is not None:
+                # Every restored file must be durable before the tree is published.
+                syncer.finish()
+                syncer.close()
 
             dest = os.path.abspath(target_dir if promote else to_dir)  # type: ignore[arg-type]
             if not promote:
@@ -2027,6 +2584,8 @@ class PitrStore:
                     except ValueError:
                         pass
         except BaseException:
+            if syncer is not None:
+                syncer.close()
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 
@@ -2226,15 +2785,14 @@ class PitrStore:
                 "Pass unsafe_grace=True (CLI: --unsafe-grace) only when no writer can be running."
             )
         epoch = self._verify_epoch_lease(expected_epoch)
-        ring, prev_etag, warnings = self._read_unfrozen_ring_for_write("prune")
+        ring, prev_etag, warnings, combined = self._read_prune_ring()
         self._assert_ring_epoch_monotonic(ring, epoch)
         if ring is None:
             return {"pruned_txgs": [], "deleted_packs": [], "metrics": self.s3.metrics()}
-
-        valid, e_warns = self._valid_entries(ring)
+        valid, e_warns = self._sorted_verified_entries(combined) if combined is not None else self._valid_entries(ring)
         warnings.extend(e_warns)
         try:
-            self._assert_ring_intact(ring, [], "prune")
+            self._check_prune_ring(ring, valid, e_warns, "prune")
         except RingCorruptError as exc:
             raise GCAbortError(str(exc)) from exc
         if any("mismatch" in w for w in warnings) or e_warns:
@@ -2256,22 +2814,23 @@ class PitrStore:
             keep_txgs.add(int(pinned["txg"]))
 
         # Hot tier: all snapshots within keep_hot
+        parsed_times: List[datetime.datetime] = []
         for e in valid:
-            if parse_rfc3339(e["timestamp"]) >= hot_cutoff:
+            parsed = parse_rfc3339(e["timestamp"])
+            parsed_times.append(parsed)
+            if parsed >= hot_cutoff:
                 keep_txgs.add(int(e["txg"]))
-
         # Daily buckets: newest snapshot per calendar day (UTC), up to keep_daily
         by_day: Dict[str, Dict[str, Any]] = {}
-        for e in valid:
-            day_key = parse_rfc3339(e["timestamp"]).strftime("%Y-%m-%d")
+        for e, parsed in zip(valid, parsed_times):
+            day_key = parsed.date().isoformat()
             by_day[day_key] = e
         for day_key in sorted(by_day.keys(), reverse=True)[:max(0, keep_daily)]:
             keep_txgs.add(int(by_day[day_key]["txg"]))
-
         # Weekly buckets: newest snapshot per ISO week, up to keep_weekly
         by_week: Dict[str, Dict[str, Any]] = {}
-        for e in valid:
-            iso = parse_rfc3339(e["timestamp"]).isocalendar()
+        for e, parsed in zip(valid, parsed_times):
+            iso = parsed.isocalendar()
             wk_key = f"{iso.year}-W{iso.week:02d}"
             by_week[wk_key] = e
         for wk_key in sorted(by_week.keys(), reverse=True)[:max(0, keep_weekly)]:
@@ -2291,10 +2850,36 @@ class PitrStore:
 
         # Verify every retained manifest before unlinking anything. Otherwise a prune that
         # later aborts on an unreadable retained manifest has already dropped a restorable TXG.
+        reuse_manifests = (
+            getattr(self.fetch_manifest, "__func__", None) is PitrStore.fetch_manifest
+        )
+        # Local to this prune: identity -> (ETag, referenced packs).
+        manifest_cache: Dict[Tuple[Any, ...], Tuple[str, List[Any]]] = {}
+        cached_refs = 0
+
+        def remember(key, etag, manifest):
+            nonlocal cached_refs
+            if not isinstance(etag, str) or not etag or etag.startswith("W/"):
+                return
+            if type(manifest) is not dict:
+                return
+            refs = manifest.get("referenced_packs", [])
+            if (type(refs) is list and all(type(x) is str for x in refs)
+                    and cached_refs + len(refs) <= 200000 and len(manifest_cache) < 10000):
+                manifest_cache[key] = (etag, list(refs))
+                cached_refs += len(refs)
+
         if pruned_txgs:
             for e in retained:
                 try:
-                    self.fetch_manifest(e)
+                    key = self._prune_manifest_key(e) if reuse_manifests else None
+                    if key is not None:
+                        metadata: List[Optional[str]] = []
+                        m = self.fetch_manifest(e, _etag_out=metadata)
+                        if key not in manifest_cache:
+                            remember(key, metadata[0] if metadata else None, m)
+                    else:
+                        self.fetch_manifest(e)
                 except Exception as exc:
                     raise GCAbortError(
                         f"Fail-closed GC abort: cannot fetch/verify manifest for retained TXG {e['txg']}: {exc}"
@@ -2318,16 +2903,19 @@ class PitrStore:
         pending_packs, stale_markers = self._pending_packs(now_dt)
 
         # Phase 2: Fail-Closed Mark — re-read committed ring and union all referenced_packs
-        committed_ring, _, c_warns = self.read_ring(verify=True)
+        committed_ring, _, c_warns, c_combined = self._read_ring_with_entries()
         if committed_ring is None:
             raise GCAbortError("Committed ring vanished before Phase 2 mark; aborting sweep")
         # P1-1: enforce ring fencing before any S3 DELETE (closes pre-owner.json-PUT stall window).
         self._assert_ring_epoch_monotonic(committed_ring, epoch)
         if committed_ring.get("handover_pending"):
             raise RingConflictError(f"PITR ring handover is in progress for {self.dataset}; aborting prune sweep")
-        committed_entries, c_ewarns = self._valid_entries(committed_ring)
+        committed_entries, c_ewarns = (
+            self._sorted_verified_entries(c_combined) if c_combined is not None
+            else self._valid_entries(committed_ring)
+        )
         try:
-            self._assert_ring_intact(committed_ring, [], "prune")
+            self._check_prune_ring(committed_ring, committed_entries, c_ewarns, "prune")
         except RingCorruptError as exc:
             raise GCAbortError(str(exc)) from exc
         if c_warns or c_ewarns:
@@ -2336,9 +2924,29 @@ class PitrStore:
             )
         live_packs: Set[str] = set()
         verified_manifests: Set[str] = set()
+        listed_packs = {obj["key"]: obj for obj in all_packs} if reuse_manifests else {}
         for e in committed_entries:
             try:
-                m = self.fetch_manifest(e)
+                key = self._prune_manifest_key(e) if reuse_manifests else None
+                cached = manifest_cache.get(key) if key is not None else None
+                listed = listed_packs.get(key[0]) if key is not None else None
+                # The fresh listing confirms that the same immutable pack is still present.
+                # New, missing or changed packs retain the original fail-closed read.
+                if (cached is not None and listed is not None
+                        and _same_etag(cached[0], listed.get("etag"))
+                        and key[1] >= 0 and key[2] > 0
+                        and listed["size"] >= key[1] + key[2]):
+                    m = {"referenced_packs": cached[1]}
+                elif key is not None:
+                    metadata = []
+                    m = self.fetch_manifest(e, _etag_out=metadata)
+                    # Duplicate references later in this same committed ring may reuse
+                    # this result, but only if the listing identifies the same object.
+                    if key not in manifest_cache or cached is not None:
+                        manifest_cache.pop(key, None)
+                        remember(key, metadata[0] if metadata else None, m)
+                else:
+                    m = self.fetch_manifest(e)
             except Exception as exc:
                 raise GCAbortError(
                     f"Fail-closed GC abort: cannot fetch/verify manifest for retained TXG {e['txg']}: {exc}"
