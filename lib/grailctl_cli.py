@@ -696,13 +696,17 @@ def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[
             ) or 1000,
         },
         "raw_datasets": raw.get("datasets") or [],
+        # Mixed fleets: a dataset entry may declare its own backend and zfs overrides.
+        # Precedence: --backend > datasets[].backend > GRAIL_BACKEND > top-level backend > s3_zerofs.
+        # Fleets whose dataset entries carry no "backend" key resolve exactly as before.
         "backend": (
             getattr(args, "backend", None)
+            or (ds.get("backend") if isinstance(ds, dict) else None)
             or os.environ.get("GRAIL_BACKEND")
             or raw.get("backend")
             or "s3_zerofs"
         ),
-        "zfs": raw.get("zfs") if isinstance(raw.get("zfs"), dict) else {},
+        "zfs": _merged_zfs_cfg(raw, ds),
     }
     cfg["ks_backend_guard"] = _ks_guard_enabled(os.environ.get("GRAIL_KS_BACKEND_GUARD", raw.get("ks_backend_guard")))
     if cfg["backend"] not in ("s3_zerofs", "zfs"):
@@ -716,6 +720,14 @@ def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[
         cfg["rpo"] = rpo_policy.resolve_rpo_config(raw, ds)
     cfg["_monitor_config"] = _monitor_config(raw, r2_file, r2, ds, ds_id)
     return cfg, ds
+
+
+def _merged_zfs_cfg(raw: Dict[str, Any], ds: Any) -> Dict[str, Any]:
+    """Top-level zfs section with a per-dataset zfs section (if any) layered on top."""
+    base = dict(raw.get("zfs")) if isinstance(raw.get("zfs"), dict) else {}
+    if isinstance(ds, dict) and isinstance(ds.get("zfs"), dict):
+        base.update(ds["zfs"])
+    return base
 
 
 def _maybe_reexec_via_pp(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> None:
@@ -3360,6 +3372,17 @@ def cmd_pitr_check(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 "exit_code": 0,
             })
             continue
+        if c.get("backend") == "zfs":
+            _zd = os.path.dirname(_state_path(c, dsid))
+            _zgen = _reset_generation(_zd)
+            h = _zfs_pitr_check_dataset(c, dsid)
+            h["_reset_generation"] = _zgen
+            h["checks"] = 1
+            results.append(h)
+            if h.get("alert"):
+                print(f"[grailctl] ALERT {h['message']}", file=sys.stderr)
+            _persist_pitr_health(c, dsid, h, confirm_migration=True)
+            continue
         h = _check_pitr_epochs(c, dsid, persist=False)
         h["checks"] = 1
         results.append(h)
@@ -4303,6 +4326,12 @@ def cmd_reconcile(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
 def cmd_usage(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     """Report monthly R2 Class A/B usage; with --aggregate, publish host snapshot and sum across hosts in S3."""
+    if args.dataset is None:
+        raw_ds = cfg.get("raw_datasets") or []
+        items = list(raw_ds.values()) if isinstance(raw_ds, dict) else raw_ds if isinstance(raw_ds, list) else []
+        ds_items = [it for it in items if isinstance(it, dict)]
+        if ds_items and all(it.get("backend") == "zfs" for it in ds_items):
+            return _zfs_usage(args, cfg)
     bud = cfg["budget"]
     local_u = r2_usage.get_month_usage(
         cfg["registry_dir"],
@@ -5604,8 +5633,188 @@ def _check_ks_backend_record(rec: Optional[Dict[str, Any]], mine: str, dataset_i
                          exit_code=4, reason="backend_mismatch")
 
 
+def _zfs_pitr_check_dataset(cfg: Dict[str, Any], dataset_id: str) -> Dict[str, Any]:
+    """Read-only ZFS health check: verify snapshot/dataset epochs are not ahead of owner record."""
+    from backends import BackendError, build_zfs_backends
+
+    base = _base_pitr_health(cfg, dataset_id)
+    base["backend"] = "zfs"
+    try:
+        storage, epoch_auth, pitr = build_zfs_backends(cfg, dataset_id)
+        owner_rec, _ = epoch_auth.get_owner(dataset_id)
+        ds_path = storage.dataset_path(dataset_id)
+        exists = storage.dataset_exists(ds_path)
+        base["dataset_path"] = ds_path
+        if owner_rec is None and not exists:
+            base.update({
+                "ok": True,
+                "healthy": True,
+                "alert": False,
+                "status": "not_initialized",
+                "initialized": False,
+                "reason": "not_initialized",
+                "message": f"ZFS dataset '{dataset_id}' is not initialized",
+                "exit_code": PITR_NOT_INITIALIZED_RC,
+            })
+            return base
+        snaps = (pitr.list_history(limit=0) or {}).get("snapshots") or []
+        owner_epoch = int(owner_rec.get("epoch", 0)) if isinstance(owner_rec, dict) and owner_rec.get("epoch") is not None else 0
+        max_snap_epoch = max((int(sn.get("epoch") or 0) for sn in snaps), default=0)
+        ds_epoch_raw = storage.get_prop(ds_path, "org.keelstate:epoch") if exists else None
+        ds_epoch = int(ds_epoch_raw) if ds_epoch_raw and str(ds_epoch_raw).isdigit() else None
+        base.update({
+            "owner_epoch": owner_epoch,
+            "owner": owner_rec.get("owner") if isinstance(owner_rec, dict) else None,
+            "dataset_epoch": ds_epoch,
+            "max_snapshot_epoch": max_snap_epoch,
+            "snapshot_count": len(snaps),
+            "latest_snapshot": snaps[0]["short_name"] if snaps else None,
+        })
+        if max_snap_epoch > owner_epoch:
+            base.update({
+                "ok": False,
+                "healthy": False,
+                "alert": True,
+                "reason": "ring_epoch_ahead",
+                "message": (
+                    f"ring_epoch_ahead: ZFS snapshot epoch {max_snap_epoch} is ahead of owner epoch "
+                    f"{owner_epoch} (dataset={dataset_id})"
+                ),
+                "exit_code": 1,
+            })
+            return base
+        if ds_epoch is not None and ds_epoch > owner_epoch:
+            base.update({
+                "ok": False,
+                "healthy": False,
+                "alert": True,
+                "reason": "dataset_epoch_ahead",
+                "message": (
+                    f"dataset_epoch_ahead: ZFS dataset epoch {ds_epoch} is ahead of owner epoch "
+                    f"{owner_epoch} (dataset={dataset_id})"
+                ),
+                "exit_code": 1,
+            })
+            return base
+        base.update({
+            "ok": True,
+            "healthy": True,
+            "alert": False,
+            "reason": "ok",
+            "message": "ok",
+            "exit_code": 0,
+        })
+        return base
+    except BackendError as e:
+        base.update({
+            "ok": False,
+            "healthy": False,
+            "alert": True,
+            "reason": e.reason or "zfs_error",
+            "message": str(e),
+            "exit_code": e.exit_code or 6,
+        })
+        return base
+
+
+def _fleet_all_zfs(args) -> bool:
+    """True when every configured dataset resolves to backend zfs (mixed fleets keep S3 usage)."""
+    raw = _load_raw_config(getattr(args, "config", None))
+    ids = _configured_dataset_ids(raw)
+    if not ids:
+        return True
+    for dsid in ids:
+        c_i, _ = _resolve_config(args, dataset_override=dsid)
+        if c_i.get("backend") != "zfs":
+            return False
+    return True
+
+
+def _zfs_usage(args, cfg: Dict[str, Any]) -> int:
+    """Report ZFS pool and dataset space usage (0 S3 Class A/B operations)."""
+    from backends import BackendError, build_zfs_backends
+    import datetime as _dt
+
+    dataset_id = getattr(args, "dataset", None)
+    try:
+        storage, _, _ = build_zfs_backends(cfg, dataset_id or "usage")
+        pool = storage.pool
+        pool_info: Dict[str, Any] = {"pool": pool}
+        pr = storage.runner.run(["zpool", "list", "-Hp", "-o", "size,alloc,free,health", pool], check=False)
+        if pr.returncode == 0 and pr.stdout.strip():
+            parts = pr.stdout.strip().splitlines()[0].split("	")
+            if len(parts) >= 4:
+                pool_info["pool_size_bytes"] = int(parts[0]) if parts[0].isdigit() else None
+                pool_info["pool_alloc_bytes"] = int(parts[1]) if parts[1].isdigit() else None
+                pool_info["pool_free_bytes"] = int(parts[2]) if parts[2].isdigit() else None
+                pool_info["pool_health"] = parts[3]
+
+        if dataset_id:
+            ds_ids = [dataset_id]
+        else:
+            raw = _load_raw_config(getattr(args, "config", None))
+            ds_ids = []
+            for dsid in _configured_dataset_ids(raw):
+                c_i, _ = _resolve_config(args, dataset_override=dsid)
+                if c_i.get("backend") == "zfs":
+                    ds_ids.append(dsid)
+
+        ds_usage: List[Dict[str, Any]] = []
+        total_used = 0
+        total_ref = 0
+        for dsid in ds_ids:
+            c_i, _ = _resolve_config(args, dataset_override=dsid)
+            st_i, _, _ = build_zfs_backends(c_i, dsid)
+            st = st_i.status(dsid)
+            used_b = int(st.get("used_bytes") or 0)
+            ref_b = int(st.get("referenced_bytes") or 0)
+            total_used += used_b
+            total_ref += ref_b
+            ds_usage.append({
+                "dataset": dsid,
+                "dataset_path": st.get("dataset_path"),
+                "exists": bool(st.get("exists")),
+                "used_bytes": used_b,
+                "referenced_bytes": ref_b,
+                "snapshot_count": int(st.get("snapshot_count") or 0),
+            })
+
+        month = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m")
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "backend": "zfs",
+            "host_id": cfg["host_id"],
+            "pool": pool,
+            "local": {
+                "month": month,
+                "timezone": "UTC",
+                "total": {"class_a": 0, "put": 0, "list": 0, "multipart": 0, "class_b": 0, "delete": 0},
+                "budget_state": "ok",
+            },
+            "zfs_usage": {
+                **pool_info,
+                "total_used_bytes": total_used,
+                "total_referenced_bytes": total_ref,
+                "datasets": ds_usage,
+            },
+        }
+        if getattr(args, "aggregate", False):
+            payload["aggregate_skipped"] = "zfs_local_only"
+        _emit(payload, cfg)
+        return 0
+    except BackendError as e:
+        raise GrailError(str(e), exit_code=e.exit_code, reason=e.reason) from e
+
+
 def _dispatch_zfs_backend(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     from backends import BackendError, build_zfs_backends
+
+    if args.cmd == "pitr-check":
+        return cmd_pitr_check(args, cfg, ds)
+    if args.cmd == "usage":
+        if getattr(args, "dataset", None) is None and not _fleet_all_zfs(args):
+            return cmd_usage(args, cfg, ds)
+        return _zfs_usage(args, cfg)
 
     dataset_id = getattr(args, "dataset", None)
     if not dataset_id:

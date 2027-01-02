@@ -86,7 +86,9 @@ def check_mountpoint_shadow_guard(mnt_dir: Path, allow_local_dir: bool) -> tuple
                 best_id, best_mnt, best_fs = mid, mnt, fstype
     if best_fs.startswith("fuse") or "zerofs" in best_fs.lower():
         return True, f"verified_fuse_mount:id={best_id}:{best_mnt}({best_fs})"
-    return False, f"shadow_guard_blocked:target={resolved} resolves to fstype={best_fs or 'unknown'} at {best_mnt or '/'}; expected fuse/zerofs mount"
+    if best_fs == "zfs" and resolved == best_mnt:
+        return True, f"verified_zfs_mount:id={best_id}:{best_mnt}({best_fs})"
+    return False, f"shadow_guard_blocked:target={resolved} resolves to fstype={best_fs or 'unknown'} at {best_mnt or '/'}; expected fuse/zerofs or direct zfs mount"
 
 
 def sha256_file(path: Path) -> str:
