@@ -521,9 +521,11 @@ def _open_syncfs_fd(stage_dir: str) -> Optional[int]:
         return None
     try:
         _syncfs_fd(fd)
-    except (ImportError, AttributeError, OSError):
+    except BaseException as exc:
         os.close(fd)
-        return None
+        if isinstance(exc, (ImportError, AttributeError, OSError)):
+            return None
+        raise
     return fd
 
 
@@ -542,13 +544,15 @@ def _mount_fs_type(path):
     best = -1
     fstype = None
     try:
-        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                left, sep, right = line.partition(" - ")
+        with open("/proc/self/mountinfo", "rb") as fb:
+            for raw_line in fb:
+                # Fields are separated by literal spaces; names may contain other Unicode spaces.
+                left, sep, right = raw_line.rstrip(b"\n").partition(b" - ")
                 if not sep:
                     continue
-                fields = left.split()
-                other = right.split()
+                fields = [os.fsdecode(x) for x in left.split(b" ")]
+                other = [os.fsdecode(x) for x in right.split(b" ")]
+                pass  # fields are separated by literal spaces only
                 if len(fields) < 5 or not other:
                     continue
                 mount = fields[4]
@@ -2809,11 +2813,11 @@ class PitrStore:
             if syncfs_deferred:
                 # Every restored file must be durable before the tree is published.
                 # Any failure here aborts the restore; nothing is published.
+                fd, syncfs_fd = syncfs_fd, None
                 try:
-                    _syncfs_fd(syncfs_fd)  # type: ignore[arg-type]
+                    _syncfs_fd(fd)  # type: ignore[arg-type]
                 finally:
-                    os.close(syncfs_fd)  # type: ignore[arg-type]
-                    syncfs_fd = None
+                    os.close(fd)  # type: ignore[arg-type]
 
             dest = os.path.abspath(target_dir if promote else to_dir)  # type: ignore[arg-type]
             if not promote:
@@ -2873,8 +2877,11 @@ class PitrStore:
             if syncer is not None:
                 syncer.close()
             if syncfs_fd is not None:
-                os.close(syncfs_fd)
-                syncfs_fd = None
+                fd, syncfs_fd = syncfs_fd, None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 

@@ -170,7 +170,7 @@ class RestoreHistoryPerformanceTests(unittest.TestCase):
             return real_syncfs_fd(fd)
 
         dest = self.root / "out-syncfs"
-        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True),                 mock.patch.object(p, "_syncfs_fd", side_effect=fail_syncfs):
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), mock.patch.object(p, "_syncfs_supported_fs", return_value=True),                 mock.patch.object(p, "_syncfs_fd", side_effect=fail_syncfs):
             with self.assertRaises(OSError) as cm:
                 self.store.restore("latest", to_dir=str(dest))
         self.assertEqual(cm.exception.errno, errno.EIO)

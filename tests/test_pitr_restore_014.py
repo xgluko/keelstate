@@ -70,7 +70,7 @@ class RestoreFollowupTests(unittest.TestCase):
     def test_syncfs_restore_matches_per_file_fsync_restore(self):
         self.small_files()
         self.store.snapshot(str(self.src))
-        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True):
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), mock.patch.object(p, "_syncfs_supported_fs", return_value=True):
             self.store.restore("latest", to_dir=str(self.root / "syncfs"))
         with mock.patch.object(p, "_syncfs_reports_errors", return_value=False):
             self.store.restore("latest", to_dir=str(self.root / "fsync"))
@@ -100,7 +100,7 @@ class RestoreFollowupTests(unittest.TestCase):
                 events.append("rename")
             return real_rename(a, b)
 
-        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), mock.patch.object(p, "_syncfs_supported_fs", return_value=True), \
                 mock.patch.object(p, "_syncfs_fd", side_effect=syncfs), \
                 mock.patch.object(p.os, "open", side_effect=opener), \
                 mock.patch.object(p.os, "rename", side_effect=rename):
@@ -137,7 +137,7 @@ class RestoreFollowupTests(unittest.TestCase):
                             self.assertIn((st.st_dev, st.st_ino), synced, str(f))
                 return real_rename(a, b)
 
-            with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
+            with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), mock.patch.object(p, "_syncfs_supported_fs", return_value=True), \
                     mock.patch.object(p, "_syncfs_fd", side_effect=unavailable), \
                     mock.patch.object(p.os, "fsync", side_effect=tracking), \
                     mock.patch.object(p.os, "rename", side_effect=rename):
@@ -160,7 +160,7 @@ class RestoreFollowupTests(unittest.TestCase):
             return real(fd)
 
         before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
-        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), mock.patch.object(p, "_syncfs_supported_fs", return_value=True), \
                 mock.patch.object(p, "_syncfs_fd", side_effect=fail):
             with self.assertRaises(OSError):
                 self.store.restore("latest", to_dir=str(dest))
@@ -185,7 +185,7 @@ class RestoreFollowupTests(unittest.TestCase):
                 order.append("write")
             return real_open(path, mode, *a, **k)
 
-        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), mock.patch.object(p, "_syncfs_supported_fs", return_value=True), \
                 mock.patch.object(p, "_open_syncfs_fd", side_effect=open_syncfs), \
                 mock.patch("builtins.open", side_effect=tracked_open):
             self.store.restore("latest", to_dir=str(self.root / "out"))
@@ -246,7 +246,8 @@ class RestoreFollowupTests(unittest.TestCase):
             original(reader)
             readers.append(reader.staged is not None)
 
-        with mock.patch.object(p._ChunkReader, "_stage_next", spy):
+        with mock.patch.object(p._ChunkReader, "_stage_next", spy), \
+                mock.patch.object(p, "_available_cpus", return_value=4):
             self.store.restore("latest", to_dir=str(self.root / "parallel"))
             self.assertTrue(self.store.restore("latest", verify_only=True)["verified"])
         self.assertIn(True, readers, "decode windows were not pipelined")
