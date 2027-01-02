@@ -83,6 +83,7 @@ nav:
       - How we built Keelstate: blog/how-we-built-keelstate.md
   - Reference:
       - Known Issues: known-issues.md
+      - Daemon parity vectors: daemon-parity-vectors.md
       - README Details: readme-details.md
       - Troubleshooting: troubleshooting.md
   - Experimental:

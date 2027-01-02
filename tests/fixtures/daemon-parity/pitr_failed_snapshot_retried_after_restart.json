@@ -1,0 +1,352 @@
+{
+  "schema": "keelstate.daemon-parity/v1",
+  "name": "pitr_failed_snapshot_retried_after_restart",
+  "summary": "Deferred PITR: a failing snapshot keeps pitr_pending; the next daemon run completes it.",
+  "setup": {
+    "preset": "fresh",
+    "idle_unmount_secs": 310
+  },
+  "runs": [
+    [
+      {
+        "t": 0,
+        "actions": []
+      },
+      {
+        "t": 80,
+        "actions": [
+          {
+            "type": "write",
+            "path": "image.png",
+            "value": "synthetic image"
+          }
+        ]
+      },
+      {
+        "t": 300,
+        "actions": []
+      },
+      {
+        "t": 610,
+        "actions": [
+          {
+            "type": "set",
+            "key": "fail_snapshot",
+            "value": true
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "t": 5000,
+        "actions": [
+          {
+            "type": "set",
+            "key": "fail_snapshot",
+            "value": false
+          }
+        ]
+      },
+      {
+        "t": 5020,
+        "actions": []
+      }
+    ]
+  ],
+  "expect": {
+    "calls": [
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--json": true
+        },
+        "op": "status"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--expect-epoch": "9",
+          "--json": true,
+          "--profile": "mirror",
+          "--reuse-if-owner": true
+        },
+        "op": "promote"
+      },
+      {
+        "args": [
+          "export"
+        ],
+        "flags": {
+          "--dataset": "test-dataset",
+          "--flush-cmd": "fake-grailctl flush --config $ROOT/config.json --dataset {dataset} --json --skip-owner-update",
+          "--manifest": "$ROOT/manifest.json",
+          "--target-root": "$ROOT/mnt"
+        },
+        "op": "export"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--json": true
+        },
+        "op": "status"
+      },
+      {
+        "args": [
+          "export"
+        ],
+        "flags": {
+          "--dataset": "test-dataset",
+          "--flush-cmd": "fake-grailctl flush --config $ROOT/config.json --dataset {dataset} --json --skip-owner-update",
+          "--manifest": "$ROOT/manifest.json",
+          "--target-root": "$ROOT/mnt"
+        },
+        "op": "export"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--json": true
+        },
+        "op": "status"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--epoch": "10",
+          "--json": true,
+          "--pitr-interval-secs": "0",
+          "--skip-owner-update": true
+        },
+        "op": "flush"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--json": true
+        },
+        "op": "unmount"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--json": true
+        },
+        "op": "status"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--expect-epoch": "10",
+          "--json": true,
+          "--profile": "mirror",
+          "--reuse-if-owner": true
+        },
+        "op": "promote"
+      },
+      {
+        "args": [
+          "export"
+        ],
+        "flags": {
+          "--dataset": "test-dataset",
+          "--flush-cmd": "fake-grailctl flush --config $ROOT/config.json --dataset {dataset} --json --skip-owner-update",
+          "--manifest": "$ROOT/manifest.json",
+          "--target-root": "$ROOT/mnt"
+        },
+        "op": "export"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--json": true
+        },
+        "op": "status"
+      },
+      {
+        "args": [],
+        "flags": {
+          "--config": "$ROOT/config.json",
+          "--dataset": "test-dataset",
+          "--epoch": "11",
+          "--json": true,
+          "--skip-owner-update": true
+        },
+        "op": "flush"
+      }
+    ],
+    "events": [
+      {
+        "event": "start",
+        "mode": "watch"
+      },
+      {
+        "event": "priority_cadence",
+        "interval_secs": 90,
+        "reason": "no_priority_datasets",
+        "status": "fallback",
+        "tier": null
+      },
+      {
+        "event": "budget_tier",
+        "interval_secs": 300,
+        "tier": "normal",
+        "used_class_a": 0
+      },
+      {
+        "budget_tier": "normal",
+        "dataset": "test-dataset",
+        "epoch": 10,
+        "event": "synced",
+        "files_copied": 1,
+        "files_skipped": 0,
+        "scrub_repaired": 0,
+        "scrubbed_ok": 0
+      },
+      {
+        "budget_tier": "normal",
+        "dataset": "test-dataset",
+        "epoch": 10,
+        "event": "synced",
+        "files_copied": 1,
+        "files_skipped": 0,
+        "scrub_repaired": 0,
+        "scrubbed_ok": 0
+      },
+      {
+        "dataset": "test-dataset",
+        "event": "pitr_deferred_retry",
+        "rc": 0,
+        "reason": "snapshot_failed",
+        "retry_in_s": 60
+      },
+      {
+        "dataset": "test-dataset",
+        "event": "idle_unmount"
+      },
+      {
+        "event": "start",
+        "mode": "watch"
+      },
+      {
+        "budget_tier": "normal",
+        "dataset": "test-dataset",
+        "epoch": 11,
+        "event": "synced",
+        "files_copied": 0,
+        "files_skipped": 3,
+        "scrub_repaired": 0,
+        "scrubbed_ok": 0
+      },
+      {
+        "before_unmount": false,
+        "dataset": "test-dataset",
+        "event": "pitr_deferred_done",
+        "result": "snapshot"
+      }
+    ],
+    "volume": {
+      "epoch": 11,
+      "flushed_at": "2027-01-02T05:06:15+00:00",
+      "host_id": "test-host",
+      "pitr_head_txg": 2,
+      "pitr_last_snapshot_ts": 1798866375.818559,
+      "status": "mounted"
+    },
+    "dataset": {
+      "failures": 0,
+      "known_epoch": 11,
+      "last_fp": "<opaque>",
+      "last_mount_ts": 1798866375.818559,
+      "last_sync_files_copied": 0,
+      "last_sync_ts": 1798866375.818559,
+      "mounted": true,
+      "recent_sync_ts": [
+        1798866375.818559
+      ]
+    },
+    "snapshots": 2,
+    "snapshot_matches_live": true,
+    "last_snapshot": {
+      "image.png": "synthetic image",
+      "initial.txt": "initial",
+      "__db": "db0"
+    },
+    "runs": [
+      {
+        "calls": 8,
+        "volume": {
+          "epoch": 10,
+          "flushed_at": "2027-01-02T03:53:05+00:00",
+          "host_id": "test-host",
+          "pitr_head_txg": 1,
+          "pitr_last_snapshot_ts": 1798861375.818559,
+          "status": "unmounted"
+        },
+        "dataset": {
+          "failures": 0,
+          "known_epoch": 10,
+          "last_fp": "<opaque>",
+          "last_mount_ts": 1798861375.818559,
+          "last_sync_files_copied": 1,
+          "last_sync_ts": 1798861675.818559,
+          "mounted": false,
+          "pitr_failures": 1,
+          "pitr_pending": {
+            "since": 1798861675.818559,
+            "snapshot_before": 1798861375.818559
+          },
+          "pitr_retry_ts": 1798862045.818559,
+          "recent_sync_ts": [
+            1798861375.818559,
+            1798861675.818559
+          ]
+        },
+        "snapshots": 1
+      },
+      {
+        "calls": 13,
+        "volume": {
+          "epoch": 11,
+          "flushed_at": "2027-01-02T05:06:15+00:00",
+          "host_id": "test-host",
+          "pitr_head_txg": 2,
+          "pitr_last_snapshot_ts": 1798866375.818559,
+          "status": "mounted"
+        },
+        "dataset": {
+          "failures": 0,
+          "known_epoch": 11,
+          "last_fp": "<opaque>",
+          "last_mount_ts": 1798866375.818559,
+          "last_sync_files_copied": 0,
+          "last_sync_ts": 1798866375.818559,
+          "mounted": true,
+          "recent_sync_ts": [
+            1798866375.818559
+          ]
+        },
+        "snapshots": 2
+      }
+    ]
+  }
+}

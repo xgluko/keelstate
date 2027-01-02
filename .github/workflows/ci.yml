@@ -46,6 +46,7 @@ jobs:
           python3 tests/test_ci_coverage.py
           python3 tests/test_priority_cadence.py
           python3 tests/test_resume_idle_epoch.py
+          python3 tests/test_daemon_parity_vectors.py
 
       - name: Scorecard harness starts (no benchmarks)
         run: |
