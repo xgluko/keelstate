@@ -3512,11 +3512,52 @@ SCRATCH_COPY_REAL = False
 
 def estimate_scratch_free_bytes(dataset_roles, virtual_bytes: int, tune_props: bool = False) -> int:
     """Estimate physical space needed by the sparse scratch image, not its virtual capacity."""
-    total = sum(max(0, int(info.get("total_bytes", 0) or 0)) for info in dataset_roles.values())
-    files = sum(max(0, int(info.get("file_count", 0) or 0)) for info in dataset_roles.values())
-    required = 128 * MIB + total + total // 8 + files * 4096
+    sizes = []
+    file_count = 0
+    for info in dataset_roles.values():
+        mp = info.get("mountpoint")
+        if not mp:
+            size = max(0, int(info.get("total_bytes", 0) or 0))
+            file_count += max(0, int(info.get("file_count", 0) or 0))
+            sizes.append(size)
+            continue
+        size = 0
+        root = Path(mp)
+        if SCRATCH_COPY_REAL:
+            for src_dir, _dirs, fnames in os.walk(root):
+                for fn in fnames:
+                    try:
+                        st = (Path(src_dir) / fn).lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        size += st.st_size
+                        file_count += 1
+        else:
+            inv = _collect_dataset_files(root)
+
+            def length(fp):
+                try:
+                    st = fp.lstat()
+                    return st.st_size if stat.S_ISREG(st.st_mode) else None
+                except OSError:
+                    return None
+
+            for fp in inv["small"] + inv["large"]:
+                n = length(fp)
+                if n is not None:
+                    size += n
+                    file_count += 1
+            sql = [n for n in (length(fp) for fp in inv["sqlite"]) if n is not None]
+            for n in sql[:2]:
+                # SQLite replay writes at least 100 records of roughly 1700 bytes.
+                size += max(n, 100 * 1700)
+                file_count += 1
+        sizes.append(size)
+    total = sum(sizes)
+    required = 128 * MIB + total + total // 8 + file_count * 4096
     if tune_props and SCRATCH_COPY_REAL:
-        largest = max([max(0, int(info.get("total_bytes", 0) or 0)) for info in dataset_roles.values()] or [0])
+        largest = max(sizes or [0])
         # One rewritten arm is resident at a time; allow for COW rewrites and metadata.
         required += 128 * MIB + largest + total // 4
     return min(required, virtual_bytes + 128 * MIB)
@@ -4358,7 +4399,8 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
                     finally:
                         run_cmd(["zfs", "destroy", "-r", ds], check=False)
                         _wait_pool_idle(pool)
-                done_pairs += 1
+                if not low_disk:
+                    done_pairs += 1
             b = res["baseline"]
 
             def paired(m, key):

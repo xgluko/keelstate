@@ -158,6 +158,24 @@ class TestLowDiskPreflight(unittest.TestCase):
                 self.assertFalse(t._ensure_props_arm_space(scratch, info))
 
 
+    def test_scratch_estimate_uses_only_files_replayed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Sparse file metadata is enough: estimation must not read file contents.
+            for i in range(3):
+                with open(root / ("db%d.sqlite" % i), "wb") as f:
+                    f.truncate(100 * t.MIB)
+            (root / "real.bin").write_bytes(b"x" * (300 * 1024))
+            roles = {"p/data": {"mountpoint": str(root), "total_bytes": 300 * t.MIB}}
+            with mock.patch.object(t, "SCRATCH_COPY_REAL", False):
+                synthetic = t.estimate_scratch_free_bytes(roles, 2 * t.GIB)
+            with mock.patch.object(t, "SCRATCH_COPY_REAL", True):
+                real = t.estimate_scratch_free_bytes(roles, 2 * t.GIB)
+            self.assertGreaterEqual(synthetic, 128 * t.MIB + 200 * t.MIB)
+            self.assertLess(real - synthetic, 140 * t.MIB)
+            self.assertGreater(real - synthetic, 100 * t.MIB)
+
+
 class TestMonotonicVdevBytesRead(unittest.TestCase):
     def test_reads_cumulative_arc_and_direct_bytes_from_iostats(self) -> None:
         with tempfile.TemporaryDirectory() as td:
