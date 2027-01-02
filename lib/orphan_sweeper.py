@@ -497,9 +497,15 @@ class Sweeper:
         require(created, f"quarantine copy {qkey} already exists; retry the command",
                 "concurrent_change", 4)
         copied = self.store.list(qkey).get(qkey)
-        require(copied is not None and copied["size"] == meta["size"]
-                and self.store.same_content(key, qkey, meta["size"]),
-                f"quarantine copy of {key} could not be verified")
+        verified = (copied is not None and copied["size"] == meta["size"]
+                    and self.store.same_content(key, qkey, meta["size"]))
+        if not verified:
+            # Do not leave an unverified copy that later recovery could restore.
+            try:
+                self.store.delete(qkey)
+            except Exception:
+                pass
+            raise SweepError(f"quarantine copy of {key} could not be verified")
         return qkey
 
     def _restore(self, key, qkey, meta):
@@ -530,7 +536,12 @@ class Sweeper:
             key = seg_prefix + suffix
             present = snap["objects"].get(key)
             if present is None and sid in refs:
-                qkey, qmeta = copies[-1]
+                # Copies of one segment must agree; otherwise stop for inspection.
+                qkey, qmeta = max(copies, key=lambda c: c[1]["mtime"])
+                for other, ometa in copies:
+                    require(ometa["size"] == qmeta["size"]
+                            and (other == qkey or self.store.same_content(other, qkey, qmeta["size"])),
+                            f"quarantine copies of {key} differ; inspect {self.quarantine_root + suffix}/")
                 try:
                     outcome = self._restore(key, qkey, qmeta)
                 except Exception as exc:

@@ -50,16 +50,16 @@ error. The report lists these segments in `restored` and keeps them out of
 `restore_failed.quarantine` names the copy to recover from.
 
 Every later `--apply` inspects the quarantine first. A quarantined segment that
-is missing from `segments/` but referenced again, for example because a delayed
+is missing from `segments/` but referenced again (copies of one segment must be
+identical, otherwise the run stops for inspection), for example because a delayed
 WAL landed after the sweep, is restored and reported in `restored`. A copy is
 removed once it is older than the grace period and its segment is either still
 present or still unreferenced (`quarantine_expired`). Copies younger than that
 are listed in `quarantined`. Dry runs never write, restore or expire copies.
 
 If a DELETE fails with an unknown outcome, its quarantine copy is kept, because
-the DELETE may still complete later. Copies are created only if absent, and a
-copy reused from an earlier run is refreshed so the recovery period starts at
-the new deletion. Before expiring a copy whose segment is missing, the sweeper
+the DELETE may still complete later. Copies are created only if absent, and a copy that
+fails verification is removed again. Before expiring a copy whose segment is missing, the sweeper
 re-reads ownership, metadata and references; if the segment exists again, the
 copy is removed only when both are byte-identical.
 

@@ -214,6 +214,33 @@ class OrphanSweeperAtomicityTests(unittest.TestCase):
         self.assertEqual(r["quarantined"], copies)
         self.assertEqual(self.s3.data(copies[0]), self.fixture["fence/segments/05/0000000000000001/0000000000000005"])
 
+    def test_recovery_refuses_conflicting_copies(self):
+        old = self.s3.data(base.ORPHAN)
+        r = self.run_sweep(apply=True)
+        self.assertTrue(r["ok"], r)
+        self.s3.put(QPREFIX + "0000000000000002", bytes([old[0] ^ 1]) + old[1:], age=0)
+        self.s3.put(base.DS + "wal/00000000000000000099.sst",
+                    self.make_sst([base.extent(1, 5)]))
+        again = self.run_sweep(apply=True)
+        self.assertFalse(again["ok"], again)
+        self.assertEqual(again["restored"], [])
+        self.assertNotIn(base.ORPHAN, self.s3.objects)
+
+    def test_failed_copy_verification_leaves_no_copy(self):
+        original = self.s3.request
+
+        def request(method, key="", body=b"", query=None, extra_headers=None, **kw):
+            res = original(method, key, body, query, extra_headers, **kw)
+            if method == "PUT" and "x-amz-copy-source" in {k.lower() for k in (extra_headers or {})}:
+                self.s3.objects[key]["data"] = b"corrupt"
+            return res
+
+        self.s3.request = request
+        r = self.run_sweep(apply=True)
+        self.assertFalse(r["ok"], r)
+        self.assertIn(base.ORPHAN, self.s3.objects)
+        self.assertEqual(qcopies(self.s3), [])
+
 
 if __name__ == "__main__":
     unittest.main()
