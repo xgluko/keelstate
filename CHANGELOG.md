@@ -7,6 +7,9 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 ### Added
 - Reproducible scorecard harness in `bench/`: baseline-vs-candidate comparisons with AB/BA interleaving, an explicit `--cache-state cached|nocache` applied identically to both trees before every run and recorded in the result JSON, S3 request counts per phase, the 0.1.3 noise thresholds (max(2xMAD, 3%), zero tolerance for S3 request-count increases) and a machine-readable GO/NO-GO/INVALID verdict. `bench/rust_vs_python.py` compares a Rust binary with Python using the shared BENCH v1 workloads and writes dashboard-format metrics. See `bench/README.md`.
 
+### Fixed
+- Fleet sync daemon: dead-mount recovery of a deferred PITR snapshot left unmounted by a previous daemon (backlog discovered from `flushed_at`) is now bounded like the `rc=6 not_mounted` case. Repeated failed promote or export attempts, and exports that leave the volume unmounted, pause the dataset with `not_mounted_rc6_retry_exhausted` after 5 attempts instead of retrying forever. Admission deferrals (`rc=7`), transient promote failures and budget pauses are not counted; the counter is persisted across restarts and cleared by a successful snapshot.
+
 ## [0.1.3] - 2027-01-02
 
 > **Rust edition:** [Keelstate Rust v0.1.3](https://github.com/xgluko/keelstate-rs/releases/tag/v0.1.3) ships alongside this release with shared wire format and CLI parity (19.2×–37.4× faster startup, 8.5×–32.0× faster local metadata commands, 1.7×–2.5× faster S3/PITR operations, and 1.7×–6.6× lower Peak RSS).
