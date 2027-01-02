@@ -184,6 +184,51 @@ def save_state(path: Path, state: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+
+def reconcile_resume_epoch(
+    grailctl: str, cfg_path: str, ds_id: str, host_id: str, ds_state: Dict[str, Any], env: Dict[str, str]
+) -> Tuple[str, str]:
+    """Adopt the current R2 epoch when an operator resume is processed.
+
+    Resume used to only arm resume_accept_epoch, so an idle dataset (no dirty sync)
+    kept a stale known_epoch until its source changed again. This records the epoch
+    right away, using the existing read-only status check. It never mounts or promotes.
+
+    The epoch is adopted only when the R2 owner is this host or absent, so an epoch
+    owned by another host is never adopted. resume_accept_epoch stays set: the next
+    guarded sync still needs it, because status reports fenced for an unmounted local
+    volume whose registry epoch is older than the remote epoch (legitimate failback).
+    A transient status failure or a foreign owner leaves known_epoch unchanged.
+    """
+    safe, reason, st_json = check_standby_epoch_guard(grailctl, cfg_path, ds_id, host_id, ds_state, env)
+    if st_json.get("_transient"):
+        return "deferred_transient", reason
+    owner = st_json.get("r2_owner")
+    if owner not in (None, host_id):
+        return "rejected_foreign_owner", reason
+    if st_json.get("r2_epoch") is None:
+        return "deferred_no_epoch", reason
+    ds_state["known_epoch"] = st_json.get("r2_epoch")
+    return "adopted", reason
+
+
+def resume_accepts_unmounted_fence(
+    ds_state: Dict[str, Any], reason: str, st_json: Dict[str, Any], host_id: str
+) -> bool:
+    """After a resume reconciled known_epoch, status may report local_mount_fenced
+    (remote epoch above the unmounted local registry epoch) instead of
+    epoch_moved_externally. Accept it only for an operator resume, only when the R2
+    owner is this host or absent, only when the volume is not mounted here, and only
+    while the remote epoch is still the reconciled one."""
+    if not ds_state.get("resume_accept_epoch") or not reason.startswith("local_mount_fenced"):
+        return False
+    if st_json.get("r2_owner") not in (None, host_id) or st_json.get("mounted") is not False:
+        return False
+    known = ds_state.get("known_epoch")
+    r2_epoch = st_json.get("r2_epoch")
+    return known is not None and r2_epoch is not None and r2_epoch <= known
+
+
 def check_standby_epoch_guard(
     grailctl: str, cfg_path: str, ds_id: str, host_id: str, ds_state: Dict[str, Any], env: Dict[str, str]
 ) -> Tuple[bool, str, Dict[str, Any]]:
@@ -424,6 +469,11 @@ def main() -> int:
             # Operator explicitly resumes after failback: accept the current epoch on next check.
             state["datasets"][ds_id]["resume_accept_epoch"] = True
             state["datasets"][ds_id].pop("next_retry_ts", None)
+            outcome, why = reconcile_resume_epoch(
+                args.grailctl, args.config, ds_id, host_id, state["datasets"][ds_id], env
+            )
+            log_event(log_path, {"event": "resume_epoch_reconcile", "dataset": ds_id, "epoch_reconcile": outcome,
+                                 "reason": str(why)[:160], "known_epoch": state["datasets"][ds_id].get("known_epoch")})
 
     def priority_cadence() -> Dict[str, Any]:
         """Priority-lane interval from `keelstate cadence --priority`, with fallback to 90 s."""
@@ -839,6 +889,8 @@ def main() -> int:
         if (not safe and ds_st.get("resume_accept_epoch") and reason.startswith("epoch_moved_externally")
                 and status.get("r2_owner") in (None, host_id)):
             safe = True
+        if not safe and resume_accepts_unmounted_fence(ds_st, reason, status, host_id):
+            safe = True
         if ds_st.get("resume_accept_epoch") and safe and status.get("r2_owner") in (None, host_id):
             if status.get("r2_epoch") is not None:
                 ds_st["known_epoch"] = status.get("r2_epoch")
@@ -997,6 +1049,8 @@ def main() -> int:
         # Standby epoch-move guard BEFORE any mount or write
         safe, reason, st_json = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
         if not safe and ds_st.get("resume_accept_epoch") and (reason.startswith("epoch_moved_externally") or (reason.startswith("standby_took_over") and st_json.get("r2_owner") == host_id)):
+            safe = True
+        if not safe and resume_accepts_unmounted_fence(ds_st, reason, st_json, host_id):
             safe = True
         if ds_st.get("resume_accept_epoch") and safe and st_json.get("r2_owner") in (None, host_id):
             ds_st["known_epoch"] = st_json.get("r2_epoch")
@@ -1298,6 +1352,16 @@ def main() -> int:
     state["heartbeat_ts"] = time.time()
     save_state(state_path, state)
 
+    # Offline resume (daemon was stopped) only left resume_accept_epoch in the state file.
+    for ds in datasets:
+        ds_id = ds["dataset_id"]
+        ds_st = state["datasets"].get(ds_id) or {}
+        if args.mode == "watch" and ds_st.get("resume_accept_epoch") and ds_id not in args.resume_dataset:
+            outcome, why = reconcile_resume_epoch(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+            log_event(log_path, {"event": "resume_epoch_reconcile", "dataset": ds_id, "epoch_reconcile": outcome,
+                                 "reason": str(why)[:160], "known_epoch": ds_st.get("known_epoch"), "startup": True})
+    save_state(state_path, state)
+
     resume_req_path = state_path.parent / "resume-requests.json"
     while True:
         now = time.time()
@@ -1314,7 +1378,11 @@ def main() -> int:
                             state["datasets"][r_ds]["resume_accept_epoch"] = True
                             state["datasets"][r_ds].pop("next_retry_ts", None)
                             state["datasets"][r_ds]["failures"] = 0
-                            log_event(log_path, {"event": "resumed_by_operator", "dataset": r_ds})
+                            outcome, why = reconcile_resume_epoch(
+                                args.grailctl, args.config, r_ds, host_id, state["datasets"][r_ds], env
+                            )
+                            log_event(log_path, {"event": "resumed_by_operator", "dataset": r_ds, "epoch_reconcile": outcome,
+                                                 "reason": str(why)[:160], "known_epoch": state["datasets"][r_ds].get("known_epoch")})
                     save_state(state_path, state)
             except Exception:
                 pass

@@ -13,6 +13,7 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ### Fixed
 - Fleet sync daemon: dead-mount recovery of a deferred PITR snapshot left unmounted by a previous daemon (backlog discovered from `flushed_at`) is now bounded like the `rc=6 not_mounted` case. Repeated failed promote or export attempts, and exports that leave the volume unmounted, pause the dataset with `not_mounted_rc6_retry_exhausted` after 5 attempts instead of retrying forever. Admission deferrals (`rc=7`), transient promote failures and budget pauses are not counted; the counter is persisted across restarts and cleared by a successful snapshot.
+- Fleet sync daemon: an operator resume now reconciles `known_epoch` immediately, including for an idle dataset whose source does not change again, instead of waiting for the next dirty sync. The epoch is adopted only when the R2 owner is this host or absent; a foreign owner or a transient status failure leaves `known_epoch` unchanged. `resume_accept_epoch` stays set so a legitimate failback (status reports `fenced` for an unmounted local volume whose registry epoch is older than the remote epoch) is still accepted by the next guarded sync.
 
 ## [0.1.3] - 2027-01-02
 

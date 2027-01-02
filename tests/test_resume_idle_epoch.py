@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Regression tests: operator resume reconciles a stale known_epoch of an idle dataset.
+
+Roadmap 0.1.4 item 7. Uses the simulated watch loop of test_deferred_pitr_daemon,
+with a status command that reports fencing the way real grailctl status does:
+fenced when the remote epoch is above the local registry epoch or the remote owner
+is another host, including for an unmounted local volume.
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import test_deferred_pitr_daemon as base  # noqa: E402
+if "--daemon" in sys.argv:
+    base.DAEMON = str(Path(sys.argv[sys.argv.index("--daemon") + 1]).resolve())
+    del sys.argv[sys.argv.index("--daemon"):sys.argv.index("--daemon") + 2]
+
+DS = base.DS
+HOST = base.HOST
+
+
+class ResumeSim(base.Sim):
+    def __init__(self):
+        super().__init__()
+        self.status_fails = False
+        orig = self.command
+
+        def command(cmd, env, timeout=120):
+            c = [str(x) for x in cmd]
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and self.status_fails:
+                self.calls.append(("status", c))
+                return 1, {"ok": False, "error": "simulated status failure"}
+            rc, out = orig(cmd, env, timeout)
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0:
+                local = self.vol.get("epoch")
+                fenced = local is not None and (
+                    int(self.r2_epoch) > int(local) or (self.owner and self.owner != HOST))
+                out = dict(out, fenced=bool(fenced), local_epoch=local)
+            return rc, out
+        self.command = command
+
+    def idle_after_external_same_host_promote(self):
+        """Idle, unmounted dataset whose known_epoch was left behind by a promote on this host."""
+        self.legacy_unmounted()
+        self.no_pending_snapshot()
+        # Option-M style promote --reuse-if-owner on this host: owner.json and the local
+        # registry move to epoch 10, the daemon state still records known_epoch 9.
+        self.r2_epoch = 10
+        self.vol.update(status="unmounted", epoch=10)
+        self.save_vol()
+
+    def idle_after_failback(self):
+        """Standby promoted (epoch 10) and released back to this host; local registry is still 9."""
+        self.legacy_unmounted()
+        self.no_pending_snapshot()
+        self.r2_epoch = 10
+        self.owner = HOST
+        self.vol.update(status="unmounted", epoch=9)
+        self.save_vol()
+
+    def no_pending_snapshot(self):
+        # Snapshot taken after the last flush: nothing deferred is waiting, the dataset is idle.
+        self.vol["pitr_last_snapshot_ts"] = base.T0 + 400
+        self.save_vol()
+
+    def live_resume(self):
+        (self.statep.parent / "resume-requests.json").write_text(json.dumps([DS]))
+
+    def offline_resume(self):
+        st = json.loads(self.statep.read_text())
+        d = st["datasets"].setdefault(DS, {})
+        d.pop("paused_reason", None)
+        d["resume_accept_epoch"] = True
+        self.statep.write_text(json.dumps(st))
+
+    def events_list(self):
+        if not self.events.exists():
+            return []
+        return [json.loads(l) for l in self.events.read_text().splitlines() if l.strip()]
+
+
+class ResumeIdleEpochTests(unittest.TestCase):
+    def setUp(self):
+        self.sim = ResumeSim()
+        self.addCleanup(self.sim.close)
+
+    def test_live_resume_of_idle_dataset_reconciles_known_epoch(self):
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.run()
+        self.assertEqual(s.ds().get("known_epoch"), 10, s.ds())
+        self.assertNotIn("paused_reason", s.ds())
+        self.assertNotIn("promote", s.ops())
+
+    def test_offline_resume_of_idle_dataset_reconciles_known_epoch_at_startup(self):
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        s.offline_resume()
+        s.at(5000)
+        s.at(5040)
+        s.run()
+        self.assertEqual(s.ds().get("known_epoch"), 10, s.ds())
+        self.assertNotIn("paused_reason", s.ds())
+
+    def test_idle_resume_then_later_change_syncs_without_pause(self):
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "after resume"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("paused_reason", s.ds())
+        self.assertEqual(s.live.get("image.png"), "after resume")
+
+    def test_failback_clean_unmount_resume_is_accepted(self):
+        # Local registry epoch 9, remote epoch 10, same owner, unmounted: status says fenced.
+        s = self.sim
+        s.idle_after_failback()
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "after failback"))
+        s.at(6400)
+        s.at(7000)
+        s.at(7600)
+        s.run()
+        self.assertNotIn("paused_reason", s.ds(), s.events_list())
+        self.assertIn("promote", s.ops())
+        self.assertGreaterEqual(s.ds().get("known_epoch"), 10)
+
+    def test_failback_offline_resume_is_accepted(self):
+        s = self.sim
+        s.idle_after_failback()
+        s.offline_resume()
+        s.at(5000)
+        s.at(6000, lambda: s.write("image.png", "after failback"))
+        s.at(6400)
+        s.at(7000)
+        s.at(7600)
+        s.run()
+        self.assertNotIn("paused_reason", s.ds(), s.events_list())
+        self.assertIn("promote", s.ops())
+
+    def test_resume_does_not_adopt_epoch_owned_by_foreign_host(self):
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        s.owner = "standby"
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "while foreign"))
+        s.at(6400)
+        s.run()
+        self.assertEqual(s.ds().get("known_epoch"), 9, s.ds())
+        self.assertNotIn("promote", s.ops())
+        self.assertNotIn("flush", s.ops())
+
+    def test_offline_resume_does_not_adopt_epoch_owned_by_foreign_host(self):
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        s.owner = "standby"
+        s.offline_resume()
+        s.at(5000)
+        s.at(5040)
+        s.run()
+        self.assertEqual(s.ds().get("known_epoch"), 9, s.ds())
+        self.assertNotIn("promote", s.ops())
+
+    def test_transient_status_at_resume_keeps_known_epoch_and_marker(self):
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+
+        def resume():
+            s.status_fails = True
+            s.live_resume()
+        s.at(5000, resume)
+        s.at(5010, lambda: setattr(s, "status_fails", False))
+        s.run()
+        self.assertEqual(s.ds().get("known_epoch"), 9, s.ds())
+        self.assertTrue(s.ds().get("resume_accept_epoch"), s.ds())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
