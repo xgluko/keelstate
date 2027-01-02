@@ -84,6 +84,8 @@ nav:
   - Reference:
       - Known Issues: known-issues.md
       - Daemon parity vectors: daemon-parity-vectors.md
+      - Parity matrix 0.1.4: parity-matrix-0.1.4.md
+      - Release checklist 0.1.4: release-checklist-0.1.4.md
       - README Details: readme-details.md
       - Troubleshooting: troubleshooting.md
   - Experimental:
