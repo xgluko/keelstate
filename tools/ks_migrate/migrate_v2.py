@@ -27,6 +27,47 @@ PLANNED, FENCED, SEEDED, SYNCED, VERIFIED, CUTOVER, COMMITTED, ROLLED_BACK, REVE
     "PLANNED", "FENCED", "SEEDED", "SYNCED", "VERIFIED", "CUTOVER", "COMMITTED", "ROLLED_BACK", "REVERSE_REQUIRED")
 
 
+def _extract_sidecar_entries(tf: "tarfile.TarFile", dest: str) -> None:
+    """Extract a sidecar written by _write_sidecar (regular files, dirs, symlinks).
+
+    Member names must stay inside dest and no member may be written through a symlink.
+    Symlink targets are recreated verbatim (absolute or outward links such as venv /
+    node_modules links are ordinary content here), unlike tarfile's "data" filter which
+    rejects them and made reverse migration fail on volumes containing such links.
+    """
+    dest_abs = os.path.abspath(dest)
+    for m in tf.getmembers():
+        name = m.name
+        parts = [c for c in name.split("/") if c not in ("", ".")]
+        if name.startswith("/") or ".." in parts or "\x00" in name or not parts:
+            raise VerificationError(f"unsafe sidecar member name {name!r}")
+        target = os.path.join(dest_abs, *parts)
+        # Refuse to traverse a symlinked parent inside dest.
+        cur = dest_abs
+        for c in parts[:-1]:
+            cur = os.path.join(cur, c)
+            if os.path.islink(cur):
+                raise VerificationError(f"sidecar member {name!r} traverses a symlink")
+            if not os.path.isdir(cur):
+                os.mkdir(cur, 0o700)
+        if os.path.lexists(target):
+            raise VerificationError(f"duplicate sidecar member {name!r}")
+        if m.isdir():
+            os.mkdir(target, 0o700)
+        elif m.issym():
+            os.symlink(m.linkname, target)
+        elif m.islnk():
+            raise VerificationError(f"unexpected hard link in sidecar: {name!r}")
+        elif m.isfile():
+            src_f = tf.extractfile(m)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as out_f:
+                if src_f is not None:
+                    shutil.copyfileobj(src_f, out_f)
+        else:
+            raise VerificationError(f"unexpected sidecar member type for {name!r}")
+
+
 class MigrationError(RuntimeError):
     pass
 
@@ -484,7 +525,7 @@ class Migrator:
         os.makedirs(chk)
         try:
             with tarfile.open(fileobj=io.BytesIO(back), mode="r") as tf:
-                tf.extractall(chk, filter="data")
+                _extract_sidecar_entries(tf, chk)
             for rel, kind in omitted:
                 a, b = os.path.join(export_dir, rel), os.path.join(chk, rel)
                 if kind == "file" and (not os.path.isfile(b) or sha256_file(a) != sha256_file(b)):
