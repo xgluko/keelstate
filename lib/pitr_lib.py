@@ -2435,8 +2435,11 @@ class PitrStore:
         syncer: Optional[_RestoreSyncer] = None
         try:
             chunk_reader.enable_parallel(manifest, pack_cache)
+            # Keep sequential synchronization on FUSE, where concurrent fsync
+            # measurements were inconsistent across different restore sizes.
             if (not verify_only and os.name == "posix"
-                    and len(manifest["files"]) >= PARALLEL_RESTORE_MIN_FILES):
+                    and len(manifest["files"]) >= PARALLEL_RESTORE_MIN_FILES
+                    and not _source_is_fuse(stage_dir)):
                 try:
                     syncer = _RestoreSyncer()
                 except RuntimeError:
