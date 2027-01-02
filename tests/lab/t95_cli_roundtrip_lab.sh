@@ -19,6 +19,7 @@ sudo -n truncate -s 2G $W/pool.img
 sudo -n zpool create -f $POOL $W/pool.img
 sudo -n zfs create -o canmount=off -o mountpoint=none $POOL/bots
 export GRAIL_R2_ENDPOINT=http://127.0.0.1:$PORT GRAIL_R2_BUCKET=kb GRAIL_R2_PREFIX=p AWS_ACCESS_KEY_ID=demodemoaccess AWS_SECRET_ACCESS_KEY=demodemosecret
+export PYTHONPATH=/tmp/ks-rt-py
 export GRAIL_ALLOW_HTTP=1 ZEROFS_PASSWORD=lab-only-password GRAIL_ZEROFS_BIN=$ZBIN GRAIL_MASTER_KEY=lab-synthetic-master
 cat > $W/cfg-s3.json <<CFG
 {"schema_version":1,"host_id":"host-a","registry_dir":"$W/state-a","runtime_dir":"$W/rt-a","mount_root":"$W/mnt-a","zerofs_bin":"$ZBIN","ks_backend_guard":true,
@@ -30,7 +31,7 @@ cat > $W/cfg-zfs.json <<CFG
  "zfs":{"pool":"$POOL","parent_dataset":"bots","use_sudo":true},
  "r2":{"endpoint":"http://127.0.0.1:$PORT","bucket":"kb","prefix":"p","region":"auto","allow_http":true}}
 CFG
-PE="--preserve-env=GRAIL_CONFIG,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,GRAIL_R2_ENDPOINT,GRAIL_R2_BUCKET,GRAIL_R2_PREFIX,GRAIL_ALLOW_HTTP,ZEROFS_PASSWORD,GRAIL_ZEROFS_BIN"
+PE="--preserve-env=PYTHONPATH,GRAIL_CONFIG,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,GRAIL_R2_ENDPOINT,GRAIL_R2_BUCKET,GRAIL_R2_PREFIX,GRAIL_ALLOW_HTTP,ZEROFS_PASSWORD,GRAIL_ZEROFS_BIN"
 mig(){ timeout 900 sudo -n $PE env GRAIL_CONFIG=$GRAIL_CONFIG GRAIL_MASTER_KEY=$GRAIL_MASTER_KEY $K zfs-migrate "$@"; }
 owner(){ sudo -n cat $(find $W/s3 -name owner.json | head -1) | python3 -c 'import json,sys; r=json.load(sys.stdin); print("owner=%s epoch=%s backend=%s" % (r.get("owner"), r.get("epoch"), r.get("ks_backend")))'; }
 digest_root(){ sudo -n python3 -c "import sys; sys.path.insert(0,'$R/tools/ks_migrate'); from adapters import tree_digest; print(tree_digest(sys.argv[1]))" "$1"; }
