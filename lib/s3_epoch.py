@@ -50,6 +50,11 @@ class S3EpochError(Exception):
     exit_code: int = 5
 
 
+class S3UsageError(S3EpochError):
+    """Required usage accounting failed before sending the request."""
+    exit_code = 7
+
+
 class S3ConfigError(S3EpochError):
     exit_code = 2
 
@@ -275,6 +280,7 @@ class S3Client:
         extra_headers: Optional[Dict[str, str]] = None,
         timeout_override: Optional[float] = None,
         max_attempts_override: Optional[int] = None,
+        require_usage: bool = False,
     ) -> Tuple[int, Optional[str], bytes]:
         import http.client
 
@@ -340,11 +346,15 @@ class S3Client:
                         deltas[sub_op] = 1
                     r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas)
                 except Exception as exc:
+                    if require_usage:
+                        raise S3UsageError("R2 usage could not be recorded") from exc
                     # record_ops handles lock contention via the local spill first.
                     try:
                         print(f"WARNING: R2 usage accounting failed: {exc}", file=sys.stderr)
                     except (OSError, ValueError):
                         pass  # stderr may also be unavailable
+            elif require_usage:
+                raise S3UsageError("R2 usage accounting is unavailable")
             if self.write_binding is not None and method.upper() not in ("GET", "HEAD"):
                 self.write_binding.check_write(self.endpoint, self.bucket, key,
                                                allow_ring_repair=self.allow_ring_repair)

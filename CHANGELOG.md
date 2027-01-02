@@ -8,6 +8,7 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 - Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history.
 
 ### Changed
+- Hardened `sweep-orphans` with owner and PITR epoch checks, compacted SST change detection, fresh reference checks before each deletion, continuous monthly Class A limits and an optional `--max-class-a` cap. The sweeper checks for `cryptography>=44` before contacting storage.
 - Faster PITR restore and verification through concurrent file synchronization and chunk decoding, single-pass snapshot reads, and faster history listing and pruning. Prune reuses verified manifests only when the current listing confirms the same pack ETag. Storage format, encryption and restore durability are unchanged.
 - Faster PITR snapshots, verification and restore on stock ZeroFS 2.3.7: large snapshots compress chunks in parallel, small files on FUSE are read concurrently, and verification and restore reuse the downloaded pack containing the manifest. The PITR storage format and existing integrity checks are unchanged.
 - `keelstate reconcile --autostart` restarts independent datasets concurrently (up to three by default) on stock ZeroFS 2.3.7, preserving per-dataset locks, ownership checks and output order. Use `--parallel N` to set the limit or `--parallel 1` for sequential restarts.
@@ -16,7 +17,7 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 - `status` warns on stderr when S3/R2 state is unavailable and adds `--fail-on-remote-error` for a nonzero exit code. Default exit codes are unchanged.
 - The CLI warns on stderr about ignored `pitr` configuration and misplaced top-level `pitr_enabled` settings.
 - Restoring with an incorrect master key, and automatic snapshots that fail because `cryptography` is missing, now produce actionable diagnostics.
-- Documentation and CLI messages now consistently specify `cryptography>=51.0.1`, matching `requirements.txt` and `pyproject.toml`.
+- PITR documentation and CLI messages now specify `cryptography>=51.0.1`, matching `requirements.txt` and `pyproject.toml`.
 
 ## [0.1.2] - 2027-01-01
 

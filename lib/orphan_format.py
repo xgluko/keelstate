@@ -8,6 +8,8 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.util
+import importlib.metadata
+import re
 import struct
 
 
@@ -25,13 +27,20 @@ def _need(cond, message):
 
 
 def dependencies():
+    message = "orphan sweeper requires cryptography>=44; install keelstate[history]"
     try:
+        import cryptography
+        try:
+            version = importlib.metadata.version("cryptography")
+        except importlib.metadata.PackageNotFoundError:
+            version = cryptography.__version__
+        match = re.fullmatch(r"([0-9]+)(?:\.[0-9]+)*(?:\.post[0-9]+)?(?:\+[a-zA-Z0-9._-]+)?", version)
+        if not match or int(match[1]) < 44:
+            raise UnavailableError(message)
         from cryptography.hazmat.primitives.kdf.argon2 import Argon2id  # noqa: F401
         from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305  # noqa: F401
-    except ImportError as exc:
-        raise UnavailableError(
-            "orphan sweeper requires cryptography>=51.0.1 (install keelstate[history])"
-        ) from exc
+    except (ImportError, OSError) as exc:
+        raise UnavailableError(message) from exc
 
 
 class Flat:
