@@ -482,6 +482,22 @@ class OrphanSweeperTests(unittest.TestCase):
         p.restore("1", to_dir=str(restored))
         self.assertEqual((restored / "data.txt").read_bytes(), b"historical snapshot content\n")
 
+    def test_migration_sidecar_is_tolerated_and_never_deleted(self):
+        self.snapshots()
+        side = PREFIX + "pitr/fence/migration-sidecar/cli-abc-0123.tar"
+        self.s3.put(side, b"encrypted sidecar")
+        before = {k: v for k, v in self.s3.contents().items() if k.startswith(PREFIX + "pitr/")}
+        dry = self.run_sweep()
+        self.assertTrue(dry["ok"], dry)
+        r = self.run_sweep(apply=True)
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn(side, [d["key"] for d in r["deleted"]])
+        self.assertEqual({k: v for k, v in self.s3.contents().items() if k.startswith(PREFIX + "pitr/")}, before)
+        odd = PREFIX + "pitr/fence/migration-sidecar/nested/x.tar"
+        self.s3.put(odd, b"?")
+        self.assert_aborted(self.run_sweep(apply=True), reason="pitr_unsupported")
+        self.assertIn(odd, self.s3.contents())
+
     def put_ring(self, ring):
         ring["sha256"] = pitr_lib.compute_canonical_sha256(ring)
         self.s3.put(PREFIX + "pitr/fence/ring.json", json.dumps(ring).encode())

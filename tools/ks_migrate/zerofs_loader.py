@@ -14,6 +14,7 @@ The caller must hold the migration fence (owner = ks-migration sentinel) so no p
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import pwd
@@ -93,6 +94,40 @@ def _write_pid_record(pid_file: str, rec: Dict[str, Any]) -> None:
         pass
 
 
+
+def _die_with_parent_bin(zerofs_bin: str, rdir: str) -> str:
+    """Wrapper so each ZeroFS child gets SIGTERM when the process that started it dies (kill/crash of zfs-migrate)."""
+    if not sys.platform.startswith("linux"):
+        return zerofs_bin
+    real = shutil.which(zerofs_bin) or zerofs_bin
+    if not os.path.isabs(real):
+        return zerofs_bin
+    w = os.path.join(rdir, "zerofs-pdeath")
+    creator = os.getpid()
+    with open(w, "w") as f:
+        f.write("#!/usr/bin/env python3\n"
+                "import ctypes, os, signal, sys\n"
+                "ppid = %d\n"
+                "ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG\n"
+                "if os.getppid() != ppid:\n"
+                "    sys.exit(143)\n"
+                "os.execv(%r, [%r] + sys.argv[1:])\n" % (creator, real, real))
+    os.chmod(w, 0o755)
+    return w
+
+
+def _exit_with_parent() -> None:
+    """Worker (sudo path): terminate like Ctrl-C/SIGTERM when the zfs-migrate parent dies."""
+    if not sys.platform.startswith("linux"):
+        return
+    ppid = int(os.environ.get("KS_MIGRATE_PARENT_PID") or os.getppid())
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)
+    except Exception:
+        return
+    if os.getppid() != ppid:
+        os.kill(os.getpid(), signal.SIGTERM)
+
 def _run_zerofs_op(lib: Any, cfg: Dict[str, Any], s3_url: str, zerofs_bin: str, workdir: str,
                    data_subdir: str, op: str, src_dir: Optional[str] = None,
                    dest_dir: Optional[str] = None, pid_file: Optional[str] = None) -> Dict[str, Any]:
@@ -104,6 +139,7 @@ def _run_zerofs_op(lib: Any, cfg: Dict[str, Any], s3_url: str, zerofs_bin: str, 
     cfg_path = os.path.join(rdir, "zerofs.toml")
     sock_9p, sock_rpc = os.path.join(rdir, "9.sock"), os.path.join(rdir, "r.sock")
     srv_log = os.path.join(workdir, "zerofs-srv.log")
+    zerofs_bin = _die_with_parent_bin(zerofs_bin, rdir)
     mnt_log = os.path.join(workdir, "zerofs-mnt.log")
     lib.write_zerofs_toml(cfg_path=cfg_path, cfg=cfg, s3_url=s3_url,
                           cache_dir=os.path.join(rdir, "cache"), sock_9p=sock_9p, sock_rpc=sock_rpc,
@@ -279,7 +315,7 @@ class ZeroFsLiveLoader:
 
         # Never leave extra_groups=None (which would inherit root's supplementary groups).
         extra_groups: List[int] = []
-        env = dict(os.environ)
+        env = dict(os.environ, KS_MIGRATE_PARENT_PID=str(os.getpid()))
         try:
             pw = pwd.getpwuid(uid)
             env["HOME"] = pw.pw_dir
@@ -355,6 +391,7 @@ class ZeroFsLiveLoader:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
         import bot_ws_lib
+        _exit_with_parent()
         req = json.loads(sys.stdin.read())
         out = _run_zerofs_op(
             bot_ws_lib, req["cfg"], req["s3_url"], req["zerofs_bin"], req["workdir"],
