@@ -35,8 +35,50 @@ Enabling it without `--apply` performs a dry run. `--apply` without
 S3 deletion is not an atomic transaction with ownership or manifest changes.
 Each final read covers a different point in time. A change after the relevant
 read can still race with DELETE, even while the other checks are running.
-Run destructive sweeps only during a maintenance window. A delayed upload
-that lands after a sweep is left for a later sweep.
+
+## Quarantine and restore
+
+To make such a race recoverable, `--apply` first copies each candidate with a
+server-side copy to `<prefix>_grail_meta/<dataset>/orphan-quarantine/<segment>/<copy-id>` (a separate copy for every deletion), outside
+the dataset and PITR roots, and verifies the copy byte for byte. It repeats the
+final checks, then deletes the segment. After the DELETE it lists the key and
+checks ownership, metadata and references again. If anything changed, or the
+check itself fails, the segment is written back from quarantine with a conditional
+PUT (`If-None-Match: *`), so an object that reappeared is never overwritten.
+The run then stops with `concurrent_change` or the original error.
+Segments larger than 256 MiB are not restored automatically. In that case the
+run stops with `restore_failed`, the copy stays in quarantine, and the segment
+must be restored manually from that copy. The report lists these segments in `restored` and keeps them out of
+`deleted`. If the restore fails, the run stops with `restore_failed` and
+`restore_failed.quarantine` names the copy to recover from.
+
+Every later `--apply` inspects the quarantine first. A quarantined segment that
+is missing from `segments/` but referenced again (copies of one segment must be
+identical, otherwise the run stops for inspection), for example because a delayed
+WAL landed after the sweep, is restored and reported in `restored`. A copy is
+removed once it is older than the grace period and its segment is either still
+present or still unreferenced (`quarantine_expired`). Copies younger than that
+are listed in `quarantined`. Dry runs never write, restore or expire copies.
+
+If a DELETE fails with an unknown outcome, its quarantine copy is kept, because
+the DELETE may still complete later. Copies are created only if absent, and a copy that
+fails verification is removed again. Before expiring a copy whose segment is missing, the sweeper
+re-reads ownership, metadata and references; if the segment exists again, the
+copy is never removed while the segment exists, because the copy may belong to a
+deletion that is still in progress. The retention period is counted from an
+empty marker `<copy>.retained` written after the DELETE.
+
+Each deletion adds one copy, a listing, verification reads and the post-delete
+checks, so an apply run uses more Class A requests than before.
+
+If the Class A budget runs out during the checks after DELETE, the run stops
+with the budget error and does not restore. The deletion is listed in
+`unverified_deletes`, and its copy stays in quarantine. The next `--apply` run
+restores the segment if it is referenced again.
+
+A reference that appears only after the quarantine copy has expired cannot be
+restored automatically. Run destructive sweeps during a maintenance window.
+A delayed upload that lands after a sweep is left for a later sweep.
 
 ## Options and credentials
 
@@ -164,6 +206,7 @@ deletions are listed in `deleted`.
 | `class_a_budget_exhausted` | 7 | Another Class A request would exceed `--max-class-a` |
 | `r2_usage_unavailable` | 7 | The sweeper could not check or record usage |
 | `sweeper_unavailable` | 3 | A required dependency is missing or too old |
+| `restore_failed` | 6 | A deleted segment had to be restored and the restore failed; recover it from the quarantine copy named in the report |
 
 See [Troubleshooting the 0.1.3 commands](troubleshooting.md#troubleshooting-the-013-commands) for recovery steps.
 
@@ -173,6 +216,7 @@ See [Troubleshooting the 0.1.3 commands](troubleshooting.md#troubleshooting-the-
 python3 tests/test_orphan_sweeper.py
 python3 tests/test_orphan_sweeper_faults.py
 python3 tests/test_orphan_sweeper_hardening.py
+python3 tests/test_orphan_sweeper_atomicity.py
 ```
 
 The tests use a fixture created by stock ZeroFS 2.3.7 from synthetic data. The

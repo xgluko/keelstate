@@ -141,6 +141,8 @@ def counter(epoch, counter_):
 
 
 class MemoryS3:
+    bucket = "bkt"
+
     def __init__(self, data):
         self.objects = {}
         self.calls = []
@@ -196,6 +198,17 @@ class MemoryS3:
                 a, b = map(int, headers["range"].removeprefix("bytes=").split("-"))
                 return 206, o["etag"], o["data"][a:b + 1]
             return 200, o["etag"], o["data"]
+        if method == "PUT" and "x-amz-copy-source" in headers:
+            from urllib.parse import unquote
+            src = unquote(headers["x-amz-copy-source"]).split("/", 2)[2]
+            if src not in self.objects:
+                return 404, None, b""
+            if headers.get("x-amz-copy-source-if-match", self.objects[src]["etag"]) != self.objects[src]["etag"]:
+                return 412, None, b""
+            if headers.get("if-none-match") == "*" and key in self.objects:
+                return 412, None, b""
+            self.put(key, self.objects[src]["data"], age=0)
+            return 200, self.objects[key]["etag"], b"<CopyObjectResult/>"
         if method == "PUT":
             if headers.get("if-none-match") == "*" and key in self.objects:
                 return 412, None, b""
@@ -350,7 +363,17 @@ class OrphanSweeperTests(unittest.TestCase):
         r = self.run_sweep(apply=True)
         self.assertTrue(r["ok"], r)
         before.pop(ORPHAN)
-        self.assertEqual(self.s3.contents(), before)
+        copies = [k for k in self.s3.objects if not k.endswith((".verified", ".retained")) and k.startswith(
+            PREFIX + "_grail_meta/fence/orphan-quarantine/05/0000000000000001/0000000000000005/")]
+        self.assertEqual(len(copies), 1)
+        quarantine = copies[0]
+        self.assertEqual(self.s3.data(quarantine), self.fixture["fence/segments/05/0000000000000001/0000000000000005"])
+        self.assertIn(quarantine + ".verified", self.s3.objects)
+        after = self.s3.contents()
+        after.pop(quarantine)
+        after.pop(quarantine + ".verified")
+        after.pop(quarantine + ".retained")
+        self.assertEqual(after, before)
         again = self.run_sweep(apply=True)
         self.assertTrue(again["ok"], again)
         self.assertEqual(again["deleted"], [])
@@ -603,9 +626,13 @@ class OrphanSweeperTests(unittest.TestCase):
         self.s3.fault = lambda m, k, q: (500, None, b"") if m == "DELETE" else None
         before = self.s3.contents()
         r = self.run_sweep(apply=True)
-        self.assert_aborted(r, before, "delete_failed")
+        # Every DELETE fails here, including removal of the redundant copy.
+        left = {k: v for k, v in self.s3.contents().items() if "/orphan-quarantine/" not in k}
+        self.assertEqual(left, before)
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(r["reason"], "delete_failed")
         self.assertEqual(r["delete_outcome_unknown"], ORPHAN)
-        self.assertEqual(sum(c[0] == "DELETE" for c in self.s3.calls), 1)
+        self.assertEqual([c[1] for c in self.s3.calls if c[0] == "DELETE"], [ORPHAN])
 
     def test_delete_limit(self):
         extra = segkey(1, 90)

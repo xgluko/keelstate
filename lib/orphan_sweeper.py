@@ -6,6 +6,7 @@ no storage requests. Enabled invocations are dry-runs unless --apply is given.
 from __future__ import annotations
 
 import argparse
+import secrets
 import hashlib
 import json
 import math
@@ -22,6 +23,9 @@ import r2_usage
 import s3_epoch
 
 MIN_GRACE = 600.0
+VERIFIED_SUFFIX = ".verified"
+RESTORE_MAX_BYTES = 256 << 20
+RETAINED_SUFFIX = ".retained"
 DEFAULT_GRACE = 3600.0
 SEGMENT_RE = re.compile(r"([0-9a-f]{2})/([0-9a-f]{16})/([0-9a-f]{16})")
 MANIFEST_RE = re.compile(r"([0-9]{20})\.manifest")
@@ -166,6 +170,52 @@ class Store:
         require(st in (200, 202, 204), f"DELETE failed or outcome unknown for {key} (HTTP {st})",
                 "delete_failed", 5)
 
+    def put_if_absent(self, key, data):
+        """PUT with If-None-Match: * (the conditional PUT Keelstate already relies on)."""
+        st, _, _ = self._request("PUT", key, body=data, extra_headers={"If-None-Match": "*"})
+        if st == 412:
+            return False
+        require(st in (200, 201, 204), f"conditional PUT failed for {key} (HTTP {st})")
+        return True
+
+    def put_empty(self, key):
+        """Create an empty marker object unless it exists."""
+        st, _, _ = self._request("PUT", key, extra_headers={"If-None-Match": "*"})
+        if st == 412:
+            return False
+        require(st in (200, 201, 204), f"marker PUT failed for {key} (HTTP {st})")
+        return True
+
+    def copy(self, src, dst, src_etag, *, dst_absent=False):
+        """Server-side copy; the source must still have src_etag."""
+        from urllib.parse import quote
+        bucket = getattr(self.client, "bucket", None)
+        require(isinstance(bucket, str) and bucket, "storage client has no bucket name")
+        headers = {"x-amz-copy-source": "/" + quote(bucket + "/" + src, safe="/-_.~"),
+                   "x-amz-copy-source-if-match": src_etag,
+                   "Content-Type": "application/octet-stream"}
+        if dst_absent:
+            headers["If-None-Match"] = "*"
+        st, _, body = self._request("PUT", dst, extra_headers=headers)
+        if dst_absent and st == 412:
+            return False
+        require(st == 200 and b"<Error" not in body,
+                f"copy failed or outcome unknown for {src} (HTTP {st})")
+        return True
+
+    def same_content(self, a, b, size):
+        """Compare two objects by ranged reads, without holding whole segments."""
+        step = 8 << 20
+        for start in range(0, max(size, 1), step):
+            end = min(start + step, size) - 1
+            if end < start:
+                break
+            da, _ = self.get(a, byte_range=(start, end))
+            db, _ = self.get(b, byte_range=(start, end))
+            if da != db:
+                return False
+        return True
+
 
 class ClassABudget:
     def __init__(self, usage, registry_dir, dataset, config):
@@ -220,6 +270,9 @@ class Sweeper:
         self.dataset = dataset
         self.root = self.prefix + dataset + "/"
         self.owner_key = self.prefix + "_grail_meta/" + dataset + "/owner.json"
+        # Copies of deleted orphans, kept outside the dataset and PITR roots so
+        # ZeroFS, PITR and the layout checks never see them.
+        self.quarantine_root = self.prefix + "_grail_meta/" + dataset + "/orphan-quarantine/"
         self.pitr_root = self.prefix + "pitr/" + dataset + "/"
         self.password = password
         self.master_key = master_key
@@ -450,6 +503,234 @@ class Sweeper:
                             and 0 <= c[1] < len(refs), "unsupported PITR chunk reference", "pitr_unsupported")
         return len(entries)
 
+    def _quarantine_key(self, key):
+        # Each deletion gets its own copy, so expiry in another run can never
+        # remove the copy that belongs to a deletion in progress.
+        return (self.quarantine_root + key[len(self.root + "segments/"):] + "/"
+                + secrets.token_hex(8))
+
+
+
+    def _quarantine(self, key, meta):
+        """Copy the candidate before DELETE and verify the copy byte for byte."""
+        qkey = self._quarantine_key(key)
+        created = self.store.copy(key, qkey, meta["etag"], dst_absent=True)
+        require(created, f"quarantine copy {qkey} already exists; retry the command",
+                "concurrent_change", 4)
+        try:
+            copied = self.store.list(qkey).get(qkey)
+            verified = (copied is not None and copied["size"] == meta["size"]
+                        and self.store.same_content(key, qkey, meta["size"]))
+        except BaseException:
+            self._drop_unverified(qkey)
+            raise
+        if not verified:
+            self._drop_unverified(qkey)
+            raise SweepError(f"quarantine copy of {key} could not be verified")
+        # Only a verified copy gets a marker; recovery ignores copies without it.
+        marked = self.store.put_empty(qkey + VERIFIED_SUFFIX)
+        require(marked, f"verification marker for {qkey} already exists; retry the command",
+                "concurrent_change", 4)
+        return qkey
+
+    def _drop_unverified(self, qkey):
+        try:
+            self.store.delete(qkey)
+        except Exception:
+            pass  # Without a marker the copy is never used for recovery.
+
+    def _restore(self, key, qkey, meta):
+        """Put a quarantined segment back unless the key exists again."""
+        present = self.store.list(key).get(key)
+        if present is not None:
+            require(present["size"] == meta["size"]
+                    and self.store.same_content(qkey, key, meta["size"]),
+                    f"{key} exists again but differs from {qkey}; inspect both")
+            return "present"
+        # Restore with a conditional PUT, not a conditional copy: destination
+        # preconditions on CopyObject are not relied on. The copy is bounded.
+        require(meta["size"] <= RESTORE_MAX_BYTES,
+                f"{key} is too large to restore automatically; recover it from {qkey}")
+        data, _ = self.store.get(qkey)
+        require(len(data) == meta["size"], f"quarantine copy {qkey} changed while reading")
+        created = self.store.put_if_absent(key, data)
+        back = self.store.list(key).get(key)
+        good = (back is not None and back["size"] == meta["size"]
+                and self.store.same_content(qkey, key, meta["size"]))
+        # Never delete the object here: it may have been replaced concurrently.
+        require(good, f"restore of {key} from {qkey} could not be verified")
+        return "restored" if created else "present"
+
+    def _recover_quarantine(self, snap, refs, report, grace):
+        """Restore quarantined segments that became referenced; expire old copies."""
+        seg_prefix = self.root + "segments/"
+        groups = {}
+        listed = self.store.list(self.quarantine_root)
+        markers = {k for k in listed if k.endswith(VERIFIED_SUFFIX)}
+        retained = {k[:-len(RETAINED_SUFFIX)]: listed[k] for k in listed if k.endswith(RETAINED_SUFFIX)}
+        # Validate the whole listing before any cleanup.
+        for qkey, qmeta in sorted(listed.items()):
+            if qkey.endswith(RETAINED_SUFFIX):
+                rrel = qkey[:-len(RETAINED_SUFFIX)][len(self.quarantine_root):]
+                rsuffix, _, rgen = rrel.rpartition("/")
+                require(parse_segment(rsuffix) is not None and re.fullmatch(r"[0-9a-f]{16}", rgen)
+                        and qmeta["size"] == 0,
+                        f"unrecognized object in quarantine: {qkey}")
+                continue
+            if qkey in markers:
+                mrel = qkey[:-len(VERIFIED_SUFFIX)][len(self.quarantine_root):]
+                msuffix, _, mgen = mrel.rpartition("/")
+                require(parse_segment(msuffix) is not None and re.fullmatch(r"[0-9a-f]{16}", mgen)
+                        and qmeta["size"] == 0,
+                        f"unrecognized object in quarantine: {qkey}")
+                continue
+            suffix, _, gen = qkey[len(self.quarantine_root):].rpartition("/")
+            require(parse_segment(suffix) is not None and re.fullmatch(r"[0-9a-f]{16}", gen),
+                    f"unrecognized object in quarantine: {qkey}")
+        for qkey, qmeta in sorted(listed.items()):
+            if qkey in markers or qkey.endswith(RETAINED_SUFFIX):
+                continue
+            suffix = qkey[len(self.quarantine_root):].rpartition("/")[0]
+            if qkey + VERIFIED_SUFFIX not in markers:
+                # Never verified (interrupted or failed verification): not a recovery source.
+                suffix = qkey[len(self.quarantine_root):].rpartition("/")[0]
+                if (self.clock() - qmeta["mtime"] >= grace
+                        and self.store.list(seg_prefix + suffix).get(seg_prefix + suffix) is None):
+                    self.store.delete(qkey)
+                    report["quarantine_expired"].append(qkey)
+                else:
+                    self._note_quarantined(report, qkey)
+                continue
+            if qkey in retained:
+                # Retention counts from after the deletion.
+                qmeta = dict(qmeta, mtime=max(qmeta["mtime"], retained[qkey]["mtime"]))
+            groups.setdefault(suffix, []).append((qkey, qmeta))
+        for marker in sorted(markers):
+            if marker[:-len(VERIFIED_SUFFIX)] not in listed:
+                self.store.delete(marker)
+        for suffix, copies in sorted(groups.items()):
+            sid = parse_segment(suffix)
+            key = seg_prefix + suffix
+            present = snap["objects"].get(key)
+            if present is None and sid in refs:
+                # Copies of one segment must agree; otherwise stop for inspection.
+                qkey, qmeta = max(copies, key=lambda c: c[1]["mtime"])
+                for other, ometa in copies:
+                    require(ometa["size"] == qmeta["size"]
+                            and (other == qkey or self.store.same_content(other, qkey, qmeta["size"])),
+                            f"quarantine copies of {key} differ; inspect {self.quarantine_root + suffix}/")
+                try:
+                    outcome = self._restore(key, qkey, qmeta)
+                except Exception as exc:
+                    report["restore_failed"] = {"key": key, "quarantine": qkey}
+                    raise SweepError(f"could not restore {key}; recover it from {qkey}",
+                                     "restore_failed", 6) from exc
+                report["restored"].append({"key": key, "bytes": qmeta["size"], "quarantine": qkey,
+                                           "outcome": outcome})
+                continue
+            for qkey, qmeta in copies:
+                if self.clock() - qmeta["mtime"] < grace:
+                    self._note_quarantined(report, qkey)
+                    continue
+                present = self.store.list(key).get(key)
+                if present is not None:
+                    # Never expire a copy while its segment exists: the copy may
+                    # belong to a deletion that is still in progress.
+                    self._note_quarantined(report, qkey)
+                    continue
+                else:
+                    # Re-read state immediately before dropping a copy.
+                    fresh = self.snapshot(snap)
+                    self._check_signature(snap, fresh)
+                    fresh_refs, _, _, _ = self.references(fresh)
+                    if key in fresh["objects"] or sid in fresh_refs:
+                        self._note_quarantined(report, qkey)
+                        continue
+                    self._check_signature(snap, self.snapshot(snap))
+                self.store.delete(qkey)
+                self.store.delete(qkey + VERIFIED_SUFFIX)
+                if qkey in retained:
+                    self.store.delete(qkey + RETAINED_SUFFIX)
+                report["quarantine_expired"].append(qkey)
+
+    @staticmethod
+    def _note_quarantined(report, qkey):
+        if qkey not in report["quarantined"]:
+            report["quarantined"].append(qkey)
+
+    def _settle_after_delete(self, key, sid, qkey, meta, snap, item, report):
+        """After DELETE, look again; undo the deletion if anything moved."""
+        try:
+            present = self.store.list(key).get(key)
+            qmeta = self.store.list(qkey).get(qkey) if present is not None else None
+            same = present is None or (qmeta is not None and present["size"] == qmeta["size"]
+                                       and self.store.same_content(qkey, key, qmeta["size"]))
+        except SweepError as exc:
+            if exc.code == 7:
+                self._note_quarantined(report, qkey)
+                report["unverified_deletes"] = report.get("unverified_deletes", []) + [key]
+                raise
+            self._undo(key, qkey, meta, item, report)
+            raise
+        except Exception:
+            self._undo(key, qkey, meta, item, report)
+            raise
+        if present is None:
+            # Start the retention period after the deletion.
+            try:
+                self.store.put_empty(qkey + RETAINED_SUFFIX)
+            except Exception:
+                pass  # Without it, retention counts from the copy time (earlier).
+        if present is not None:
+            # The DELETE did not happen, or the key was written again.
+            if item in report["deleted"]:
+                report["deleted"].remove(item)
+            # A mismatch is reported as is; nothing is restored or deleted.
+            require(same, f"{key} exists after DELETE but differs from {qkey}; inspect both",
+                    "concurrent_change", 4)
+            report["kept"][key] = "delete_not_applied"
+            return
+        try:
+            after = self.snapshot(snap)
+            changed = after["signature"] != snap["signature"]
+            if not changed:
+                fresh_refs, _, _, _ = self.references(after)
+                changed = sid in fresh_refs
+                if not changed:
+                    again = self.snapshot(snap)
+                    changed = again["signature"] != snap["signature"]
+        except SweepError as exc:
+            if exc.code == 7:
+                # Budget exhausted: keep the verified copy and report the limit.
+                self._note_quarantined(report, qkey)
+                report["unverified_deletes"] = report.get("unverified_deletes", []) + [key]
+                raise
+            self._undo(key, qkey, meta, item, report)
+            raise
+        except Exception:
+            # Cannot prove the deletion was safe: put the segment back.
+            self._undo(key, qkey, meta, item, report)
+            raise
+        if changed:
+            self._undo(key, qkey, meta, item, report)
+            raise SweepError("ownership, metadata or references changed during deletion; "
+                             f"{key} was restored from {qkey}", "concurrent_change", 4)
+        self._note_quarantined(report, qkey)
+
+    def _undo(self, key, qkey, meta, item, report):
+        try:
+            outcome = self._restore(key, qkey, meta)
+        except Exception as exc:
+            if item in report["deleted"]:
+                report["deleted"].remove(item)
+            report["restore_failed"] = {"key": key, "quarantine": qkey}
+            raise SweepError(f"could not restore {key}; recover it from {qkey}",
+                             "restore_failed", 6) from exc
+        if item in report["deleted"]:
+            report["deleted"].remove(item)
+        report["restored"].append({"key": key, "bytes": meta["size"], "quarantine": qkey,
+                                   "outcome": outcome})
+
     def _recheck_before_delete(self, snap):
         # Read ownership and the ring first, then list the dataset last, so a
         # manifest or WAL published while the owner or ring is read is seen.
@@ -493,12 +774,19 @@ class Sweeper:
         report = {
             "ok": True, "enabled": True, "dataset": self.dataset, "dry_run": not apply,
             "grace_secs": grace, "would_delete": [], "deleted": [], "kept": {},
+            "quarantined": [], "restored": [], "quarantine_expired": [],
         }
         try:
             fmt.dependencies()
             snap = self.snapshot()
             report["pitr_snapshots"] = self.check_pitr(snap)
             refs, latest, seg_key, count = self.references(snap)
+            if apply:
+                self._recover_quarantine(snap, refs, report, grace)
+                if report["restored"]:
+                    snap = self.snapshot()
+                    self.check_pitr(snap)
+                    refs, latest, seg_key, count = self.references(snap)
             epoch = latest["writer_epoch"]
             report.update(writer_epoch=epoch, manifests_read=count)
             candidates = []
@@ -557,6 +845,10 @@ class Sweeper:
                     require(key.startswith(seg_prefix) and parse_segment(key[len(seg_prefix):]) == sid
                             and sid[0] < latest["writer_epoch"], "refusing unsafe deletion")
                     self._recheck_before_delete(current)
+                    qkey = self._quarantine(key, meta)
+                    # The copy costs requests; check once more before DELETE.
+                    self._recheck_before_delete(current)
+                    item["quarantine"] = qkey
                     try:
                         self.store.delete(key)
                     except Exception as exc:
@@ -564,8 +856,12 @@ class Sweeper:
                         if isinstance(exc, SweepError) and exc.code == 7:
                             raise
                         report["delete_outcome_unknown"] = key
+                        # The failed DELETE may still complete later, so keep the copy.
+                        self._note_quarantined(report, qkey)
+                        self._settle_after_delete(key, sid, qkey, meta, current, item, report)
                         raise
                     report["deleted"].append(item)
+                    self._settle_after_delete(key, sid, qkey, meta, current, item, report)
             self._unchanged(snap)
         except Exception as exc:
             report["ok"] = False
