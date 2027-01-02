@@ -216,7 +216,8 @@ def reconcile_resume_epoch(
     if st_json.get("r2_epoch") is None:
         ds_state["resume_reconcile_pending"] = True
         return "deferred_no_epoch", reason
-    if "resume_epoch" not in ds_state:
+    if "resume_epoch" not in ds_state or "resume_prev_known" not in ds_state:
+        # Keep the epoch recorded by the first resume of this pending authorization.
         ds_state["resume_prev_known"] = ds_state.get("known_epoch")
     ds_state["known_epoch"] = st_json.get("r2_epoch")
     ds_state["resume_epoch"] = st_json.get("r2_epoch")
@@ -262,12 +263,14 @@ def check_standby_epoch_guard(
     r2_epoch = st.get("r2_epoch")
     known_epoch = ds_state.get("known_epoch")
     if (ds_state.get("resume_accept_epoch") and "resume_epoch" in ds_state
-            and "resume_prev_known" in ds_state):
-        # While a reconciled operator resume is pending, compare against the epoch the
-        # daemon knew before the resume. The guard then reports epoch_moved_externally
-        # exactly as it did before resume reconciliation existed, so a legitimate
-        # failback (status fenced because the remote epoch is above the unmounted local
-        # registry epoch) is judged the same way, and no separate fenced exception is needed.
+            and ds_state.get("resume_prev_known") is not None
+            and st.get("mounted") is False):
+        # While a reconciled operator resume is pending and the volume is not mounted
+        # here, compare against the epoch the daemon knew before the resume. The guard
+        # then reports epoch_moved_externally as it did before resume reconciliation
+        # existed, so a legitimate failback (status fenced because the remote epoch is
+        # above the unmounted local registry epoch) is judged the same way. A mounted
+        # volume keeps the reconciled known_epoch, so a fenced mounted writer is reported.
         known_epoch = ds_state.get("resume_prev_known")
 
     if r2_owner and r2_owner != host_id:
@@ -1365,7 +1368,7 @@ def main() -> int:
                 safe, reason, pre_json = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
                 if not safe and resume_accepts_epoch_move(ds_st, reason, pre_json, host_id):
                     safe = True
-                if not safe and pre_json.get("_transient") and ds_st.get("resume_reconcile_pending"):
+                if not safe and pre_json.get("_transient") and ds_st.get("resume_accept_epoch"):
                     # Status is still unavailable during a pending resume reconciliation:
                     # defer without turning a transient failure into a persistent pause.
                     results.append({"dataset_id": ds_id, "action": "skipped_transient", "reason": reason})
@@ -1446,6 +1449,10 @@ def main() -> int:
             ds_st = state["datasets"].get(ds_id) or {}
             if ds_st.get("resume_accept_epoch") and ds_st.get("resume_reconcile_pending"):
                 outcome, why = reconcile_resume_epoch(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+                if outcome == "adopted" and str(ds_st.get("paused_reason") or "").startswith("status_check_failed"):
+                    # The pause came from a transient status failure during this resume.
+                    ds_st.pop("paused_reason", None)
+                    ds_st.pop("paused_at", None)
                 if outcome != "deferred_transient":
                     log_event(log_path, {"event": "resume_epoch_reconcile", "dataset": ds_id, "epoch_reconcile": outcome,
                                          "reason": str(why)[:160], "known_epoch": ds_st.get("known_epoch"), "retry": True})
