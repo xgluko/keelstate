@@ -41,6 +41,12 @@ jobs:
           python3 -m py_compile bin/grailctl bin/bot-ws lib/*.py fleet/*.py tests/regression/run-regression.py
           for f in fleet/*.sh scripts/*.sh demo/*.sh tests/regression/run-regression.sh; do bash -n "$f"; done
 
+      - name: Every unit test file runs in CI
+        run: |
+          python3 tests/test_ci_coverage.py
+          python3 tests/test_priority_cadence.py
+          python3 tests/test_resume_idle_epoch.py
+
       - name: Scorecard harness starts (no benchmarks)
         run: |
           python3 -m py_compile bench/*.py

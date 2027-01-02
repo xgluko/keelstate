@@ -104,6 +104,10 @@ keelstate sweep-orphans --config /path/to/keelstate.json --dataset my-dataset \
 | `6` | `history prune`: `Fail-closed GC abort` | Check the retained snapshots with `keelstate history list --config <config> --dataset <dataset> --verify --json`. Recover missing or corrupt history from backup before pruning again. |
 | `6` | `history prune`: grace period below 600 seconds | Use the default grace period or a value of at least 600. Use `--unsafe-grace` only when no writer can be running. |
 
+## Rollback to `v0.1.3` from a later version
+
+- **Rollback to v0.1.3 with a pending operator resume:** The current fleet sync daemon binds an operator resume to the epoch recorded in `resume_epoch` and keeps `resume_accept_epoch` until the volume is mounted or promoted. `v0.1.3` ignores `resume_epoch`. If `resume_accept_epoch` is still set, the older daemon can accept a later epoch that the operator did not approve, when this host owns the dataset or no owner exists. Before rolling back, stop the daemon and check the datasets in its state file (`watch-sync.json` by default). If any dataset still has `resume_accept_epoch`, either complete that resume on the current version by syncing the dataset, or, with the daemon stopped, remove `resume_accept_epoch` and set `paused_reason` to `rollback_pending_resume` for that dataset. After rolling back, check the owner and epoch before resuming it again.
+
 ## Upgrade and rollback caveats (`v0.1.1 ↔ v0.1.2`)
 
 - **Always unmount before upgrading** from `v0.1.1` to `v0.1.2` (especially in experimental lease mode `fencing_poll_secs > 0`) so no `v0.1.1` writer or watchdog stays active.
