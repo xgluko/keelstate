@@ -22,10 +22,12 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -1161,6 +1163,93 @@ class ZfsStorageBackend:
 # Native OpenZFS PITR Backend (Phase 1)
 # ---------------------------------------------------------------------------
 
+def _safe_restore_tree(src_root: Path, dst_root: Path) -> int:
+    """Safely copy snapshot tree into dst_root without following symlinks or allowing symlink escape."""
+    if dst_root.is_symlink():
+        raise BackendOpError(f"Refusing to restore into symlink destination: {dst_root}")
+    dst_root.mkdir(parents=True, exist_ok=True)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    copied = 0
+
+    def _copy_dir(cur_src: Path, cur_dst: Path) -> None:
+        nonlocal copied
+        with os.scandir(cur_src) as _entries:
+            entries = list(_entries)
+        for entry in entries:
+            if cur_src == src_root and entry.name == ".zfs":
+                continue
+            if entry.name in (".", "..") or "/" in entry.name or "\x00" in entry.name:
+                raise BackendOpError(f"Unsafe entry name in snapshot: {entry.name!r}")
+            src_item = Path(entry.path)
+            dst_item = cur_dst / entry.name
+            if dst_item.is_symlink():
+                raise BackendOpError(f"Refusing to overwrite symlink at restore destination: {dst_item}")
+            st = os.lstat(src_item)
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(src_item)
+                if "\x00" in target:
+                    raise BackendOpError(f"Unsafe symlink target in snapshot: {src_item.name!r}")
+                if os.path.lexists(str(dst_item)):
+                    raise BackendOpError(f"Refusing to overwrite existing path with symlink: {dst_item}")
+                os.symlink(target, dst_item)
+                copied += 1
+            elif stat.S_ISDIR(st.st_mode):
+                created_dir = False
+                if dst_item.exists():
+                    if not dst_item.is_dir() or dst_item.is_symlink():
+                        raise BackendOpError(f"Refusing to overwrite non-directory with directory: {dst_item}")
+                else:
+                    dst_item.mkdir(mode=0o700)
+                    created_dir = True
+                _copy_dir(src_item, dst_item)
+                if created_dir:
+                    try:
+                        os.chmod(str(dst_item), stat.S_IMODE(st.st_mode) or 0o755)
+                        os.utime(str(dst_item), ns=(st.st_atime_ns, st.st_mtime_ns))
+                    except (OSError, NotImplementedError):
+                        pass
+                copied += 1
+            elif stat.S_ISREG(st.st_mode):
+                if dst_item.is_dir() and not dst_item.is_symlink():
+                    raise BackendOpError(f"Refusing to overwrite directory with file: {dst_item}")
+                src_fd = os.open(str(src_item), os.O_RDONLY | nofollow)
+                try:
+                    dst_fd = os.open(
+                        str(dst_item),
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow,
+                        stat.S_IMODE(st.st_mode) or 0o644,
+                    )
+                    try:
+                        while True:
+                            chunk = os.read(src_fd, 262144)
+                            if not chunk:
+                                break
+                            view = memoryview(chunk)
+                            while view:
+                                written = os.write(dst_fd, view)
+                                if written <= 0:
+                                    raise BackendIOError(f"Short/zero write restoring {dst_item}")
+                                view = view[written:]
+                        try:
+                            os.fchmod(dst_fd, stat.S_IMODE(st.st_mode) or 0o644)
+                        except OSError:
+                            pass
+                    finally:
+                        os.close(dst_fd)
+                finally:
+                    os.close(src_fd)
+                try:
+                    os.utime(str(dst_item), ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+                except (OSError, NotImplementedError):
+                    pass
+                copied += 1
+            else:
+                raise BackendOpError(f"Refusing to restore special file: {src_item}")
+
+    _copy_dir(src_root, dst_root)
+    return copied
+
+
 class ZfsPitrBackend:
     def __init__(
         self,
@@ -1432,14 +1521,16 @@ class ZfsPitrBackend:
                 raise BackendOpError(
                     f"Cannot verify snapshot '{snap['name']}': snapshot directory '{snap_dir}' is not accessible"
                 )
-            if True:
-                for p in sorted(snap_dir.rglob("*")):
+            for walk_root, _dirs, fnames in os.walk(snap_dir, followlinks=False):
+                for fn in sorted(fnames):
+                    p = Path(walk_root) / fn
                     if p.is_file() and not p.is_symlink():
                         with open(p, "rb") as rf:
                             rf.read(4096)
                         files_checked += 1
                         if p.suffix == ".db":
-                            c = sqlite3.connect(f"file:{p}?mode=ro&immutable=1", uri=True)
+                            quoted_p = urllib.parse.quote(str(p), safe="/:")
+                            c = sqlite3.connect(f"file:{quoted_p}?mode=ro&immutable=1", uri=True)
                             try:
                                 res = c.execute("PRAGMA integrity_check;").fetchone()
                                 if not res or res[0] != "ok":
@@ -1465,6 +1556,8 @@ class ZfsPitrBackend:
             if not raw_dest or not str(raw_dest).strip():
                 raise BackendConfigError("restore requires to_dir when promote=False")
             dest = Path(raw_dest)
+            if dest.is_symlink():
+                raise BackendOpError(f"Refusing to restore into symlink destination: {dest}")
             dest.mkdir(parents=True, exist_ok=True)
             clone_name = f"{ds_path}-restore-{uuid.uuid4().hex[:8]}"
             tmp_mnt = tempfile.mkdtemp(prefix="ks-zfs-restore-")
@@ -1481,20 +1574,7 @@ class ZfsPitrBackend:
                 clone_created = True
                 self.storage._ensure_key_loaded(self.dataset, clone_name, self.master_key)
                 self.runner.run(["zfs", "mount", clone_name])
-                copied = 0
-                for item in Path(tmp_mnt).iterdir():
-                    if item.name == ".zfs":
-                        continue
-                    dst_item = dest / item.name
-                    if dst_item.is_symlink():
-                        raise BackendOpError(f"Refusing to overwrite symlink at restore destination: {dst_item}")
-                    if item.is_symlink():
-                        os.symlink(os.readlink(item), dst_item)
-                    elif item.is_dir():
-                        shutil.copytree(item, dst_item, symlinks=True, dirs_exist_ok=True)
-                    else:
-                        shutil.copy2(item, dst_item)
-                    copied += 1
+                copied = _safe_restore_tree(Path(tmp_mnt), dest)
                 return {
                     "backend": "zfs",
                     "mode": "clone_copy",

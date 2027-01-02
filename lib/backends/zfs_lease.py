@@ -46,7 +46,7 @@ from backends.base import (
     make_snapshot_name,
     validate_zfs_component,
 )
-from backends.zfs import ZfsStorageBackend
+from backends.zfs import ZfsStorageBackend, sanitized_zfs_env
 from backends.zfs_repl import ZfsReplicator
 
 
@@ -136,12 +136,14 @@ class CommandFenceHook:
         self.name = name
 
     def fence(self, target_host: str, lease_scope: str, epoch: int) -> bool:
+        validate_zfs_component(target_host, "target_host")
+        validate_zfs_component(lease_scope, "lease_scope")
         argv = [
             tok.replace("{host}", target_host).replace("{scope}", lease_scope).replace("{epoch}", str(epoch))
             for tok in self.argv_template
         ]
         try:
-            p = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=self.timeout_secs)
+            p = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=self.timeout_secs, env=sanitized_zfs_env())
         except subprocess.TimeoutExpired as e:
             raise BackendOpError(f"External fence hook '{self.name}' timed out after {self.timeout_secs}s") from e
         if p.returncode != 0:

@@ -367,6 +367,8 @@ class ZfsReplicator:
 
         try:
             if resume_tok:
+                if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_.:/@-]{0,4095}", resume_tok):
+                    raise BackendConfigError(f"Invalid receive_resume_token from destination: {resume_tok!r}")
                 mode = "resume"
                 send_cmd = ["zfs", "send", "-t", resume_tok]
                 recv_cmd = ["zfs", "recv", "-u", "-s", *self._carried_props(src_ds), dst_ds]
@@ -404,6 +406,8 @@ class ZfsReplicator:
                 if not self._dst_dataset_exists(dst_ds):
                     recv_cmd += ["-o", "readonly=on", "-o", "canmount=noauto"]
                     if dst_mountpoint:
+                        if "\n" in dst_mountpoint or "\r" in dst_mountpoint or "\x00" in dst_mountpoint:
+                            raise BackendConfigError(f"Invalid dst_mountpoint: {dst_mountpoint!r}")
                         recv_cmd += ["-o", f"mountpoint={dst_mountpoint}"]
                 recv_cmd.append(dst_ds)
 

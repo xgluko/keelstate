@@ -30,7 +30,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from backends.base import BackendConfigError
+import re
+from backends.base import BackendConfigError, validate_zfs_dataset_path
+
+_PROP_VAL_RE = re.compile(r"^[A-Za-z0-9_.:/+,-]{1,128}$")
 from backends.zfs import ZfsRunner
 
 PROFILE_SCHEMA = "keelstate.zfs.profile.v1"
@@ -164,6 +167,8 @@ class ZfsProfileApplier:
                 raise BackendConfigError(f"Profile property '{k}' is not allowlisted; refused")
             if k == "sync" and str(v).lower() == "disabled":
                 raise BackendConfigError("Profile sets sync=disabled; refused (durability)")
+            if not _PROP_VAL_RE.match(str(v)):
+                raise BackendConfigError(f"Profile property '{k}' has unsafe value: {v!r}")
         for k in profile.arc_runtime:
             if k not in ARC_RUNTIME_PARAMS:
                 raise BackendConfigError(f"ARC parameter '{k}' is not a runtime-settable allowlisted parameter; refused")
@@ -172,6 +177,7 @@ class ZfsProfileApplier:
         self._check_profile(profile)
         changes = []
         for ds in datasets:
+            validate_zfs_dataset_path(ds)
             for p, v in sorted(profile.dataset_props.items()):
                 cur = self._get(ds, p)
                 if cur != v:
@@ -228,6 +234,11 @@ class ZfsProfileApplier:
         state = json.loads(Path(state_file).read_text())
         actions, errors = [], []
         for e in state.get("prior_dataset_props", []):
+            try:
+                validate_zfs_dataset_path(str(e.get("dataset") or ""))
+            except BackendConfigError as ex:
+                errors.append({"entry": e, "error": str(ex)})
+                continue
             prop = e.get("prop")
             if prop not in ALLOWED_DATASET_PROPS:
                 errors.append({"entry": e, "error": "property not allowlisted"})
@@ -239,6 +250,9 @@ class ZfsProfileApplier:
                 continue
             if prop == "sync" and str(val).lower() == "disabled":
                 errors.append({"entry": e, "error": "refusing to restore sync=disabled"})
+                continue
+            if not _PROP_VAL_RE.match(str(val)):
+                errors.append({"entry": e, "error": f"unsafe prior value {val!r}"})
                 continue
             if src == "local" or src == "received":
                 cmd = ["zfs", "set", f"{prop}={val}", e["dataset"]]

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from backends.base import BackendConfigError, BackendIOError
-from backends.zfs import validate_zfs_component
+from backends.zfs import sanitized_zfs_env, validate_zfs_component
 
 GATE_DIR = "/run/lock/keelstate-zfs"
 _local = threading.local()
@@ -86,7 +86,7 @@ def _open_lock(path: str) -> int:
     except FileNotFoundError:
         # The directory is root-owned and not world-writable, so create the lock file via sudo.
         subprocess.run(["sudo", "-n", "sh", "-c", f"touch {shlex.quote(path)} && chmod 666 {shlex.quote(path)}"],
-                       capture_output=True, timeout=30)
+                       capture_output=True, timeout=30, env=sanitized_zfs_env())
         fd = os.open(path, os.O_RDWR)
     try:
         os.fchmod(fd, 0o666)
@@ -146,9 +146,10 @@ def _remote_gate(ssh_target: str, pool: str, *, use_sudo: bool, timeout_secs: fl
         prep = ["sudo", "-n", *prep]
         remote = ["sudo", "-n", *remote]
     base = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", ssh_target]
-    subprocess.run([*base, shlex.join(prep)], capture_output=True, check=False, timeout=30)
+    env = sanitized_zfs_env()
+    subprocess.run([*base, shlex.join(prep)], capture_output=True, check=False, timeout=30, env=env)
     proc = subprocess.Popen([*base, shlex.join(remote)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE)
+                            stderr=subprocess.PIPE, env=env)
     try:
         deadline = time.monotonic() + timeout_secs
         line = b""
@@ -236,14 +237,21 @@ def helper_invocation(runner: Any, request: Dict[str, Any]) -> Tuple[List[str], 
     if ssh_target:
         if ssh_target.startswith("-") or any(c.isspace() for c in ssh_target):
             raise BackendConfigError(f"Invalid ssh_target: {ssh_target!r}")
-        remote_helper = "/tmp/ks-zfs-gate-helper.py"
         with open(HELPER, "rb") as f:
             data = f.read()
-        subprocess.run(["ssh", "-o", "BatchMode=yes", "--", ssh_target, "cat > " + remote_helper], input=data,
-                       capture_output=True, timeout=30, check=True)
-        cmd = ["python3", remote_helper, payload]
-        if use_sudo:
-            cmd = ["sudo", "-n", *cmd]
+        # Create a private 0700 temp dir (owned by root when use_sudo) to prevent /tmp symlink/TOCTOU hijacking.
+        stage_sh = 'd=$(mktemp -d /tmp/ks-zfs-gate.XXXXXX) && chmod 700 "$d" && umask 077 && cat > "$d/helper.py" && chmod 700 "$d/helper.py" && printf "%s\n" "$d/helper.py"'
+        stage_cmd = ["sudo", "-n", "sh", "-c", stage_sh] if use_sudo else ["sh", "-c", stage_sh]
+        st_res = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "--", ssh_target, shlex.join(stage_cmd)],
+            input=data, capture_output=True, timeout=30, check=True, env=sanitized_zfs_env(),
+        )
+        remote_helper = st_res.stdout.decode(errors="replace").strip().splitlines()[-1].strip()
+        if not remote_helper.startswith("/tmp/ks-zfs-gate.") or not remote_helper.endswith("/helper.py"):
+            raise BackendIOError(f"Unexpected remote helper path: {remote_helper!r}")
+        remote_dir = os.path.dirname(remote_helper)
+        run_sh = f'trap "rm -rf -- {shlex.quote(remote_dir)}" EXIT; python3 {shlex.quote(remote_helper)} {shlex.quote(payload)}'
+        cmd = ["sudo", "-n", "sh", "-c", run_sh] if use_sudo else ["sh", "-c", run_sh]
         return ["ssh", "-o", "BatchMode=yes", "--", ssh_target, shlex.join(cmd)], None
     cmd = [sys.executable, HELPER, payload]
     if use_sudo and os.geteuid() != 0:
@@ -258,7 +266,7 @@ def run_gated_helper(runner: Any, request: Dict[str, Any], *, stream_fd: Optiona
         if sock:
             argv = [*argv, sock]
         p = subprocess.run(argv, stdin=stream_fd if stream_fd is not None else subprocess.DEVNULL,
-                           capture_output=True, timeout=timeout)
+                           capture_output=True, timeout=timeout, env=sanitized_zfs_env())
     line = p.stdout.decode(errors="replace").strip().splitlines()
     if not line:
         raise BackendIOError(f"Gated helper produced no result: {p.stderr.decode(errors='replace')}")
@@ -275,7 +283,7 @@ def run_gated_helper_relay(runner: Any, request: Dict[str, Any], read_record: An
     with _fd_offer(fd) as sock:
         if sock:
             argv = [*argv, sock]
-        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=sanitized_zfs_env())
         deadline = time.monotonic() + timeout
         result = None
         try:
