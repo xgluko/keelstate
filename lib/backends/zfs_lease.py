@@ -380,12 +380,17 @@ class LeaseEpochAuthority:
         final_rec, final_etag = self.store.get(scope)
         if final_rec is None or not final_etag:
             raise BackendEpochConflictError(f"Lease record for '{scope}' vanished during observation")
-        if final_rec.get("released") is True:
+        final_same_instance = (
+            final_rec.get("lease_id") == obs_lid
+            and final_rec.get("owner") == obs_owner
+            and final_rec.get("epoch") == obs_epoch
+        )
+        if final_same_instance and final_rec.get("released") is True:
             return final_rec, final_etag
         if (
-            final_etag != initial_etag
+            not final_same_instance
+            or final_etag != initial_etag
             or final_rec.get("lease_seq") != obs_seq
-            or final_rec.get("lease_id") != obs_lid
         ):
             raise BackendEpochConflictError(
                 f"Lease holder '{final_rec.get('owner')}' renewed before observation completed"
