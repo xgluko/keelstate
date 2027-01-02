@@ -20,8 +20,8 @@ sudo -n zpool create -f $POOL $W/pool.img
 sudo -n zfs create -o canmount=off -o mountpoint=none $POOL/bots
 export GRAIL_R2_ENDPOINT=http://127.0.0.1:$PORT GRAIL_R2_BUCKET=kb GRAIL_R2_PREFIX=p AWS_ACCESS_KEY_ID=demodemoaccess AWS_SECRET_ACCESS_KEY=demodemosecret
 export GRAIL_ALLOW_HTTP=1 ZEROFS_PASSWORD=lab-only-password GRAIL_ZEROFS_BIN=$ZBIN GRAIL_MASTER_KEY=lab-synthetic-master
-cat > $W/cfg-s3.json <<CFG
 {"schema_version":1,"host_id":"host-a","registry_dir":"$W/state-a","runtime_dir":"$W/rt-a","mount_root":"$W/mnt-a","zerofs_bin":"$ZBIN","ks_backend_guard":true,
+ "datasets":{"d1":{}},
  "r2":{"endpoint":"http://127.0.0.1:$PORT","bucket":"kb","prefix":"p","region":"auto","allow_http":true}}
 CFG
 cat > $W/cfg-zfs.json <<CFG
@@ -29,8 +29,8 @@ cat > $W/cfg-zfs.json <<CFG
  "zfs":{"pool":"$POOL","parent_dataset":"bots","use_sudo":true},
  "r2":{"endpoint":"http://127.0.0.1:$PORT","bucket":"kb","prefix":"p","region":"auto","allow_http":true}}
 CFG
-PE="--preserve-env=AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,GRAIL_R2_ENDPOINT,GRAIL_R2_BUCKET,GRAIL_R2_PREFIX,GRAIL_ALLOW_HTTP,ZEROFS_PASSWORD,GRAIL_ZEROFS_BIN"
-mig(){ timeout 900 sudo -n $PE env GRAIL_MASTER_KEY=$GRAIL_MASTER_KEY $K zfs-migrate "$@"; }
+PE="--preserve-env=GRAIL_CONFIG,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY,GRAIL_R2_ENDPOINT,GRAIL_R2_BUCKET,GRAIL_R2_PREFIX,GRAIL_ALLOW_HTTP,ZEROFS_PASSWORD,GRAIL_ZEROFS_BIN"
+mig(){ timeout 900 sudo -n $PE env GRAIL_CONFIG=$GRAIL_CONFIG GRAIL_MASTER_KEY=$GRAIL_MASTER_KEY $K zfs-migrate "$@"; }
 owner(){ sudo -n cat $(find $W/s3 -name owner.json | head -1) | python3 -c 'import json,sys; r=json.load(sys.stdin); print("owner=%s epoch=%s backend=%s" % (r.get("owner"), r.get("epoch"), r.get("ks_backend")))'; }
 digest_root(){ sudo -n python3 -c "import sys; sys.path.insert(0,'$R/tools/ks_migrate'); from adapters import tree_digest; print(tree_digest(sys.argv[1]))" "$1"; }
 digest_user(){ python3 -c "import sys; sys.path.insert(0,'$R/tools/ks_migrate'); from adapters import tree_digest; print(tree_digest(sys.argv[1]))" "$1"; }
@@ -51,7 +51,7 @@ S3DIG=$(digest_user $M)
 timeout 120 $K unmount --config $W/cfg-s3.json --r2-config none --dataset d1 --json >/dev/null 2>&1; echo unmount_rc=$?
 owner
 echo "== keelstate zfs-migrate --to zfs --execute"
-mig --config $W/cfg-zfs.json --dataset d1 --to zfs --live-src $W/live --work-dir $W/w1 --execute --experimental --source-quiesced > $W/m1.json 2>$W/m1.err; echo m1_rc=$?; tail -3 $W/m1.err
+GRAIL_CONFIG=$W/cfg-zfs.json mig --dataset d1 --to zfs --live-src $W/live --work-dir $W/w1 --execute --experimental --source-quiesced > $W/m1.json 2>$W/m1.err; echo m1_rc=$?; tail -3 $W/m1.err
 python3 -c "import json; d=json.load(open('$W/m1.json')); print({k:d.get(k) for k in ('ok','phase','points','owner_after')})"
 owner
 ZDS=$POOL/bots/d1; ZM=$(sudo -n zfs get -H -o value mountpoint $ZDS)
@@ -62,7 +62,7 @@ sudo -n zfs set readonly=on $ZDS
 ZDIG=$(digest_root $ZM)
 (cd $W/s3 && sudo -n find . -type f | sort) > $W/kb.txt
 echo "== keelstate zfs-migrate --to s3_zerofs --execute"
-mig --config $W/cfg-zfs.json --dataset d1 --to s3_zerofs --live-src $ZM --work-dir $W/w2 --execute --experimental --source-quiesced --target-owner host-a > $W/m2.json 2>$W/m2.err; echo m2_rc=$?; tail -3 $W/m2.err
+GRAIL_CONFIG=$W/cfg-zfs.json mig --dataset d1 --to s3_zerofs --live-src $ZM --work-dir $W/w2 --execute --experimental --source-quiesced --target-owner host-a > $W/m2.json 2>$W/m2.err; echo m2_rc=$?; tail -3 $W/m2.err
 python3 -c "import json; d=json.load(open('$W/m2.json')); print({k:d.get(k) for k in ('ok','phase','points','retained_points','owner_after','warnings')})"
 owner
 echo "sidecar objects: $(find $W/s3 -path '*migration-sidecar*' -type f | wc -l)"
@@ -77,8 +77,8 @@ SC0=$(cd $W/s3 && sudo -n find . -path '*migration-sidecar*' -type f -exec sha25
 echo "== PITR list/verify, pitr-check, prune, sweeper"
 timeout 120 $K history list --config $W/cfg-s3.json --r2-config none --dataset d1 --verify --json > $W/hl.json 2>$W/hl.err; echo list_verify_rc=$?; tail -2 $W/hl.err
 timeout 120 $K pitr-check --config $W/cfg-s3.json --r2-config none --dataset d1 --confirm 1 --interval 0 --json > $W/pc.json 2>$W/pc.err; echo pitr_check_rc=$?; head -c 300 $W/pc.json; echo; tail -2 $W/pc.err
-timeout 120 $K history prune --config $W/cfg-s3.json --r2-config none --dataset d1 --keep-hot 0h --grace 0 --dry-run --json > $W/pd.json 2>$W/pd.err; echo prune_dry_rc=$?; tail -2 $W/pd.err
-timeout 120 $K history prune --config $W/cfg-s3.json --r2-config none --dataset d1 --keep-hot 0h --grace 0 --json > $W/pr.json 2>$W/pr.err; echo prune_rc=$?; tail -2 $W/pr.err
+timeout 120 $K history prune --config $W/cfg-s3.json --r2-config none --dataset d1 --keep-hot 0h --grace 600 --dry-run --json > $W/pd.json 2>$W/pd.err; echo prune_dry_rc=$?; tail -2 $W/pd.err
+timeout 120 $K history prune --config $W/cfg-s3.json --r2-config none --dataset d1 --keep-hot 0h --grace 600 --json > $W/pr.json 2>$W/pr.err; echo prune_rc=$?; tail -2 $W/pr.err
 python3 -c "import json; d=json.load(open('$W/pr.json')); print('pruned', d.get('pruned_txgs'), 'deleted_packs', len(d.get('deleted_packs') or []))" 2>&1
 timeout 300 $K sweep-orphans --config $W/cfg-s3.json --r2-config none --dataset d1 --enable-orphan-sweep --dry-run --grace 600 --json > $W/sw.json 2>$W/sw.err; echo sweep_dry_rc=$?; head -c 300 $W/sw.json; echo; tail -2 $W/sw.err
 timeout 300 $K sweep-orphans --config $W/cfg-s3.json --r2-config none --dataset d1 --enable-orphan-sweep --apply --grace 600 --json > $W/sa.json 2>$W/sa.err; echo sweep_apply_rc=$?; head -c 300 $W/sa.json; echo; tail -2 $W/sa.err
