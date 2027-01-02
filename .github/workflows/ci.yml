@@ -132,6 +132,7 @@ jobs:
           python3 tests/test_promote_transient_marker.py
           python3 tests/test_ambiguous_promote_readback.py
           python3 tests/test_daemon_adopt_own_promote.py
+          python3 tests/test_s3_request_count.py
 
       - name: Security & correctness audit regression tests
         run: python3 tests/test_security_audit_fixes.py

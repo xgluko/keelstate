@@ -4,6 +4,12 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Changed
+- `grailctl flush` reuses the pre-flush owner.json read for the flush ack: one owner GET fewer per flush (3 -> 2 requests, measured locally). The If-Match PUT now proves the owner record did not change during the whole flush; a benign ETag change falls back to a fresh read-and-PUT, and a takeover is still reported as fenced.
+
+### Added
+- `bench/s3_request_count.py`: counts S3 requests per operation (promote, snapshot, flush ack, restore, fleet) against a local `rclone serve s3`, and `--estimate CLASS_A CLASS_B GB` prints a monthly R2 cost estimate at current list prices (storage $0.0185/GB-month).
+
 ### Added
 - Reproducible scorecard harness in `bench/`: baseline-vs-candidate comparisons with AB/BA interleaving, an explicit `--cache-state cached|nocache` applied identically to both trees before every run and recorded in the result JSON, S3 request counts per phase, the 0.1.3 noise thresholds (max(2xMAD, 3%), zero tolerance for S3 request-count increases) and a machine-readable GO/NO-GO/INVALID verdict. `bench/rust_vs_python.py` compares a Rust binary with Python using the shared BENCH v1 workloads and writes dashboard-format metrics. See `bench/README.md`.
 - Scorecard calibration: `bench/scorecard.py` records paired statistics (per-pair differences, worse/better pair counts, sign-test p-value). A threshold regression counts only when the paired comparison confirms it (otherwise `UNCONFIRMED`). A `cold_promote_s3_*` increase is reported as `SPLIT` when the `cold_plus_sweep_s3_*` total did not increase, and fewer than 10 complete pairs gives `INCONCLUSIVE` (`--min-pairs`). Pooled thresholds are unchanged.
