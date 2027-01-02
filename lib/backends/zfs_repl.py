@@ -96,12 +96,14 @@ class SshZfsRunner:
 
     def close(self) -> None:
         if self.control_master and self._own_ctrl_dir:
-            subprocess.run(
-                [self.ssh_bin, "-o", f"ControlPath={self.control_path}", "-O", "exit", "--", self.ssh_target],
-                capture_output=True, check=False, timeout=5.0,
-            )
-            shutil.rmtree(self._own_ctrl_dir, ignore_errors=True)
-            self._own_ctrl_dir = None
+            try:
+                subprocess.run(
+                    [self.ssh_bin, "-o", f"ControlPath={self.control_path}", "-O", "exit", "--", self.ssh_target],
+                    capture_output=True, check=False, timeout=5.0,
+                )
+            finally:
+                shutil.rmtree(self._own_ctrl_dir, ignore_errors=True)
+                self._own_ctrl_dir = None
 
     def _resolve_argv(self, cmd: Sequence[str]) -> List[str]:
         if not cmd:
@@ -141,6 +143,30 @@ class SshZfsRunner:
         return res
 
 
+def _stop_pipeline_process(proc):
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    proc.wait()
+
+
+def _close_pipeline_stream(stream):
+    if stream is not None and not stream.closed:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
 def _default_pipe_send_recv(
     send_argv: Sequence[str],
     recv_argv: Sequence[str],
@@ -162,10 +188,15 @@ def _default_pipe_send_recv(
     if latency_ms > 0:
         time.sleep(latency_ms / 1000.0)
     bytes_per_sec = (bandwidth_mbps * 1_000_000.0 / 8.0) if bandwidth_mbps is not None else None
-    chunk_size = 262144 if bytes_per_sec is None else max(4096, min(262144, int(bytes_per_sec * 0.05)))
     child_env = sanitized_zfs_env()
     p_send = subprocess.Popen(list(send_argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env)
-    p_recv = subprocess.Popen(list(recv_argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env)
+    try:
+        p_recv = subprocess.Popen(list(recv_argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env)
+    except BaseException:
+        _stop_pipeline_process(p_send)
+        _close_pipeline_stream(p_send.stdout)
+        _close_pipeline_stream(p_send.stderr)
+        raise
     se: List[bytes] = []
     re_c: List[bytes] = []
     ro: List[bytes] = []
@@ -185,12 +216,17 @@ def _default_pipe_send_recv(
         threading.Thread(target=drain, args=(p_recv.stderr, re_c), daemon=True),
         threading.Thread(target=drain, args=(p_recv.stdout, ro), daemon=True),
     ]
-    for t in threads:
-        t.start()
-
     total_bytes = 0
     truncated = False
+    abort = False
+    startup_failed = False
     try:
+        for t in threads:
+            try:
+                t.start()
+            except BaseException:
+                startup_failed = True
+                raise
         assert p_send.stdout is not None and p_recv.stdin is not None
         while True:
             chunk_sz = 256 * 1024
@@ -214,6 +250,9 @@ def _default_pipe_send_recv(
         p_recv.stdin.flush()
     except BrokenPipeError:
         pass
+    except BaseException:
+        abort = True
+        raise
     finally:
         if p_recv.stdin and not p_recv.stdin.closed:
             try:
@@ -222,10 +261,25 @@ def _default_pipe_send_recv(
                 pass
         if p_send.stdout and not p_send.stdout.closed:
             p_send.stdout.close()
+        if abort:
+            _stop_pipeline_process(p_send)
+            if startup_failed:
+                _stop_pipeline_process(p_recv)
+            else:
+                # Give the receiver time to save a resumable partial stream after EOF.
+                try:
+                    p_recv.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    _stop_pipeline_process(p_recv)
         p_send.wait()
         p_recv.wait()
         for t in threads:
-            t.join(timeout=5)
+            if t.ident is not None:
+                t.join(timeout=5)
+        if abort:
+            for t, stream in zip(threads, (p_send.stderr, p_recv.stderr, p_recv.stdout)):
+                if not t.is_alive():
+                    _close_pipeline_stream(stream)
 
     dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if truncated:
@@ -267,7 +321,7 @@ class ZfsReplicator:
             check=False,
         )
         if r.returncode != 0:
-            return []
+            raise BackendOpError(f"Failed to list replication bookmarks for '{ds_path}': {r.stderr.strip()}")
         pat = re.compile(rf"^ks-repl-{re.escape(peer_id)}-g(\d+)$")
         out: List[Tuple[int, str, str]] = []
         for line in r.stdout.splitlines():
@@ -299,7 +353,7 @@ class ZfsReplicator:
             check=False,
         )
         if r.returncode != 0:
-            return {}
+            raise BackendOpError(f"Failed to list destination snapshots for '{dst_ds}': {r.stderr.strip()}")
         out: Dict[str, str] = {}
         for line in r.stdout.splitlines():
             parts = line.split("\t")
@@ -312,7 +366,7 @@ class ZfsReplicator:
             return None
         r = self.dst_runner.run(["zfs", "get", "-Hp", "-o", "value", "receive_resume_token", dst_ds], check=False)
         if r.returncode != 0:
-            return None
+            raise BackendOpError(f"Failed to read receive_resume_token for '{dst_ds}': {r.stderr.strip()}")
         tok = r.stdout.strip()
         return tok if tok and tok != "-" else None
 
@@ -339,12 +393,37 @@ class ZfsReplicator:
         dst_guids = self._dst_snap_guids(dst_ds)
         if target_guid in dst_guids:
             prev_bms = self._list_bookmarks(src_ds, peer_id)
-            if not any(bg == target_guid for _g, _bn, bg in prev_bms):
-                next_gen = (prev_bms[0][0] + 1) if prev_bms else 1
-                new_bm = make_bookmark_name(src_ds, f"ks-repl-{peer_id}-g{next_gen}")
-                self.src_runner.run(["zfs", "bookmark", target_snap, new_bm])
-                for _g, old_bm, _og in prev_bms:
-                    self.src_runner.run(["zfs", "destroy", old_bm], check=False)
+            order = {g: i for i, g in enumerate(dst_guids)}
+            # Never move the replication base backwards when an older, already received
+            # snapshot is requested again.
+            newer = any(bg in order and order[bg] > order[target_guid] for _g, _bn, bg in prev_bms)
+            matching = [g for g, _bn, bg in prev_bms if bg == target_guid]
+            if not newer:
+                if not matching:
+                    next_gen = (prev_bms[0][0] + 1) if prev_bms else 1
+                    new_bm = make_bookmark_name(src_ds, f"ks-repl-{peer_id}-g{next_gen}")
+                    self.src_runner.run(["zfs", "bookmark", target_snap, new_bm])
+                    bm_guid = self.src_runner.run(["zfs", "get", "-Hp", "-o", "value", "guid", new_bm]).stdout.strip()
+                    if bm_guid != target_guid:
+                        raise BackendOpError(f"Bookmark GUID mismatch: expected {target_guid}, got {bm_guid}")
+                    for _g, old_bm, _og in prev_bms:
+                        self.src_runner.run(["zfs", "destroy", old_bm], check=False)
+                else:
+                    # Finish a rotation interrupted after the new bookmark was created.
+                    keep_gen = max(matching)
+                    for g, old_bm, _og in prev_bms:
+                        if g < keep_gen:
+                            self.src_runner.run(["zfs", "destroy", old_bm], check=False)
+            if (src_ds, peer_id) in getattr(self, "_retained_holds", set()) and not newer:
+                self._release_superseded_holds(src_ds, peer_id, target_snap)
+            # The receiver may have completed even though the previous attempt reported an error.
+            hr = self.src_runner.run(["zfs", "holds", "-H", target_snap], check=False)
+            hold_tag = f"ks:repl:{peer_id}"
+            if hr.returncode == 0 and any(
+                len(parts) >= 2 and parts[1].strip() == hold_tag
+                for parts in (line.split("\t") for line in hr.stdout.splitlines())
+            ):
+                self.src_runner.run(["zfs", "release", hold_tag, target_snap], check=False)
             return {
                 "ok": True,
                 "mode": "already_present",
@@ -360,6 +439,8 @@ class ZfsReplicator:
         held_snaps: List[str] = []
         mode = "full"
         base_ref: Optional[str] = None
+        transfer_attempted = False
+        verified = False
 
         # Place temporary hold on target snapshot so concurrent prune cannot destroy it mid-send
         self.src_runner.run(["zfs", "hold", hold_tag, target_snap], check=False)
@@ -385,6 +466,8 @@ class ZfsReplicator:
                         ["zfs", "list", "-Hp", "-t", "snapshot", "-d", "1", "-o", "name,guid", src_ds],
                         check=False,
                     )
+                    if sr.returncode != 0:
+                        raise BackendOpError(f"Failed to list source snapshots for '{src_ds}': {sr.stderr.strip()}")
                     src_snaps = [l.split("\t") for l in sr.stdout.splitlines() if "\t" in l]
                     for sname, sguid in reversed(src_snaps):
                         if sguid.strip() in dst_guids:
@@ -411,37 +494,75 @@ class ZfsReplicator:
                         recv_cmd += ["-o", f"mountpoint={dst_mountpoint}"]
                 recv_cmd.append(dst_ds)
 
-            send_argv = self._argv_for(self.src_runner, send_cmd)
-            recv_argv = self._argv_for(self.dst_runner, recv_cmd)
-            if type(self.dst_runner).__name__ != "FakeZfsRunner":
-                recv_argv = self._gated_recv_argv(recv_cmd, dst_ds)
-            pipe_kw: Dict[str, Any] = {"max_bytes": max_bytes}
-            if latency_ms:
-                pipe_kw["latency_ms"] = latency_ms
-            if bandwidth_mbps is not None:
-                pipe_kw["bandwidth_mbps"] = bandwidth_mbps
-            from backends.zfs_gate import pool_gate, _fd_offer, held_gate_fd
-            dst_pool = dst_ds.split("/", 1)[0]
-            if type(self.dst_runner).__name__ != "FakeZfsRunner":
-                # Round 8: the host-local helper holds the destination pool lock for recv's lifetime.
-                # If this thread already holds that local gate (e.g. reconcile), offer it the lock fd.
-                local_dst = not getattr(self.dst_runner, "ssh_target", None)
-                offer = held_gate_fd(dst_pool) if local_dst else None
-                with _fd_offer(offer) as sock:
-                    if sock:
-                        recv_argv = [*recv_argv, sock]
-                    sent_bytes, dt_ms = self.pipe_fn(send_argv, recv_argv, **pipe_kw)
-            else:
-                with pool_gate(dst_pool, self.dst_runner):
-                    self._refuse_receive_into_writer(dst_ds)
-                    sent_bytes, dt_ms = self.pipe_fn(send_argv, recv_argv, **pipe_kw)
+            def _transfer(send_cmd: List[str], recv_cmd: List[str]) -> Tuple[int, float]:
+                nonlocal transfer_attempted
+                transfer_attempted = True
+                send_argv = self._argv_for(self.src_runner, send_cmd)
+                recv_argv = self._argv_for(self.dst_runner, recv_cmd)
+                if type(self.dst_runner).__name__ != "FakeZfsRunner":
+                    recv_argv = self._gated_recv_argv(recv_cmd, dst_ds)
+                pipe_kw: Dict[str, Any] = {"max_bytes": max_bytes}
+                if latency_ms:
+                    pipe_kw["latency_ms"] = latency_ms
+                if bandwidth_mbps is not None:
+                    pipe_kw["bandwidth_mbps"] = bandwidth_mbps
+                from backends.zfs_gate import pool_gate, _fd_offer, held_gate_fd
+                dst_pool = dst_ds.split("/", 1)[0]
+                if type(self.dst_runner).__name__ != "FakeZfsRunner":
+                    # Round 8: the host-local helper holds the destination pool lock for recv's lifetime.
+                    # If this thread already holds that local gate (e.g. reconcile), offer it the lock fd.
+                    local_dst = not getattr(self.dst_runner, "ssh_target", None)
+                    offer = held_gate_fd(dst_pool) if local_dst else None
+                    with _fd_offer(offer) as sock:
+                        if sock:
+                            recv_argv = [*recv_argv, sock]
+                        sent_bytes, dt_ms = self.pipe_fn(send_argv, recv_argv, **pipe_kw)
+                else:
+                    with pool_gate(dst_pool, self.dst_runner):
+                        self._refuse_receive_into_writer(dst_ds)
+                        sent_bytes, dt_ms = self.pipe_fn(send_argv, recv_argv, **pipe_kw)
+
+                return sent_bytes, dt_ms
+
+            sent_bytes, dt_ms = _transfer(send_cmd, recv_cmd)
 
             # Verify destination actually received target_guid
             post_guids = self._dst_snap_guids(dst_ds)
+            if target_guid not in post_guids and mode == "resume":
+                # The destination saved a partial receive of an earlier snapshot (the daemon and
+                # planned handover create their own snapshots). Finish that one, then send the
+                # requested snapshot incrementally through the same gated receive path.
+                added = [g for g in post_guids if g not in dst_guids]
+                if len(added) == 1:
+                    sr = self.src_runner.run(
+                        ["zfs", "list", "-Hp", "-t", "snapshot", "-d", "1", "-o", "name,guid", src_ds],
+                        check=False,
+                    )
+                    if sr.returncode != 0:
+                        raise BackendOpError(f"Failed to list source snapshots for '{src_ds}': {sr.stderr.strip()}")
+                    rows = [line.split("\t") for line in sr.stdout.splitlines() if "\t" in line]
+                    rows = [(parts[0].strip(), parts[1].strip()) for parts in rows
+                            if parts[0].strip().startswith(src_ds + "@")]
+                    base_idx = next((i for i, (_n, g) in enumerate(rows) if g == added[0]), None)
+                    target_idx = next((i for i, (n, _g) in enumerate(rows) if n == target_snap), None)
+                    if base_idx is not None and target_idx is not None and base_idx < target_idx:
+                        base_ref = rows[base_idx][0]
+                        self.src_runner.run(["zfs", "hold", hold_tag, base_ref], check=False)
+                        held_snaps.append(base_ref)
+                        send_cmd = ["zfs", "send"] + (["-w"] if raw else []) + ["-i", base_ref, target_snap]
+                        recv_cmd = ["zfs", "recv", "-u", "-s", *self._carried_props(src_ds), dst_ds]
+                        more_bytes, more_ms = _transfer(send_cmd, recv_cmd)
+                        sent_bytes += more_bytes
+                        dt_ms = round(dt_ms + more_ms, 2)
+                        post_guids = self._dst_snap_guids(dst_ds)
             if target_guid not in post_guids:
                 raise BackendIOError(
                     f"Destination '{dst_ds}' missing expected snapshot GUID {target_guid} after recv"
                 )
+
+            verified = True
+            if resume_tok or (src_ds, peer_id) in getattr(self, "_retained_holds", set()):
+                self._release_superseded_holds(src_ds, peer_id, target_snap)
 
             # Crash-safe bookmark rotation: create new generation bookmark -> verify GUID -> destroy old
             prev_bms = self._list_bookmarks(src_ds, peer_id)
@@ -465,9 +586,56 @@ class ZfsReplicator:
                 "duration_ms": dt_ms,
             }
         finally:
-            for hs in held_snaps:
-                self.src_runner.run(["zfs", "release", hold_tag, hs], check=False)
+            keep = False
+            previously_retained = (src_ds, peer_id) in getattr(self, "_retained_holds", set())
+            if not verified and (transfer_attempted or resume_tok or previously_retained):
+                try:
+                    keep = self._dst_resume_token(dst_ds) is not None
+                except Exception:
+                    # Unknown destination state: keep the source needed to resume.
+                    keep = True
+            if keep:
+                # Prune must not destroy snapshots while the destination has a partial receive.
+                if not hasattr(self, "_retained_holds"):
+                    self._retained_holds = set()
+                self._retained_holds.add((src_ds, peer_id))
+            else:
+                for hs in held_snaps:
+                    self.src_runner.run(["zfs", "release", hold_tag, hs], check=False)
 
+
+    def _release_superseded_holds(self, src_ds: str, peer_id: str, target_snap: str) -> None:
+        """Release this peer's retained holds on snapshots up to the verified target."""
+        hold_tag = f"ks:repl:{peer_id}"
+        r = self.src_runner.run(
+            ["zfs", "list", "-Hp", "-t", "snapshot", "-d", "1", "-o", "name,guid,userrefs", src_ds],
+            check=False,
+        )
+        if r.returncode != 0:
+            return
+        complete = True
+        for line in r.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3 or not parts[0].startswith(src_ds + "@"):
+                continue
+            name, _guid, refs = (x.strip() for x in parts[:3])
+            if refs.isdigit() and int(refs) > 0:
+                hr = self.src_runner.run(["zfs", "holds", "-H", name], check=False)
+                if hr.returncode != 0:
+                    complete = False
+                elif any(len(h) >= 2 and h[1].strip() == hold_tag
+                         for h in (x.split("\t") for x in hr.stdout.splitlines())):
+                    rr = self.src_runner.run(["zfs", "release", hold_tag, name], check=False)
+                    if rr.returncode != 0:
+                        complete = False
+            if name == target_snap:
+                break
+        if complete:
+            getattr(self, "_retained_holds", set()).discard((src_ds, peer_id))
+        else:
+            if not hasattr(self, "_retained_holds"):
+                self._retained_holds = set()
+            self._retained_holds.add((src_ds, peer_id))
 
     def _gated_recv_argv(self, recv_cmd: List[str], dst_ds: str) -> List[str]:
         """Wrap recv in the host-local gated helper, which holds the pool lock for recv's lifetime."""

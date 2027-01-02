@@ -3,6 +3,9 @@
 All notable changes to Keelstate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+- Fixed: ZFS restore recovery, interrupted file copies and rollback preserve original data and dataset state; interrupted restores now roll back after command timeouts or cancellation, and retrying a restore within the same second creates a distinct pre-restore snapshot.
+- Fixed: ZFS replication retries reuse pending daemon snapshots, retain holds for partial receives, and fail closed when replication metadata cannot be read.
+- Added: opt-in retention for ZFS replication daemon cycle snapshots via --retention-keep N, with --retention-dry-run. Disabled by default; preserves replication bases, held snapshots and the newest N snapshots.
 - Upgrade: data, PITR snapshots and S3-only configs from `v0.1.3` remain compatible in both directions; see [Upgrading from v0.1.3](docs/examples.md#upgrading-from-v013-to-the-upcoming-014).
 - Added: experimental reverse migration from ZFS to S3/ZeroFS, retaining PITR history and saving entries omitted by PITR in an encrypted sidecar (#66).
 - Added: mixed S3/ZFS fleets with per-dataset `backend` and `zfs` settings; conflicting ZFS snapshot names get a `-rN` suffix (#67).

@@ -161,6 +161,9 @@ jobs:
           python3 tests/test_zfs_tuner_dedup_pareto.py
           python3 tests/test_mixed_fleet_unit.py
           python3 tests/test_zfs_snapshot_unique.py
+          python3 tests/test_zfs_repl_data_audit.py
+          python3 tests/test_zfs_interruption_cleanup.py
+          python3 tests/test_zfs_repl_retention.py
       - name: Security & correctness audit regression tests
         run: python3 tests/test_security_audit_fixes.py
 
