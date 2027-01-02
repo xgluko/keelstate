@@ -338,11 +338,16 @@ class Controller(ControllerFixture):
     def test_controller_lock_and_write_boundaries(self):
         import ast
         guarded = {"start_zerofs_pair", "remount_zerofs_fuse", "verify_zerofs_password_ro", "zerofs_flush"}
-        for module in (ctl, bot):
-            for call in ast.walk(ast.parse(Path(module.__file__).read_text())):
+        sources = [(ctl.__name__, Path(ctl.__file__)), (bot.__name__, Path(bot.__file__))]
+        # bin/grailctl is a thin launcher; the coordinator implementation is lib/grailctl_cli.py.
+        impl = Path(ctl.__file__).resolve().parents[1] / "lib" / "grailctl_cli.py"
+        if impl.is_file():
+            sources.append(("grailctl_cli", impl))
+        for module_name, source in sources:
+            for call in ast.walk(ast.parse(source.read_text())):
                 if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
                     continue
-                where = f"{module.__name__} line {call.lineno}"
+                where = f"{module_name} line {call.lineno}"
                 name = call.func.attr
                 keywords = {kw.arg for kw in call.keywords}
                 self.assertNotIn(name, {"flock", "lockf", "acquire"}, where)
@@ -350,7 +355,7 @@ class Controller(ControllerFixture):
                     self.assertIn("timeout", keywords, where)
                 if name in guarded:
                     self.assertIn("binding", keywords, where)
-                if module is ctl and name == "S3Client":
+                if module_name != bot.__name__ and name == "S3Client":
                     self.assertIn("write_binding", keywords, where)
 
     def test_otrace_reader_retries_contention_without_losing_lines(self):

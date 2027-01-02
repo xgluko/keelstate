@@ -424,7 +424,7 @@ class RegistryReview(unittest.TestCase):
 
     def test_all_engine_subprocesses_set_an_environment(self):
         root = Path(__file__).resolve().parents[1]
-        for name in ("lib/bot_ws_lib.py", "bin/grailctl", "bin/bot-ws"):
+        for name in ("lib/bot_ws_lib.py", "bin/grailctl", "lib/grailctl_cli.py", "bin/bot-ws"):
             tree = ast.parse((root / name).read_text())
             for node in ast.walk(tree):
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)

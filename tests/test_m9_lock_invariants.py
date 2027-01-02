@@ -19,6 +19,7 @@ import r2_usage as usage
 
 LOCKED_RUNTIME = (
     ROOT / "bin" / "grailctl",
+    ROOT / "lib" / "grailctl_cli.py",
     ROOT / "bin" / "bot-ws",
     ROOT / "lib" / "bot_ws_lib.py",
     ROOT / "lib" / "pitr_lib.py",
@@ -95,7 +96,7 @@ class LockInvariants(unittest.TestCase):
                         violations.append(f"{path.name}:{expr.lineno}: raw synchronization context")
 
         reconcile = next(
-            node for node in ast.walk(trees["grailctl"])
+            node for node in ast.walk(trees["grailctl_cli.py"])
             if isinstance(node, ast.FunctionDef) and node.name == "cmd_reconcile"
         )
         reconcile_calls = [
