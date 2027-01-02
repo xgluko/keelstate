@@ -1613,6 +1613,10 @@ class ZfsPitrBackend:
                 ds_path,
             ])
             created_replacement = True
+            # A clone does not inherit locally set properties of the origin dataset: without this
+            # the restored dataset lost the profile (xattr, sync, ...) and the org.keelstate:*
+            # identity (schema, dataset, key verifier), so zfs-doctor no longer saw it as managed.
+            self._copy_local_props(old_ds, ds_path)
             self.runner.run(["zfs", "promote", ds_path])
             self.storage._ensure_key_loaded(self.dataset, ds_path, self.master_key)
             self.runner.run(["zfs", "mount", ds_path])
@@ -1641,6 +1645,22 @@ class ZfsPitrBackend:
             "mountpoint": mnt,
             "verified": True,
         }
+
+    def _copy_local_props(self, src_ds: str, dst_ds: str) -> None:
+        """Copy properties set locally on src_ds to dst_ds (mount layout properties excluded)."""
+        skip = {"mountpoint", "canmount", "readonly", "mounted", "encryption", "keyformat",
+                "keylocation", "pbkdf2iters"}
+        r = self.runner.run(["zfs", "get", "-Hp", "-o", "property,value,source", "all", src_ds], check=False)
+        if r.returncode != 0:
+            raise BackendOpError(f"cannot read properties of '{src_ds}' after in-place restore")
+        sets: List[str] = []
+        for line in (r.stdout or "").splitlines():
+            parts = line.split("	")
+            if len(parts) < 3 or parts[2] != "local" or parts[0] in skip:
+                continue
+            sets += [f"{parts[0]}={parts[1]}"]
+        if sets:
+            self.runner.run(["zfs", "set", *sets, dst_ds])
 
     def prune(
         self,

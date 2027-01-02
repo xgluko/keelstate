@@ -4,6 +4,10 @@ The native OpenZFS backend stores datasets directly in ZFS instead of S3/ZeroFS.
 `--backend zfs` (or `"backend": "zfs"` in the config). The default S3/ZeroFS backend is unchanged.
 Target: Linux with OpenZFS 2.4.5 or newer.
 
+Run the commands from a clone of the repository (`bin/grailctl ...`) or after
+`scripts/install-keelstate.sh`, which installs the ZFS backend modules as well. `grailctl --help`
+lists the ZFS commands; `grailctl <command> --help` shows the options of each one.
+
 ## Status
 
 | Mode | Status |
@@ -33,9 +37,13 @@ hook or explicit operator confirmation.
 
 - `zfs.pool` and `zfs.parent_dataset` select where datasets live: `<pool>/<parent_dataset>/<dataset>`.
 - `zfs.use_sudo` runs `zfs` through `sudo -n`.
-- Encrypted datasets need the master key (`GRAIL_MASTER_KEY` or config). Keys are loaded only while
+- Encryption is **on by default** (`zfs.encryption.enabled` defaults to `true`, cipher `aes-256-gcm`).
+  Every ZFS command that creates or opens a dataset therefore needs the master key in
+  `GRAIL_MASTER_KEY` (or `master_key` in the config); without it `promote` fails with
+  `Encryption enabled for ZFS dataset ..., but no master_key was provided`. Set
+  `"encryption": {"enabled": false}` only for unencrypted test pools. Keys are loaded only while
   the dataset is mounted and unloaded on unmount.
-- New datasets get the default property profile (`lz4_atimeoff`: compression `lz4`, `atime=off`,
+- New datasets get the default property profile (`default`: compression `lz4`, `atime=off`,
   `recordsize=128K`, `xattr=sa`, ...). The space-saving profile `space_saving` uses `zstd-1`
   (`grailctl zfs-profile apply --profile-id space_saving --target-dataset <ds>`).
   Measured trade-off (ARC tuner, A/A noise below 1%): `zstd-1` vs `lz4` saves 17.5% space but loses
@@ -49,14 +57,22 @@ hook or explicit operator confirmation.
 grailctl preflight        --backend zfs --dataset bot-alpha
 grailctl promote          --backend zfs --dataset bot-alpha
 grailctl flush            --backend zfs --dataset bot-alpha
-grailctl history snapshot --backend zfs --dataset bot-alpha --tier hot
+grailctl history snapshot --backend zfs --dataset bot-alpha --tier hot --source <mountpoint>
 grailctl history list     --backend zfs --dataset bot-alpha
-grailctl history restore  --backend zfs --dataset bot-alpha --at <snapshot>
+grailctl history restore  --backend zfs --dataset bot-alpha --at <snapshot> --to <new-dir>
+# In-place restore (experimental): replaces the live dataset
+KEELSTATE_EXPERIMENTAL_PROMOTE=1 grailctl history restore --backend zfs --dataset bot-alpha \
+  --at <snapshot> --promote --experimental-promote
 grailctl unmount          --backend zfs --dataset bot-alpha
 ```
 
-`history snapshot` requires the writer's epoch: it uses the epoch recorded on the dataset at promote,
-or `--expected-epoch`.
+`history snapshot` requires `--source` (the dataset mountpoint) and the writer's epoch: it uses the
+epoch recorded on the dataset at promote, or `--expected-epoch`.
+
+`history restore` needs a destination: `--to <new-dir>` restores a copy into a new directory and
+leaves the live dataset unchanged. Without `--to` or `--promote` it fails with
+`restore requires to_dir`. In-place restore (`--promote`) is disabled unless `--experimental-promote`
+and `KEELSTATE_EXPERIMENTAL_PROMOTE=1` are both given.
 
 In-place restore keeps the previous live dataset as `<dataset>-prerestore-*`. If a restore is
 interrupted after that rename, the next promote restores the saved copy instead of creating an empty
@@ -66,6 +82,7 @@ witness mode, in-place restore with promote is refused.
 ## Replication
 
 ```bash
+# The parent of the destination dataset must exist on the receiving pool (e.g. `zfs create tank2/bots`).
 # One incremental (raw, for encrypted datasets) send to a peer pool, local or over SSH
 grailctl replicate --backend zfs --dataset bot-alpha \
   --dst-dataset tank2/bots/bot-alpha --peer-id node-b [--ssh-target user@node-b]
@@ -115,6 +132,28 @@ grailctl zfs-dedup-advisor reflink /path/to/bot-alpha --advisor-json advisor.jso
 The recommendation follows the vendored dedup rules (schema 3.0). The `reflink` subcommand shares
 extents of identical files and is a dry run unless `--execute` is given.
 
+## Mixed S3/ZFS fleets
+
+One config can mix backends: a dataset entry may set its own `"backend"` and a `"zfs"` section
+that overrides the top-level `zfs` section.
+
+```json
+{
+  "mount_root": "/srv/keelstate",
+  "zfs": {"pool": "tank", "parent_dataset": "bots", "use_sudo": true},
+  "datasets": [
+    {"id": "bot-s3"},
+    {"id": "bot-zfs", "backend": "zfs"},
+    {"id": "bot-zfs2", "backend": "zfs", "zfs": {"parent_dataset": "fleet2"}}
+  ]
+}
+```
+
+Backend precedence: `--backend` > `datasets[].backend` > `GRAIL_BACKEND` > top-level `backend` >
+`s3_zerofs`. Commands such as `status`, `promote`, `pitr-check` and the fleet daemon resolve the
+backend per dataset, so entries without `backend` behave as before. The daemon does not load S3
+credentials when every active dataset uses ZFS.
+
 ## Migration: zfs-migrate
 
 Moves one dataset between S3/ZeroFS and native ZFS, in both directions. Dry-run by default.
@@ -130,7 +169,9 @@ grailctl zfs-migrate --dataset bot-alpha --to s3_zerofs --live-src <zfs mountpoi
   --target-live /path/to/staging --source-quiesced --experimental --execute
 ```
 
-The ZFS pool comes from `--pool` or `zfs.pool` in the config. The migration fences the source through
+The ZFS pool comes from `--pool` or `zfs.pool` in the config. `zfs-migrate` does not accept
+`--config`; it reads the config only from the `GRAIL_CONFIG` environment variable. It also needs the
+S3/ZeroFS endpoint and bucket, because the owner record and PITR history live in S3. The migration fences the source through
 the owner record, copies history and the live view, verifies content and SQLite integrity, and at
 cutover binds the dataset to the target backend (`ks_backend` in the owner record). Clients refuse
 promote and snapshot when the owner record binds the dataset to the other backend, and refuse when
@@ -174,16 +215,16 @@ S3/ZeroFS path behaves as before. Enable them with `ks_backend_guard: true` in t
 
 ### Migration limitations
 
-- ZFS to S3 writes the migrated live view to `--target-live` (a staging directory) and the history to
-  S3 PITR. It does not load the staging directory into the ZeroFS volume, so a later S3/ZeroFS promote
-  is not guaranteed to serve the migrated live data. ZFS to S3 execution is therefore disabled
-  (`zfs_to_s3_disabled`); only the dry run is available.
+- ZFS to S3 writes the migrated live view to `--target-live` (a staging directory, default under the
+  work directory) and loads it into the dataset's ZeroFS volume before cutover, verifying it by
+  reopening the volume read-only. `--execute` still requires `--experimental`, `--source-quiesced`
+  and the backend binding guard.
 - An interrupted migration can leave the owner record fenced (`owner` = `ks-migration:<id>`).
   `grailctl zfs-migrate --dataset <ds> --abort` shows the planned release; add `--execute --source-quiesced`
   to restore the previous owner. It only acts while the migration is in the pre-cutover `copying` state
   and deletes nothing.
-- Returning to an S3 prefix that still holds the dataset's earlier PITR history is refused
-  (`target holds data and is not marked as a retained read-only copy`). Appending to retained history
-  is not implemented; do not delete retained history to work around this without a backup.
+- When returning to an S3 prefix that still holds the dataset's earlier PITR history, the retained
+  ring is kept and the migrated points are appended to it. Before an existing ZeroFS volume is
+  overwritten, its content is saved to PITR.
 - For an S3/ZeroFS source, the command refuses if the dataset is still mounted on this host. It cannot
   see mounts on other hosts; `--source-quiesced` is the operator's confirmation that no writer is active.
