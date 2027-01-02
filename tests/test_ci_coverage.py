@@ -3,7 +3,6 @@
 
 Run: python3 tests/test_ci_coverage.py
 """
-import fnmatch
 import os
 import re
 import shlex
@@ -124,7 +123,7 @@ def disabled(key, value):
 def executed_tests(workflow, root):
     """Test files executed by python3 tests/test_*.py commands in the workflow."""
     root = Path(root)
-    tests = [p.relative_to(root).as_posix() for p in (root / "tests").rglob("test_*.py")]
+    tests = {p.relative_to(root).as_posix() for p in (root / "tests").rglob("test_*.py")}
     found = set()
     for script in workflow_scripts(workflow):
         script = script.replace("\\\n", " ")
@@ -155,8 +154,12 @@ def executed_tests(workflow, root):
                 if len(cmd) < 2 or not PYTHON.fullmatch(cmd[0]):
                     continue
                 target = cmd[1][2:] if cmd[1].startswith("./") else cmd[1]
-                if target.startswith("tests/") and target.endswith(".py"):
-                    found.update(t for t in tests if fnmatch.fnmatchcase(t, target))
+                # Python runs only the first script; further arguments are not executed.
+                # A glob can expand to several files, so count only literal paths.
+                if any(c in target for c in "*?[]"):
+                    continue
+                if target in tests:
+                    found.add(target)
     return found
 
 
@@ -249,7 +252,8 @@ class CICoverageTests(unittest.TestCase):
         self.assertEqual(executed_tests(inline, root), expected)
         self.assertEqual(executed_tests(wf("timeout -k 10 600 python3 tests/test_a.py"), root), expected)
         self.assertEqual(executed_tests(wf("echo ok && python3 ./tests/test_a.py # a"), root), expected)
-        self.assertEqual(executed_tests(wf("python3 tests/test_*.py"), root), {"tests/test_a.py", "tests/test_b.py"})
+        self.assertEqual(executed_tests(wf("python3 tests/test_*.py"), root), set())
+        self.assertEqual(executed_tests(wf("python3 tests/test_a.py tests/test_b.py"), root), expected)
 
 
 if __name__ == "__main__":
