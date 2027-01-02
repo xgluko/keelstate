@@ -11,8 +11,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(ROOT / "tests"))
 
 import bot_ws_lib as ws
+from mount_guard import MountGuard
 import r2_usage as usage
 
 LOCKED_RUNTIME = (
@@ -218,11 +220,14 @@ class LockInvariants(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="m9-no-orphans-") as root:
             mountpoint = Path(root, "mount")
             mountpoint.mkdir()
-            mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
-            with ws.workspace_lock(root, "dataset", mode="reconcile") as acquired:
-                self.assertTrue(acquired)
-            self.assertIsNone(ws.get_mount_info(str(mountpoint)))
-            self.assertEqual(Path("/proc/self/mountinfo").read_text(encoding="utf-8"), mountinfo)
+            guard = MountGuard(root)
+            try:
+                with ws.workspace_lock(root, "dataset", mode="reconcile") as acquired:
+                    self.assertTrue(acquired)
+                self.assertIsNone(ws.get_mount_info(str(mountpoint)))
+                guard.assert_unchanged(self)
+            finally:
+                guard.close()
             orphaned = []
             for entry in Path("/proc").iterdir():
                 if not entry.name.isdigit():

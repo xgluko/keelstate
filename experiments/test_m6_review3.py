@@ -49,7 +49,7 @@ def main():
             hijack_cfg = None
             with lock:
                 if fault["fail_non_owner_gets"] and not is_owner:
-                    self.send_response(503); self.send_header("Content-Length", "5"); self.end_headers(); self.wfile.write(b"err503"); return
+                    self.close_connection = True; self.send_response(503); self.send_header("Content-Length", "6"); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(b"err503"); return
                 if is_owner and self.command == "GET" and fault["hijack_on_next_owner_get"]:
                     hijack_cfg = fault["hijack_on_next_owner_get"]
                     fault["hijack_on_next_owner_get"] = None
@@ -185,13 +185,45 @@ def main():
             env_a = make_env("r305a", pw=RIGHT_PW, prefix="grail/r305_a", host_id="shared_host", reg_dir=reg)
             env_b = make_env("r305b", pw=RIGHT_PW, prefix="grail/r305_b", host_id="shared_host", reg_dir=reg)
             _, oa = ctl(["promote", "--dataset", "ds", "--guard-mode", "rootless", "--profile", "mirror"], env_a, check=True)
+            data_a = os.path.join(oa["mount_path"], "a.txt")
+            with open(data_a, "w") as f:
+                f.write("prefix-a")
+            ctl(["flush", "--dataset", "ds"], env_a, check=True)
             # Seed owner.json on prefix B with SAME host_id and SAME epoch=1!
             st_b = s3_epoch.EpochStore(s3c, "grail/r305_b")
             st_b.promote_epoch("ds", "shared_host")
-            # Now call --reuse-if-owner pointing to prefix B! Must NOT reuse prefix A's mount!
-            _, ob = ctl(["promote", "--dataset", "ds", "--guard-mode", "rootless", "--profile", "mirror", "--reuse-if-owner"], env_b, check=True)
-            assert ob.get("reused") is not True, f"Reused mount from wrong s3_url! oa={oa} ob={ob}"
-            ctl(["unmount", "--dataset", "ds"], env_b, check=True)
+            st_a = s3_epoch.EpochStore(s3c, "grail/r305_a")
+            spath = os.path.join(reg, "workspaces", "ds", "state.json")
+            state_before = lib.read_json_safe(spath)
+            owner_a, _ = st_a.get_owner("ds")
+            owner_b, _ = st_b.get_owner("ds")
+            # Changing prefixes must fail closed and preserve the existing mount.
+            for extra in (["--reuse-if-owner"], []):
+                rc_b, ob = ctl(["promote", "--dataset", "ds", "--guard-mode", "rootless", "--profile", "mirror"] + extra, env_b)
+                assert rc_b != 0 and ob.get("reason") == "prefix_changed" and not ob.get("reused"), f"Wrong prefix accepted: rc={rc_b} oa={oa} ob={ob}"
+                state_after = lib.read_json_safe(spath)
+                for key in ("srv_pid", "srv_starttime", "mnt_pid", "epoch", "s3_prefix"):
+                    assert state_after.get(key) == state_before.get(key), (key, state_before, state_after)
+                assert lib.pid_matches(state_before["srv_pid"], state_before["srv_starttime"])
+                with open(data_a, "r") as f:
+                    assert f.read() == "prefix-a"
+                assert st_a.get_owner("ds")[0] == owner_a
+                assert st_b.get_owner("ds")[0] == owner_b
+            # The original prefix is still reusable.
+            _, reused = ctl(["promote", "--dataset", "ds", "--guard-mode", "rootless", "--profile", "mirror", "--reuse-if-owner"], env_a, check=True)
+            assert reused.get("reused") is True and reused.get("pid") == oa["pid"], reused
+            ctl(["unmount", "--dataset", "ds"], env_a, check=True)
+            # A separate host can open prefix B without seeing prefix A's data.
+            env_b_other = make_env("r305b", pw=RIGHT_PW, prefix="grail/r305_b", host_id="shared_host")
+            _, ob = ctl(["promote", "--dataset", "ds", "--guard-mode", "rootless", "--profile", "mirror", "--reuse-if-owner"], env_b_other, check=True)
+            assert ob.get("reused") is not True, ob
+            assert not os.path.exists(os.path.join(ob["mount_path"], "a.txt"))
+            assert not os.path.exists(os.path.join(ob["mount_path"], "data", "a.txt"))
+            ctl(["unmount", "--dataset", "ds"], env_b_other, check=True)
+            _, back = ctl(["promote", "--dataset", "ds", "--guard-mode", "rootless", "--profile", "mirror"], env_a, check=True)
+            with open(os.path.join(back["mount_path"], "a.txt"), "r") as f:
+                assert f.read() == "prefix-a"
+            ctl(["unmount", "--dataset", "ds"], env_a, check=True)
         run_case("R3-05_reuse_if_owner_compares_s3_url", t_r3_05)
 
         # R3-06: flush --skip-owner-update must recheck ownership after flush and detect fencing

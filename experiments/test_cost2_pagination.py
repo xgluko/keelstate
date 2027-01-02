@@ -6,13 +6,14 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _proc  # noqa: E402
 _proc.install()
+import _cost2  # noqa: E402
 import http.client, http.server, json, os, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time
 import urllib.parse
 from collections import Counter
 
 WT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 NEW_CTL = os.path.join(WT, "bin", "grailctl")
-STOCK_ZEROFS = "./bin/zerofs"
+STOCK_ZEROFS = os.path.join(WT, "bin", "zerofs")
 PATCHED_ZEROFS = os.path.join(WT, "bin", "zerofs-patched")
 N_ORPHANS = 1250  # > 1000 forces ListObjectsV2 continuation-token pagination!
 
@@ -143,6 +144,7 @@ def run_case(label: str, zerofs_bin: str, extra_args: list, wd: str, s3dir: str,
 
 
 def main() -> int:
+    options, has_patched = _cost2.setup()
     wd = _proc.mkdtemp(prefix="grail-cost2-pag-")
     s3dir = os.path.join(wd, "s3")
     os.makedirs(os.path.join(s3dir, "bkt"), exist_ok=True)
@@ -159,23 +161,26 @@ def main() -> int:
     proxy = TrackingS3Proxy(rc_port)
     try:
         exp_s, seen_s, cnt_s, lists_s, tok_s = run_case("stock", STOCK_ZEROFS, [], wd, s3dir, proxy)
-        exp_p, seen_p, cnt_p, lists_p, tok_p = run_case("patched", PATCHED_ZEROFS, ["--cost-tuning"], wd, s3dir, proxy)
         print(f"  [PAGINATION n={N_ORPHANS}] stock:   seen={len(seen_s)}/{N_ORPHANS} seg_lists={lists_s} cont_tokens={tok_s} total_lists={cnt_s.get('list')}")
-        print(f"  [PAGINATION n={N_ORPHANS}] patched: seen={len(seen_p)}/{N_ORPHANS} seg_lists={lists_p} cont_tokens={tok_p} total_lists={cnt_p.get('list')}")
         assert len(seen_s) == N_ORPHANS
-        assert len(seen_p) == N_ORPHANS
-        assert seen_s == seen_p == exp_s, "Exact set of listed segments differed!"
+        assert seen_s == exp_s, "Exact set of listed segments differed!"
         assert lists_s == 256, f"Expected 256 shard LISTs on stock, got {lists_s}"
-        assert lists_p == 2 and tok_p == 1, f"Expected 2 paginated LIST pages (1 continuation-token) on patched, got lists={lists_p} tokens={tok_p}"
-        out_p = os.path.join(WT, "experiments", "cost2-pagination-report.json")
-        with open(out_p, "w") as f:
-            json.dump({
-                "n_segments": N_ORPHANS,
-                "exact_set_match": True,
-                "stock": {"seen": len(seen_s), "seg_list_calls": lists_s, "continuation_tokens": tok_s, "total_lists": cnt_s.get("list")},
-                "patched": {"seen": len(seen_p), "seg_list_calls": lists_p, "continuation_tokens": tok_p, "total_lists": cnt_p.get("list")},
-            }, f, indent=2)
-        print(f"[PASS] C2-07_single_list_pagination_beyond_1000 (exact 1250/1250 set match, 256 -> 2 LIST pages) -> {out_p}")
+        report = {
+            "n_segments": N_ORPHANS,
+            "stock": {"seen": len(seen_s), "seg_list_calls": lists_s, "continuation_tokens": tok_s, "total_lists": cnt_s.get("list")},
+            "patched": {"status": "SKIP", "reason": "patched ZeroFS build is absent"},
+        }
+        if has_patched:
+            exp_p, seen_p, cnt_p, lists_p, tok_p = run_case("patched", PATCHED_ZEROFS, ["--cost-tuning"], wd, s3dir, proxy)
+            print(f"  [PAGINATION n={N_ORPHANS}] patched: seen={len(seen_p)}/{N_ORPHANS} seg_lists={lists_p} cont_tokens={tok_p} total_lists={cnt_p.get('list')}")
+            assert len(seen_p) == N_ORPHANS
+            assert seen_s == seen_p == exp_s, "Exact set of listed segments differed!"
+            assert seen_p == exp_p, "Exact set of patched segments differed!"
+            assert lists_p == 2 and tok_p == 1, f"Expected 2 paginated LIST pages (1 continuation-token) on patched, got lists={lists_p} tokens={tok_p}"
+            report["exact_set_match"] = True
+            report["patched"] = {"seen": len(seen_p), "seg_list_calls": lists_p, "continuation_tokens": tok_p, "total_lists": cnt_p.get("list")}
+        _cost2.save_report(options, report)
+        print(f"[PASS] C2-07_pagination (exact {N_ORPHANS}/{N_ORPHANS} segments; " + ("stock and patched)" if has_patched else "stock only; patched checks skipped)"))
         return 0
     finally:
         proxy.stop()

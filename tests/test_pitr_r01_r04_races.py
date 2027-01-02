@@ -16,8 +16,10 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(ROOT / "tests"))
 
 import pitr_lib
+from mount_guard import MountGuard
 import s3_epoch
 import bot_ws_lib as ws
 
@@ -61,7 +63,8 @@ class PitrHandoverRaces(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.s3_root = Path(self.tmp.name, "s3")
         (self.s3_root / "bucket").mkdir(parents=True)
-        self.mountinfo_before = Path("/proc/self/mountinfo").read_bytes()
+        self.mount_guard = MountGuard(self.tmp.name)
+        self.addCleanup(self.mount_guard.close)
         self.port = _free_port()
         self.proc = subprocess.Popen(
             [RCLONE, "serve", "s3", str(self.s3_root), "--addr", f"127.0.0.1:{self.port}",
@@ -110,7 +113,7 @@ class PitrHandoverRaces(unittest.TestCase):
                 proc.kill()
                 proc.wait(timeout=3)
         self.assertIsNotNone(proc.poll(), "rclone server was left running")
-        self.assertEqual(Path("/proc/self/mountinfo").read_bytes(), self.mountinfo_before)
+        self.mount_guard.assert_unchanged(self)
 
     def put_source(self, text):
         (self.source / "value.txt").write_text(text, encoding="utf-8")

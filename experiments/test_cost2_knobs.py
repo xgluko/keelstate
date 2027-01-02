@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Cost2 regression, compatibility, crash, fencing & wire-level ground-truth metering suite."""
 import os, sys
+from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _proc  # noqa: E402
 _proc.install()
+import _cost2  # noqa: E402
+import contextlib
 import http.client
 import http.server
 import json
@@ -23,8 +26,7 @@ from collections import Counter
 
 WT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 NEW_CTL = os.path.join(WT, "bin", "grailctl")
-F467_CTL = "../baseline-review3/bin/grailctl"
-STOCK_ZEROFS = "./bin/zerofs"
+STOCK_ZEROFS = os.path.join(WT, "bin", "zerofs")
 PATCHED_ZEROFS = os.path.join(WT, "bin", "zerofs-patched")
 
 
@@ -145,9 +147,17 @@ def run_ctl(ctl: str, args: list, env: dict, timeout: int = 90):
 
 
 def main() -> int:
-    assert os.path.exists(STOCK_ZEROFS), f"Missing stock zerofs at {STOCK_ZEROFS}"
-    assert os.path.exists(PATCHED_ZEROFS), f"Missing patched zerofs at {PATCHED_ZEROFS}"
-    assert os.path.exists(F467_CTL), f"Missing f46765f grailctl at {F467_CTL}"
+    with contextlib.ExitStack() as stack:
+        return _main(stack)
+
+
+def _main(stack) -> int:
+    options, has_patched = _cost2.setup()
+    # Fail before running the long measurements if the pinned baseline is missing.
+    _cost2.resolve_baseline()
+    BASELINE_CTL = stack.enter_context(_cost2.Baseline())
+    target_bin = PATCHED_ZEROFS if has_patched else STOCK_ZEROFS
+    target_args = ["--cost-tuning"] if has_patched else []
 
     wd = _proc.mkdtemp(prefix="grail-cost2-test-")
     s3dir = os.path.join(wd, "s3")
@@ -257,60 +267,81 @@ def main() -> int:
         cr1 = proxy.snapshot()
         stock_cold = diff_c(cr0, cr1)
 
-        # Patched ZeroFS (--cost-tuning): first init + write + flush + 65s idle + unmount
-        proxy.reset_prefixes()
-        p0 = proxy.snapshot()
-        env_patch = make_env("h-patch", PATCHED_ZEROFS)
-        rc, o, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-patch-idle", "--guard-mode", "rootless", "--profile", "mirror", "--cost-tuning"], env_patch)
-        assert rc == 0, (rc, o, err)
-        open(os.path.join(o["mount_path"], "seed.txt"), "w").write("patch-seed")
-        rc, _, err = run_ctl(NEW_CTL, ["flush", "--dataset", "ds-patch-idle", "--skip-owner-update"], env_patch)
-        assert rc == 0, err
-        time.sleep(5)
-        pi0 = proxy.snapshot()
-        time.sleep(65)
-        pi1 = proxy.snapshot()
-        rc, _, _ = run_ctl(NEW_CTL, ["unmount", "--dataset", "ds-patch-idle"], env_patch)
-        assert rc == 0
-        p1 = proxy.snapshot()
-        patch_first = diff_c(p0, p1)
-        patch_idle = diff_c(pi0, pi1)
+        if has_patched:
+            # Patched ZeroFS (--cost-tuning): first init + write + flush + 65s idle + unmount
+            proxy.reset_prefixes()
+            p0 = proxy.snapshot()
+            env_patch = make_env("h-patch", PATCHED_ZEROFS)
+            rc, o, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-patch-idle", "--guard-mode", "rootless", "--profile", "mirror", "--cost-tuning"], env_patch)
+            assert rc == 0, (rc, o, err)
+            open(os.path.join(o["mount_path"], "seed.txt"), "w").write("patch-seed")
+            rc, _, err = run_ctl(NEW_CTL, ["flush", "--dataset", "ds-patch-idle", "--skip-owner-update"], env_patch)
+            assert rc == 0, err
+            time.sleep(5)
+            pi0 = proxy.snapshot()
+            time.sleep(65)
+            pi1 = proxy.snapshot()
+            rc, _, _ = run_ctl(NEW_CTL, ["unmount", "--dataset", "ds-patch-idle"], env_patch)
+            assert rc == 0
+            p1 = proxy.snapshot()
+            patch_first = diff_c(p0, p1)
+            patch_idle = diff_c(pi0, pi1)
 
-        # Patched cold remount (with cached compat marker!) + 1 write + flush + unmount
-        pr0 = proxy.snapshot()
-        rc, o, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-patch-idle", "--guard-mode", "rootless", "--profile", "mirror", "--cost-tuning", "--reuse-if-owner"], env_patch)
-        assert rc == 0, (rc, o, err)
-        srv_log = open(os.path.join(env_patch["GRAIL_REGISTRY_DIR"], "workspaces/ds-patch-idle/srv.log")).read()
-        assert "Skipping storage compatibility probe (ZEROFS_SKIP_COMPAT_CHECK=1)" in srv_log, srv_log[-1000:]
-        open(os.path.join(o["mount_path"], "upd.txt"), "w").write("patch-upd")
-        rc, _, err = run_ctl(NEW_CTL, ["flush", "--dataset", "ds-patch-idle", "--skip-owner-update"], env_patch)
-        assert rc == 0, err
-        rc, _, _ = run_ctl(NEW_CTL, ["unmount", "--dataset", "ds-patch-idle"], env_patch)
-        assert rc == 0
-        pr1 = proxy.snapshot()
-        patch_cold = diff_c(pr0, pr1)
+            # Patched cold remount (with cached compat marker!) + 1 write + flush + unmount
+            pr0 = proxy.snapshot()
+            rc, o, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-patch-idle", "--guard-mode", "rootless", "--profile", "mirror", "--cost-tuning", "--reuse-if-owner"], env_patch)
+            assert rc == 0, (rc, o, err)
+            srv_log = open(os.path.join(env_patch["GRAIL_REGISTRY_DIR"], "workspaces/ds-patch-idle/srv.log")).read()
+            assert "Skipping storage compatibility probe (ZEROFS_SKIP_COMPAT_CHECK=1)" in srv_log, srv_log[-1000:]
+            open(os.path.join(o["mount_path"], "upd.txt"), "w").write("patch-upd")
+            rc, _, err = run_ctl(NEW_CTL, ["flush", "--dataset", "ds-patch-idle", "--skip-owner-update"], env_patch)
+            assert rc == 0, err
+            rc, _, _ = run_ctl(NEW_CTL, ["unmount", "--dataset", "ds-patch-idle"], env_patch)
+            assert rc == 0
+            pr1 = proxy.snapshot()
+            patch_cold = diff_c(pr0, pr1)
 
-        report["wire_metrics"] = {
-            "stock_first_init_plus_idle": stock_first,
-            "patched_first_init_plus_idle": patch_first,
-            "stock_idle_65s": stock_idle,
-            "patched_idle_65s": patch_idle,
-            "stock_cold_remount_sync": stock_cold,
-            "patched_cold_remount_sync": patch_cold,
-        }
-        for k, v in report["wire_metrics"].items():
-            print(f"  [WIRE] {k:30s}: {v}")
+            report["wire_metrics"] = {
+                "stock_first_init_plus_idle": stock_first,
+                "patched_first_init_plus_idle": patch_first,
+                "stock_idle_65s": stock_idle,
+                "patched_idle_65s": patch_idle,
+                "stock_cold_remount_sync": stock_cold,
+                "patched_cold_remount_sync": patch_cold,
+            }
+            for k, v in report["wire_metrics"].items():
+                print(f"  [WIRE] {k:30s}: {v}")
+
+            # Stock listing assertion is checked below for both modes.
+            assert patch_first["list"] <= 15, f"Expected patched first init <= 15 LISTs, got {patch_first}"
+            report["tests"]["C2-02_orphan_sweep_single_list"] = "PASS"
+            print("[PASS] C2-02_orphan_sweep_single_list")
+
+            assert patch_idle["class_b"] < stock_idle["class_b"] / 4, (stock_idle, patch_idle)
+            report["tests"]["C2-03_idle_class_b_polling_reduced"] = "PASS"
+            print("[PASS] C2-03_idle_class_b_polling_reduced")
+
+            assert patch_cold["class_a"] < stock_cold["class_a"], (stock_cold, patch_cold)
 
         assert stock_first["list"] >= 256, f"Expected stock first init >= 256 LISTs, got {stock_first}"
-        assert patch_first["list"] <= 15, f"Expected patched first init <= 15 LISTs, got {patch_first}"
-        report["tests"]["C2-02_orphan_sweep_single_list"] = "PASS"
-        print("[PASS] C2-02_orphan_sweep_single_list")
-
-        assert patch_idle["class_b"] < stock_idle["class_b"] / 4, (stock_idle, patch_idle)
-        report["tests"]["C2-03_idle_class_b_polling_reduced"] = "PASS"
-        print("[PASS] C2-03_idle_class_b_polling_reduced")
-
-        assert patch_cold["class_a"] < stock_cold["class_a"], (stock_cold, patch_cold)
+        if not has_patched:
+            report["wire_metrics"] = {
+                "stock_first_init_plus_idle": stock_first,
+                "stock_idle_65s": stock_idle,
+                "stock_cold_remount_sync": stock_cold,
+            }
+            for k, v in report["wire_metrics"].items():
+                print(f"  [WIRE] {k:30s}: {v}")
+            rc, o, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-stock-idle", "--guard-mode", "rootless", "--profile", "mirror"], env_stock)
+            assert rc == 0, (rc, o, err)
+            stock_path = Path(o["mount_path"])
+            assert (stock_path / "seed.txt").read_text() == "stock-seed"
+            assert (stock_path / "upd.txt").read_text() == "stock-upd"
+            rc, _, err = run_ctl(NEW_CTL, ["unmount", "--dataset", "ds-stock-idle"], env_stock)
+            assert rc == 0, err
+            for name in ("C2-02_orphan_sweep_single_list", "C2-03_idle_class_b_polling_reduced"):
+                report["tests"][name] = "SKIP"
+                print(f"[SKIP] {name}: requires patched ZeroFS")
 
         # ---- C2-04: Broken CAS mock server MUST fail closed with rc=3 ----
         bad_port = free_port()
@@ -339,30 +370,31 @@ def main() -> int:
             def log_message(self, *a): pass
         srv = http.server.HTTPServer(("127.0.0.1", bad_port), BadCasHandler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        env_bad = make_env("h-badcas", PATCHED_ZEROFS)
+        env_bad = make_env("h-badcas", target_bin)
         env_bad["GRAIL_R2_ENDPOINT"] = f"http://127.0.0.1:{bad_port}"
+        # The controller performs this probe before starting either engine.
         rc, o, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-badcas", "--guard-mode", "rootless", "--cost-tuning"], env_bad)
         srv.shutdown()
         assert rc == 3 and o.get("reason") == "cas_probe_failed", (rc, o, err)
         report["tests"]["C2-04_compat_skip_gated_and_fail_closed"] = "PASS"
         print("[PASS] C2-04_compat_skip_gated_and_fail_closed")
 
-        # ---- C2-05: Two-way compatibility f46765f + stock ZeroFS <-> cost2 + patched ZeroFS ----
+        # ---- C2-05: Two-way compatibility between pinned v0.1.2 and current controller ----
         env_f467 = make_env("h-f467", STOCK_ZEROFS)
-        env_c2 = make_env("h-c2", PATCHED_ZEROFS)
-        rc, o, err = run_ctl(F467_CTL, ["promote", "--dataset", "ds-compat", "--guard-mode", "rootless", "--profile", "mirror"], env_f467)
+        env_c2 = make_env("h-c2", target_bin)
+        rc, o, err = run_ctl(BASELINE_CTL, ["promote", "--dataset", "ds-compat", "--guard-mode", "rootless", "--profile", "mirror"], env_f467)
         assert rc == 0, (rc, o, err)
         open(os.path.join(o["mount_path"], "a.txt"), "w").write("from-f46765f-stock")
         con = sqlite3.connect(os.path.join(o["mount_path"], "db.sqlite"))
         con.execute("PRAGMA journal_mode=WAL;")
         con.executescript("CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('f46765f');")
         con.commit(); con.close()
-        rc, _, err = run_ctl(F467_CTL, ["flush", "--dataset", "ds-compat", "--skip-owner-update"], env_f467)
+        rc, _, err = run_ctl(BASELINE_CTL, ["flush", "--dataset", "ds-compat", "--skip-owner-update"], env_f467)
         assert rc == 0, err
-        rc, _, err = run_ctl(F467_CTL, ["unmount", "--dataset", "ds-compat"], env_f467)
+        rc, _, err = run_ctl(BASELINE_CTL, ["unmount", "--dataset", "ds-compat"], env_f467)
         assert rc == 0, err
 
-        rc, o, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-compat", "--guard-mode", "rootless", "--profile", "mirror", "--cost-tuning"], env_c2)
+        rc, o, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-compat", "--guard-mode", "rootless", "--profile", "mirror"] + target_args, env_c2)
         assert rc == 0, (rc, o, err)
         assert open(os.path.join(o["mount_path"], "a.txt")).read() == "from-f46765f-stock"
         con = sqlite3.connect(os.path.join(o["mount_path"], "db.sqlite"))
@@ -376,7 +408,7 @@ def main() -> int:
         rc, _, err = run_ctl(NEW_CTL, ["unmount", "--dataset", "ds-compat"], env_c2)
         assert rc == 0, err
 
-        rc, o, err = run_ctl(F467_CTL, ["promote", "--dataset", "ds-compat", "--guard-mode", "rootless", "--profile", "default"], env_f467)
+        rc, o, err = run_ctl(BASELINE_CTL, ["promote", "--dataset", "ds-compat", "--guard-mode", "rootless", "--profile", "default"], env_f467)
         assert rc == 0, (rc, o, err)
         assert open(os.path.join(o["mount_path"], "a.txt")).read() == "from-f46765f-stock"
         assert open(os.path.join(o["mount_path"], "b.txt")).read() == "from-cost2-patched"
@@ -384,21 +416,21 @@ def main() -> int:
         assert con.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
         assert con.execute("SELECT x FROM t ORDER BY x").fetchall() == [("cost2-patched",), ("f46765f",)]
         con.close()
-        rc, _, _ = run_ctl(F467_CTL, ["unmount", "--dataset", "ds-compat"], env_f467)
+        rc, _, _ = run_ctl(BASELINE_CTL, ["unmount", "--dataset", "ds-compat"], env_f467)
         assert rc == 0
-        report["tests"]["C2-05_two_way_compat_f46765f_stock_and_patched"] = "PASS"
-        print("[PASS] C2-05_two_way_compat_f46765f_stock_and_patched")
+        report["tests"]["C2-05_two_way_compat_v012_and_current"] = "PASS"
+        print("[PASS] C2-05_two_way_compat_v012_and_current")
 
-        # ---- C2-06: Crash (SIGKILL after flush) + active fencing on patched ZeroFS (--cost-tuning) ----
-        env_a = make_env("h-fence-a", PATCHED_ZEROFS)
-        env_b = make_env("h-fence-b", PATCHED_ZEROFS)
-        rc, oa, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-fence", "--guard-mode", "rootless", "--profile", "mirror", "--cost-tuning"], env_a)
+        # ---- C2-06: Crash (SIGKILL after flush) + active fencing ----
+        env_a = make_env("h-fence-a", target_bin)
+        env_b = make_env("h-fence-b", target_bin)
+        rc, oa, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-fence", "--guard-mode", "rootless", "--profile", "mirror"] + target_args, env_a)
         assert rc == 0, (rc, oa, err)
         open(os.path.join(oa["mount_path"], "committed.txt"), "w").write("durable-before-crash")
         rc, _, err = run_ctl(NEW_CTL, ["flush", "--dataset", "ds-fence", "--skip-owner-update"], env_a)
         assert rc == 0, err
 
-        rc, ob, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-fence", "--guard-mode", "rootless", "--profile", "mirror", "--cost-tuning"], env_b)
+        rc, ob, err = run_ctl(NEW_CTL, ["promote", "--dataset", "ds-fence", "--guard-mode", "rootless", "--profile", "mirror"] + target_args, env_b)
         assert rc == 0 and ob["epoch"] == 2, (rc, ob, err)
         assert open(os.path.join(ob["mount_path"], "committed.txt")).read() == "durable-before-crash"
 
@@ -428,10 +460,11 @@ def main() -> int:
         report["tests"]["C2-06_crash_sigkill_and_active_fencing"] = "PASS"
         print("[PASS] C2-06_crash_sigkill_and_active_fencing")
 
-        out_path = os.path.join(WT, "experiments", "cost2-local-report.json")
-        with open(out_path, "w") as f:
-            json.dump(report, f, indent=2)
-        print(f"ALL COST2 LOCAL TESTS PASSED (6/6) -> {out_path}")
+        report["engine"] = "patched" if has_patched else "stock"
+        _cost2.save_report(options, report)
+        passed = sum(v == "PASS" for v in report["tests"].values())
+        skipped = sum(v == "SKIP" for v in report["tests"].values())
+        print(f"COST2 LOCAL TESTS: {passed} passed, {skipped} skipped ({report['engine']})")
         return 0
     finally:
         proxy.stop()

@@ -12,12 +12,13 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _proc  # noqa: E402
 _proc.install()
+import _cost2  # noqa: E402
 import http.client, http.server, json, os, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time
 import urllib.parse
 
 WT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CTL = os.path.join(WT, "bin", "grailctl")
-STOCK = "./bin/zerofs"
+STOCK = os.path.join(WT, "bin", "zerofs")
 PATCHED = os.path.join(WT, "bin", "zerofs-patched")
 
 
@@ -100,6 +101,10 @@ def make_env(wd: str, lbl: str, zbin: str, proxy_port: int) -> dict:
 
 
 def main() -> int:
+    options, has_patched = _cost2.setup()
+    engines = [("stock", STOCK, [])]
+    if has_patched:
+        engines.append(("patched", PATCHED, ["--cost-tuning"]))
     wd = _proc.mkdtemp(prefix="grail-cost2-gc-")
     s3 = os.path.join(wd, "s3"); os.makedirs(os.path.join(s3, "bkt"), exist_ok=True)
     rp = free_port()
@@ -114,7 +119,7 @@ def main() -> int:
     report = {}
     try:
         # Phase 1: Mount #1 for both stock and patched, write 3 flushes (generating >=7 manifests)
-        for lbl, zbin, args in [("stock", STOCK, []), ("patched", PATCHED, ["--cost-tuning"])]:
+        for lbl, zbin, args in engines:
             e = make_env(wd, lbl, zbin, px.port)
             ds = f"ds-{lbl}"
             px.clear()
@@ -134,7 +139,8 @@ def main() -> int:
             print(f"  [{lbl}] mount#1: seg_lists={seg_lists_m1}")
 
         assert report["stock"]["mount1_seg_lists"] == 256
-        assert report["patched"]["mount1_seg_lists"] == 1
+        if has_patched:
+            assert report["patched"]["mount1_seg_lists"] == 1
 
         # Phase 2: Wait 65s so manifests from mount #1 age past SlateDB min_age=1m,
         # then do a brief mount #2 (5s) and verify:
@@ -143,7 +149,7 @@ def main() -> int:
         print("  Waiting 65s for manifests to age past SlateDB min_age=1m...")
         time.sleep(65)
 
-        for lbl, zbin, args in [("stock", STOCK, []), ("patched", PATCHED, ["--cost-tuning"])]:
+        for lbl, zbin, args in engines:
             e = make_env(wd, lbl, zbin, px.port)
             ds = f"ds-{lbl}"
             vol_s3 = os.path.join(s3, "bkt", "grail", "gctest", ds)
@@ -170,10 +176,10 @@ def main() -> int:
             })
             print(f"  [{lbl}] mount#2 (5s short mount): manifests {man_before} -> {man_after} (deleted={man_before - man_after}), seg_lists={seg_lists_m2}")
 
-        out_p = os.path.join(WT, "experiments", "cost2-gc-orphan-report.json")
-        with open(out_p, "w") as f:
-            json.dump(report, f, indent=2)
-        print(f"[PASS] C2-08_gc_and_orphan_timer -> {out_p}")
+        if not has_patched:
+            report["patched"] = {"status": "SKIP", "reason": "patched ZeroFS build is absent"}
+        _cost2.save_report(options, report)
+        print("[PASS] C2-08_gc_and_orphan_timer" + ("" if has_patched else " (stock only; patched checks skipped)"))
         return 0
     finally:
         px.stop()

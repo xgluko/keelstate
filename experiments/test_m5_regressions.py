@@ -48,10 +48,17 @@ def main():
                     fault["owner_put_seen"] = True
                 if is_owner and self.command == "GET" and fault["fail_owner_get_after_put"] and fault["owner_put_seen"]:
                     fault["post_put_gets"] += 1
-                    if fault["post_put_gets"] >= 2:  # 1st is cur_pre, 2nd is cur_post (after zerofs start)!
-                        self.send_response(500); self.send_header("Content-Length", "5"); self.end_headers(); self.wfile.write(b"err500"); return
+                    # Cold starts may skip the pre-spawn read. Inject only once this
+                    # test's filesystem is actually mounted, independent of read counts.
+                    runtime = os.path.join(wd, "run_" + fault.get("tag", "t4"))
+                    mounted = [m for m in _proc.mounts() if _proc._within(m["mnt"], runtime)]
+                    if mounted:
+                        state = lib.read_json_safe(os.path.join(wd, "reg_" + fault.get("tag", "t4"), "workspaces", "ds", "state.json")) or {}
+                        fault.setdefault("injected", []).append(state)
+                        self.close_connection = True
+                        self.send_response(500); self.send_header("Content-Length", "6"); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(b"err500"); return
                 if fault["fail_all_puts"] and self.command in ("PUT", "POST"):
-                    self.send_response(503); self.send_header("Content-Length", "5"); self.end_headers(); self.wfile.write(b"err503"); return
+                    self.close_connection = True; self.send_response(503); self.send_header("Content-Length", "6"); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(b"err503"); return
                 spoof_412 = fault["spoof_412_after_put"] and is_owner and self.command == "PUT"
                 if spoof_412:
                     fault["spoof_412_after_put"] = False
@@ -95,17 +102,33 @@ def main():
         results["M5-01_mpart_otrace"] = "PASS"
 
         # M5-03 (#4): Post-start owner check fails closed on S3 error
-        env4 = make_env("t4")
-        with lock:
-            fault["owner_put_seen"] = False
-            fault["post_put_gets"] = 0
-            fault["fail_owner_get_after_put"] = True
-        rc4, out4 = ctl(["promote", "--dataset", "ds", "--guard-mode", "rootless", "--profile", "mirror"], env4)
-        with lock: fault["fail_owner_get_after_put"] = False
-        assert rc4 != 0 and out4.get("reason") == "owner_check_failed", f"Expected fail-closed owner_check_failed, got rc={rc4} out={out4}"
-        # Ensure no live zerofs server left behind for t4
-        st4 = lib.read_json_safe(os.path.join(env4["GRAIL_REGISTRY_DIR"], "workspaces", "ds", "state.json")) or {}
-        assert not lib.pid_matches(st4.get("srv_pid"), st4.get("srv_starttime")), "Orphan zerofs server still alive!"
+        # A delayed promoter additionally performs the pre-spawn ownership check.
+        for tag, delay in (("t4", None), ("t4slow", "0.2")):
+            env4 = make_env(tag)
+            if delay is not None:
+                env4["GRAIL_TEST_DELAY_BEFORE_SPAWN_SECS"] = delay
+            with lock:
+                fault["tag"] = tag
+                fault["injected"] = []
+                fault["owner_put_seen"] = False
+                fault["post_put_gets"] = 0
+                fault["fail_owner_get_after_put"] = True
+            try:
+                rc4, out4 = ctl(["promote", "--dataset", "ds", "--guard-mode", "rootless", "--profile", "mirror"], env4)
+            finally:
+                with lock: fault["fail_owner_get_after_put"] = False
+            assert rc4 != 0 and out4.get("reason") == "owner_check_failed", f"Expected fail-closed owner_check_failed, got rc={rc4} out={out4}"
+            injected = fault["injected"]
+            assert injected and injected[0].get("srv_pid"), "Post-start fault was not injected while ZeroFS was mounted"
+            # Cleanup clears local state, so also check the identities recorded at injection.
+            st4 = lib.read_json_safe(os.path.join(env4["GRAIL_REGISTRY_DIR"], "workspaces", "ds", "state.json")) or {}
+            for state in [st4] + injected:
+                for role in ("srv", "mnt"):
+                    assert not lib.pid_matches(state.get(role + "_pid"), state.get(role + "_starttime")), f"Orphan zerofs {role} still alive!"
+            assert not _proc.mounts_under([env4["GRAIL_RUNTIME_DIR"], env4["GRAIL_MOUNT_ROOT"]]), "Mount left behind after failed owner check"
+            # Recovery: the same dataset must mount after S3 becomes healthy again.
+            ctl(["promote", "--dataset", "ds", "--guard-mode", "rootless", "--profile", "mirror"], env4, check=True)
+            ctl(["unmount", "--dataset", "ds"], env4, check=True)
         results["M5-03_post_start_fail_closed"] = "PASS"
 
         # M5-04 (#5): Exact CAS rollback (store.last_replaced_rec preserves latest generation, never stale!)
