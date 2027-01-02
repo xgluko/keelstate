@@ -2304,6 +2304,7 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     r2_epoch = None
     r2_owner = None
     r2_generation = None
+    r2_promote_id = None
     r2_ok = False
     r2_err = None
     r2_exit_code = 3
@@ -2317,6 +2318,7 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 r2_epoch = rec.get("epoch")
                 r2_owner = rec.get("owner")
                 r2_generation = rec.get("generation")
+                r2_promote_id = rec.get("promote_id")
         except s3_epoch.S3EpochError as e:
             r2_err = str(e)
             r2_exit_code = e.exit_code
@@ -2326,10 +2328,17 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     mnt_alive = lib.pid_matches(st.get("mnt_pid"), st.get("mnt_starttime"))
     wd_alive = lib.pid_matches(st.get("watchdog_pid"), st.get("watchdog_starttime"))
     mounted = lib.is_fuse_mounted(actual_mnt, expected_mount_id=st.get("mount_id")) if actual_mnt else False
-    fenced = (st.get("status") == "fenced") or lib.check_fenced_in_log(st.get("srv_log", ""))
+    fenced_recorded = (st.get("status") == "fenced") or lib.check_fenced_in_log(st.get("srv_log", ""))
+    fenced = fenced_recorded
+    epoch_lag = False
     if r2_ok and r2_epoch is not None and st.get("epoch") is not None:
         if int(r2_epoch) > int(st["epoch"]) or (r2_owner and r2_owner != cfg["host_id"]):
             fenced = True
+        epoch_lag = int(r2_epoch) > int(st["epoch"])
+    # True only when fenced is explained solely by the local registry epoch lagging
+    # behind an owner record still owned by this host.
+    fenced_epoch_lag_only = bool(fenced and epoch_lag and not fenced_recorded
+                                and not (r2_owner and r2_owner != cfg["host_id"]))
 
     mount_state = st.get("status", "unmounted")
     if mounted and srv_alive and not fenced:
@@ -2360,6 +2369,8 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         "r2_epoch": r2_epoch,
         "r2_owner": r2_owner,
         "r2_generation": r2_generation,
+        "r2_promote_id": r2_promote_id,
+        "fenced_epoch_lag_only": fenced_epoch_lag_only,
         "local_epoch": st.get("epoch"),
         "local_generation": st.get("generation"),
         "mount_state": mount_state,

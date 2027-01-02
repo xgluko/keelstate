@@ -266,6 +266,131 @@ def release_resume_transient_pause(ds_state: Dict[str, Any], outcome: str) -> No
         ds_state.pop("paused_at", None)
 
 
+def _read_json_file(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _recorded_pid_alive(local: Dict[str, Any], role: str) -> bool:
+    """Same identity check as the engine: pid alive and, if recorded, same starttime."""
+    try:
+        pid = int(local.get(role + "_pid") or 0)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+            stat = f.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        return True
+    expected = local.get(role + "_starttime")
+    if expected is None:
+        return True
+    try:
+        actual = int(stat[stat.rfind(")") + 2:].split()[19])
+        return actual == int(expected)
+    except (ValueError, IndexError):
+        return True
+
+
+def own_ambiguous_promotion(cfg_path: str, ds_id: str, host_id: str, ds_state: Dict[str, Any],
+                            st: Dict[str, Any]) -> bool:
+    """True only if durable local evidence proves this node committed the epoch now in owner.json.
+
+    promote records its attempt in promote_handover.json (unique promote_id, target epoch,
+    local epoch before the attempt, backend) before the owner CAS. The epoch is adopted only
+    when owner.json carries exactly that promote_id and target epoch, is owned by this host,
+    the attempt started from the epoch the daemon knows, the backend is the same, the volume
+    is not mounted here, and the local registry is consistent with either the pre-attempt
+    state (commit not yet recorded locally: lost response, killed promote) or with this exact
+    committed promotion. Anything missing or contradictory keeps the pause.
+    """
+    try:
+        if st.get("mounted") is not False or st.get("r2_owner") != host_id:
+            return False
+        # A fence from the registry status or the server log is independent evidence.
+        if st.get("fenced") and st.get("fenced_epoch_lag_only") is not True:
+            return False
+        # An operator resume authorizes only the epoch it reconciled; never adopt past it here.
+        if ds_state.get("resume_accept_epoch") or ds_state.get("resume_reconcile_pending"):
+            return False
+        known_epoch = ds_state.get("known_epoch")
+        remote_id = st.get("r2_promote_id")
+        r2_epoch = st.get("r2_epoch")
+        if not isinstance(remote_id, str) or not remote_id or r2_epoch is None or known_epoch is None:
+            return False
+        cfg = _read_json_file(Path(cfg_path))
+        if cfg is None:
+            return False
+        reg = os.environ.get("GRAIL_REGISTRY_DIR") or cfg.get("registry_dir")
+        if not reg:
+            host = os.environ.get("GRAIL_HOST_ID") or cfg.get("host_id") or os.uname().nodename
+            reg = os.path.join(tempfile.gettempdir(), f"grail-state-{os.getuid()}", str(host))
+        ws = Path(reg) / "workspaces" / ds_id
+        transition = _read_json_file(ws / "promote_handover.json")
+        local = _read_json_file(ws / "state.json")
+        if transition is None or local is None:
+            return False
+        if transition.get("host_id") != host_id or transition.get("promote_id") != remote_id:
+            return False
+        if int(transition.get("target_epoch")) != int(r2_epoch):
+            return False
+        pre = transition.get("local_epoch")
+        if pre is None or int(known_epoch) not in (int(pre), int(r2_epoch)):
+            return False
+        backend = transition.get("backend")
+        if not isinstance(backend, dict):
+            return False
+        for field, key, strip in (("s3_endpoint", "s3_endpoint", "/"), ("s3_bucket", "bucket", None),
+                                  ("s3_prefix", "prefix", "/")):
+            saved, current = backend.get(field), cfg.get(key)
+            if saved is None or current is None:
+                return False
+            saved, current = str(saved), str(current)
+            if strip:
+                saved, current = saved.strip(strip), current.strip(strip)
+            if saved != current:
+                return False
+        if local.get("host_id") != host_id or local.get("status") == "fenced":
+            return False
+        # A registry recorded on another backend is not evidence for this one.
+        for field, key, strip in (("s3_endpoint", "s3_endpoint", "/"), ("s3_bucket", "bucket", None),
+                                  ("s3_prefix", "prefix", "/")):
+            if field not in local and not (field == "s3_bucket" and "bucket" in local):
+                continue
+            saved = local.get(field, local.get("bucket"))
+            current = cfg.get(key)
+            if saved is None or current is None:
+                return False
+            saved, current = str(saved), str(current)
+            if strip:
+                saved, current = saved.strip(strip), current.strip(strip)
+            if saved != current:
+                return False
+        # No recorded writer, mount or watchdog may still be alive.
+        if any(_recorded_pid_alive(local, role) for role in ("srv", "mnt", "watchdog")):
+            return False
+        local_epoch = local.get("epoch")
+        if local_epoch is None:
+            return False
+        if st.get("local_epoch") is None or int(st["local_epoch"]) != int(local_epoch):
+            return False
+        if int(local_epoch) == int(pre):
+            return True
+        # Local state already records this exact committed promotion: only consistent
+        # when status does not report the volume as fenced.
+        return (int(local_epoch) == int(r2_epoch) and local.get("promoting_id") == remote_id
+                and not st.get("fenced"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def check_standby_epoch_guard(
     grailctl: str, cfg_path: str, ds_id: str, host_id: str, ds_state: Dict[str, Any], env: Dict[str, str]
 ) -> Tuple[bool, str, Dict[str, Any]]:
@@ -293,8 +418,22 @@ def check_standby_epoch_guard(
     if r2_owner and r2_owner != host_id:
         return False, f"standby_took_over:owner={r2_owner},epoch={r2_epoch}", st
     if known_epoch is not None and r2_epoch is not None and r2_epoch > known_epoch:
-        return False, f"epoch_moved_externally:known={known_epoch},r2={r2_epoch}", st
+        if known_epoch != ds_state.get("known_epoch") or not own_ambiguous_promotion(
+                cfg_path, ds_id, host_id, ds_state, st):
+            return False, f"epoch_moved_externally:known={known_epoch},r2={r2_epoch}", st
+        # Our own committed promotion whose result this daemon never recorded.
+        st = dict(st, _adopt_own_epoch=r2_epoch)
     if st.get("fenced"):
+        # Status reports fenced for an unmounted local registry whose epoch is older than
+        # the remote epoch. That is expected right after our own committed promotion whose
+        # result was not recorded locally; the same exact proof keeps it from pausing.
+        known_now = ds_state.get("known_epoch")
+        if (st.get("mounted") is False and r2_owner == host_id
+                and known_now is not None and r2_epoch is not None
+                and (st.get("_adopt_own_epoch") == r2_epoch or int(known_now) == int(r2_epoch))
+                and st.get("local_epoch") is not None and int(st["local_epoch"]) < int(r2_epoch)
+                and own_ambiguous_promotion(cfg_path, ds_id, host_id, ds_state, st)):
+            return True, "ok", st
         return False, f"local_mount_fenced:epoch={r2_epoch}", st
     return True, "ok", st
 
@@ -938,6 +1077,8 @@ def main() -> int:
         safe, reason, status = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
         if not safe and resume_accepts_epoch_move(ds_st, reason, status, host_id):
             safe = True
+        if status.get("_adopt_own_epoch") is not None and safe:
+            ds_st["known_epoch"] = status["_adopt_own_epoch"]
         if ds_st.get("resume_accept_epoch") and safe and status.get("r2_owner") in (None, host_id):
             if status.get("r2_epoch") is not None:
                 ds_st["known_epoch"] = status.get("r2_epoch")
@@ -1100,6 +1241,8 @@ def main() -> int:
         resume_guard_passed = bool(
             ds_st.get("resume_accept_epoch") and safe and st_json.get("r2_owner") in (None, host_id)
         )
+        if st_json.get("_adopt_own_epoch") is not None and safe:
+            ds_st["known_epoch"] = st_json["_adopt_own_epoch"]
         if resume_guard_passed:
             ds_st["known_epoch"] = st_json.get("r2_epoch")
             if st_json.get("mounted"):
