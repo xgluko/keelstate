@@ -168,6 +168,14 @@ class Store:
         require(st in (200, 202, 204), f"DELETE failed or outcome unknown for {key} (HTTP {st})",
                 "delete_failed", 5)
 
+    def put_empty(self, key):
+        """Create an empty marker object unless it exists."""
+        st, _, _ = self._request("PUT", key, extra_headers={"If-None-Match": "*"})
+        if st == 412:
+            return False
+        require(st in (200, 201, 204), f"marker PUT failed for {key} (HTTP {st})")
+        return True
+
     def copy(self, src, dst, src_etag, *, dst_absent=False):
         """Server-side copy; the source must still have src_etag."""
         from urllib.parse import quote
@@ -510,7 +518,9 @@ class Sweeper:
             self._drop_unverified(qkey)
             raise SweepError(f"quarantine copy of {key} could not be verified")
         # Only a verified copy gets a marker; recovery ignores copies without it.
-        self.store.copy(qkey, qkey + VERIFIED_SUFFIX, copied["etag"], dst_absent=True)
+        marked = self.store.put_empty(qkey + VERIFIED_SUFFIX)
+        require(marked, f"verification marker for {qkey} already exists; retry the command",
+                "concurrent_change", 4)
         return qkey
 
     def _drop_unverified(self, qkey):
@@ -528,9 +538,7 @@ class Sweeper:
         back = self.store.list(key).get(key)
         good = (back is not None and back["size"] == meta["size"]
                 and self.store.same_content(qkey, key, meta["size"]))
-        if not good and created and back is not None:
-            # Remove the bad object this restore created, so a later run retries.
-            self.store.delete(key)
+        # Never delete the object here: it may have been replaced concurrently.
         require(good, f"restore of {key} from {qkey} could not be verified")
         return "restored" if created else "present"
 
