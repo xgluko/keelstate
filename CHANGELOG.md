@@ -10,6 +10,9 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 ### Changed
 - PITR restore of 32 or more files to a supported local Linux filesystem (kernel 5.17 or newer) flushes the staging directory once with `syncfs()` before publication instead of calling `fsync()` on every file. `syncfs()` gives the same durability guarantee as `fsync()` on every file and reports writeback and filesystem sync errors since Linux 5.17; if it is unavailable, the previous per-file synchronization is kept. XFS, overlay, network, FUSE and unknown filesystems, older kernels and other platforms keep the previous synchronization. Verification and restore of large snapshots decode the next window of chunks while the current window is written, with the same integrity checks and error order. The storage format is unchanged.
 
+### Fixed
+- Fleet sync daemon: dead-mount recovery of a deferred PITR snapshot left unmounted by a previous daemon (backlog discovered from `flushed_at`) is now bounded like the `rc=6 not_mounted` case. Repeated failed promote or export attempts, and exports that leave the volume unmounted, pause the dataset with `not_mounted_rc6_retry_exhausted` after 5 attempts instead of retrying forever. Admission deferrals (`rc=7`), transient promote failures and budget pauses are not counted; the counter is persisted across restarts and cleared by a successful snapshot.
+
 ## [0.1.3] - 2027-01-02
 
 > **Rust edition:** [Keelstate Rust v0.1.3](https://github.com/xgluko/keelstate-rs/releases/tag/v0.1.3) ships alongside this release with shared wire format and CLI parity (19.2×–37.4× faster startup, 8.5×–32.0× faster local metadata commands, 1.7×–2.5× faster S3/PITR operations, and 1.7×–6.6× lower Peak RSS).

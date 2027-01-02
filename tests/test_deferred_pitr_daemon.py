@@ -853,6 +853,155 @@ class ReviewFindingTests(unittest.TestCase):
         s.run()
         self.assertEqual(s.snapshot, s.live)
 
+    # ---- backlog dead-mount variants (brief 01) ----
+    def backlog_setup(self, s, variant, transient=False):
+        """Unmounted dataset with a pending snapshot discovered from flushed_at."""
+        s.legacy_unmounted()
+        orig = s.command
+        dead = {"on": False}
+
+        def command(cmd, env, timeout=120):
+            c = [str(x) for x in cmd]
+            if dead["on"] and variant == "promote" and c[0] == "fake-grailctl" and c[1] == "promote":
+                s.calls.append(("promote", c))
+                if transient == "s3":
+                    return 5, {"ok": False, "reason": "s3_error"}
+                if transient:
+                    return 5, {"ok": False, "reason": "owner_check_failed"}
+                return 1, {"ok": False, "error": "promote failed"}
+            if dead["on"] and variant == "export" and len(c) > 1 and c[1] == str(s.migrate):
+                s.calls.append(("export", c))
+                # A failed export drops the mount again, so every retry is a cold recovery.
+                s.vol["status"] = "unmounted"
+                s.save_vol()
+                if transient == "timeout":
+                    return 5, {"ok": False, "error": "flush_barrier_failed_rc=5:flush_timeout"}
+                if transient:
+                    return 7, {"ok": False, "error": "admission_control_rc7"}
+                return 2, {"ok": False, "error": "shadow_guard_blocked:target=/x resolves to fstype=ext4"}
+            if dead["on"] and variant == "unmounted_after_export":
+                rc, out = orig(cmd, env, timeout)
+                if len(c) > 1 and c[1] == str(s.migrate) and rc == 0:
+                    s.vol["status"] = "unmounted"
+                    s.save_vol()
+                return rc, out
+            return orig(cmd, env, timeout)
+        s.command = command
+        s.at(5000, lambda: dead.update(on=True))
+        for k in range(30):
+            s.at(5601 + 2000 * k)
+        return dead
+
+    def test_backlog_failing_promote_is_bounded(self):
+        s = self.sim
+        self.backlog_setup(s, "promote")
+        s.run()
+        promotes = s.ops().count("promote")
+        self.assertEqual(s.ds().get("paused_reason"), "not_mounted_rc6_retry_exhausted", s.ds())
+        self.assertEqual(promotes, 5, s.ops())
+
+    def test_backlog_failing_export_is_bounded(self):
+        s = self.sim
+        self.backlog_setup(s, "export")
+        s.run()
+        self.assertEqual(s.ds().get("paused_reason"), "not_mounted_rc6_retry_exhausted", s.ds())
+        self.assertEqual(s.ops().count("promote"), 5, s.ops())
+
+    def test_backlog_export_synced_but_unmounted_is_bounded(self):
+        s = self.sim
+        self.backlog_setup(s, "unmounted_after_export")
+        s.run()
+        self.assertEqual(s.ds().get("paused_reason"), "not_mounted_rc6_retry_exhausted", s.ds())
+        self.assertEqual(s.ops().count("promote"), 5, s.ops())
+
+    def test_backlog_transient_promote_is_not_counted(self):
+        s = self.sim
+        self.backlog_setup(s, "promote", transient=True)
+        s.run()
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        self.assertFalse(s.ds().get("pitr_rc6_retries"), s.ds())
+        self.assertGreater(s.ops().count("promote"), 6, s.ops())
+
+    def test_backlog_admission_deferral_is_not_counted(self):
+        s = self.sim
+        self.backlog_setup(s, "export", transient=True)
+        s.run()
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        self.assertFalse(s.ds().get("pitr_rc6_retries"), s.ds())
+        self.assertGreater(s.ops().count("export"), 6, s.ops())
+
+    def test_backlog_budget_halt_is_not_counted(self):
+        s = self.sim
+        self.backlog_setup(s, "promote")
+        s.budget = False
+        s.run()
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        self.assertFalse(s.ds().get("pitr_rc6_retries"), s.ds())
+        self.assertEqual(s.ops().count("promote"), 0, s.ops())
+
+    def test_backlog_counter_survives_restart_and_clears_on_success(self):
+        s = self.sim
+        dead = self.backlog_setup(s, "promote")
+        s.actions = s.actions[:4]  # a few failed cold recoveries, then stop
+        s.run()
+        tries = s.ds().get("pitr_rc6_retries")
+        self.assertTrue(tries and tries < 5, s.ds())
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        # Restart the daemon: the persisted counter keeps growing and pauses at 5.
+        for k in range(30):
+            s.at(20000 + 2000 * k)
+        s.run()
+        self.assertEqual(s.ds().get("paused_reason"), "not_mounted_rc6_retry_exhausted", s.ds())
+        self.assertEqual(s.ops().count("promote"), 5, s.ops())
+
+    def test_backlog_counter_cleared_after_successful_snapshot(self):
+        s = self.sim
+        dead = self.backlog_setup(s, "promote")
+        s.actions = s.actions[:4]
+        s.run()
+        self.assertTrue(s.ds().get("pitr_rc6_retries"), s.ds())
+        dead["on"] = False
+        for k in range(4):
+            s.at(20000 + 2000 * k)
+        s.run()
+        self.assertEqual(s.snapshot, s.live)
+        self.assertNotIn("pitr_pending", s.ds())
+        self.assertNotIn("pitr_rc6_retries", s.ds())
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+
+    def dirty_each_cycle(self, s):
+        # Keep the source dirty so cold recovery runs through the regular sync path.
+        for i, (when, fn) in enumerate(s.actions):
+            def change(i=i, fn=fn):
+                if fn:
+                    fn()
+                s.write("dirty.txt", f"v{i}")
+            s.actions[i] = (when, change)
+
+    def test_backlog_dirty_source_failing_promote_is_bounded(self):
+        s = self.sim
+        self.backlog_setup(s, "promote")
+        self.dirty_each_cycle(s)
+        s.run()
+        self.assertEqual(s.ds().get("paused_reason"), "not_mounted_rc6_retry_exhausted", s.ds())
+        self.assertEqual(s.ops().count("promote"), 5, s.ops())
+
+    def test_backlog_s3_error_promote_is_not_counted(self):
+        s = self.sim
+        self.backlog_setup(s, "promote", transient="s3")
+        s.run()
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        self.assertFalse(s.ds().get("pitr_rc6_retries"), s.ds())
+        self.assertGreater(s.ops().count("promote"), 6, s.ops())
+
+    def test_backlog_flush_timeout_export_is_not_counted(self):
+        s = self.sim
+        self.backlog_setup(s, "export", transient="timeout")
+        s.run()
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        self.assertFalse(s.ds().get("pitr_rc6_retries"), s.ds())
+        self.assertGreater(s.ops().count("export"), 6, s.ops())
+
 class FollowupFindingTests(unittest.TestCase):
     def setUp(self):
         self.sim = Sim()
