@@ -568,5 +568,114 @@ class ResumeIdleEpochTests(unittest.TestCase):
         self.assertIn("paused_reason", s.ds(), s.ds())
 
 
+class ResumeGenuineFenceTests(unittest.TestCase):
+    """A failback resume accepts a clean unmount, but never a genuine fence."""
+
+    FENCES = ("lease_expired", "recorded", "log", "remount_required")
+
+    def scenario(self, drop, owner, fence, mode="live", late=False):
+        s = ResumeSim()
+        try:
+            s.idle_after_failback()
+            s.owner = HOST if owner == "self" else owner
+            original = {"initial.txt": "written by standby", "standby-only.txt": "standby data"}
+            s.live = dict(original)
+            orig = s.command
+
+            def command(cmd, env, timeout=120):
+                c = [str(x) for x in cmd]
+                if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "promote":
+                    # The real controller acquires an existing record with a CAS on the epoch.
+                    s.calls.append(("promote", c))
+                    if int(s.option(c, "--expect-epoch")) != s.r2_epoch:
+                        return 4, {"reason": "fenced"}
+                    s.r2_epoch += 1
+                    s.owner = HOST
+                    s.vol.update(status="mounted", epoch=s.r2_epoch)
+                    s.save_vol()
+                    return 0, {"epoch": s.r2_epoch}
+                rc, out = orig(cmd, env, timeout)
+                if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0:
+                    active = fence != "clean" and s.vol.get("status") != "mounted"
+                    if late and s.now < base.T0 + 5500:
+                        active = False
+                    recorded = active and fence in ("recorded", "log")
+                    foreign = bool(s.owner and s.owner != HOST)
+                    lagged = s.vol.get("epoch") is not None and s.r2_epoch > int(s.vol["epoch"])
+                    fenced = bool(recorded or lagged or foreign)
+                    mount_state = s.vol.get("status", "unmounted")
+                    extra = {}
+                    if active and fence == "recorded":
+                        mount_state = "fenced"
+                        extra["fenced_reason"] = "zerofs_fenced"
+                    elif active and fence in ("lease_expired", "remount_required"):
+                        mount_state = "fenced"
+                        extra.update(fenced_reason=fence, remount_required=True)
+                    extra.update(
+                        fenced=fenced,
+                        fenced_epoch_lag_only=bool(fenced and lagged and not recorded and not foreign),
+                        mount_state=mount_state,
+                    )
+                    out = dict(out, **extra)
+                return rc, out
+
+            s.command = command
+            if drop:
+                state = json.loads(s.statep.read_text())
+                state["datasets"][DS].pop("known_epoch", None)
+                s.statep.write_text(json.dumps(state))
+            if mode == "offline":
+                s.offline_resume()
+                s.at(5000)
+            else:
+                s.at(5000, s.live_resume)
+            s.at(5040)
+            s.at(6000, lambda: s.write("image.png", "local change"))
+            s.at(6400)
+            if mode == "repeated":
+                s.at(6800, s.live_resume)
+                s.at(6850)
+            s.at(7000)
+            s.at(7600)
+            s.run()
+            return dict(s.ds()), list(s.ops()), dict(s.live), original
+        finally:
+            s.close()
+
+    def assert_blocked(self, drop, owner, fence, mode="live", late=False):
+        with self.subTest(drop=drop, owner=owner, fence=fence, mode=mode, late=late):
+            state, ops, remote, original = self.scenario(drop, owner, fence, mode, late)
+            self.assertNotIn("promote", ops)
+            self.assertNotIn("export", ops)
+            self.assertTrue(str(state.get("paused_reason", "")).startswith("local_mount_fenced"), state)
+            self.assertEqual(remote, original)
+
+    def test_genuine_fence_with_known_epoch_stays_paused(self):
+        for owner in ("self", None):
+            for fence in self.FENCES:
+                self.assert_blocked(False, owner, fence)
+
+    def test_genuine_fence_without_known_epoch_stays_paused(self):
+        for owner in ("self", None):
+            for fence in self.FENCES:
+                self.assert_blocked(True, owner, fence)
+
+    def test_offline_late_and_repeated_resume_do_not_bypass_fence(self):
+        for drop in (False, True):
+            self.assert_blocked(drop, None, "lease_expired", mode="offline")
+            self.assert_blocked(drop, None, "lease_expired", late=True)
+            self.assert_blocked(drop, "self", "log", mode="repeated")
+
+    def test_clean_failback_still_syncs_with_and_without_known_epoch(self):
+        for drop in (False, True):
+            for mode in ("live", "offline"):
+                for owner in ("self", None):
+                    with self.subTest(drop=drop, mode=mode, owner=owner):
+                        state, ops, remote, _ = self.scenario(drop, owner, "clean", mode)
+                        self.assertNotIn("paused_reason", state, state)
+                        self.assertIn("promote", ops)
+                        self.assertEqual(remote.get("image.png"), "local change")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

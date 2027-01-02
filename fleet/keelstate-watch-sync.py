@@ -479,6 +479,23 @@ def check_standby_epoch_guard(
 
     if r2_owner and r2_owner != host_id:
         return False, f"standby_took_over:owner={r2_owner},epoch={r2_epoch}", st
+    if ds_state.get("resume_accept_epoch") or ds_state.get("resume_reconcile_pending"):
+        # A resume may accept a clean failback, where only the unmounted local registry
+        # lags behind. Recorded fences, fences in the server log and lease expiry are
+        # independent evidence and stay paused, with or without a recorded known_epoch
+        # and whether or not the remote owner is present.
+        local_epoch = st.get("local_epoch")
+        lagged = (local_epoch is not None and r2_epoch is not None
+                  and int(local_epoch) < int(r2_epoch))
+        moved = known_epoch is not None and r2_epoch is not None and r2_epoch > known_epoch
+        genuine = bool(
+            st.get("fenced_reason")
+            or st.get("remount_required")
+            or st.get("mount_state") in ("fenced", "lease_expired", "remount_required")
+            or (st.get("fenced") and st.get("fenced_epoch_lag_only") is False)
+        )
+        if genuine and (lagged or moved):
+            return False, f"local_mount_fenced:epoch={r2_epoch}", st
     if known_epoch is not None and r2_epoch is not None and r2_epoch > known_epoch:
         if known_epoch != ds_state.get("known_epoch") or not own_ambiguous_promotion(
                 cfg_path, ds_id, host_id, ds_state, st):
