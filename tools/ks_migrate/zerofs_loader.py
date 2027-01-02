@@ -103,14 +103,15 @@ def _die_with_parent_bin(zerofs_bin: str, rdir: str) -> str:
     if not os.path.isabs(real):
         return zerofs_bin
     w = os.path.join(rdir, "zerofs-pdeath")
+    creator = os.getpid()
     with open(w, "w") as f:
         f.write("#!/usr/bin/env python3\n"
                 "import ctypes, os, signal, sys\n"
-                "ppid = os.getppid()\n"
+                "ppid = %d\n"
                 "ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG\n"
                 "if os.getppid() != ppid:\n"
                 "    sys.exit(143)\n"
-                "os.execv(%r, [%r] + sys.argv[1:])\n" % (real, real))
+                "os.execv(%r, [%r] + sys.argv[1:])\n" % (creator, real, real))
     os.chmod(w, 0o755)
     return w
 
@@ -119,7 +120,7 @@ def _exit_with_parent() -> None:
     """Worker (sudo path): terminate like Ctrl-C/SIGTERM when the zfs-migrate parent dies."""
     if not sys.platform.startswith("linux"):
         return
-    ppid = os.getppid()
+    ppid = int(os.environ.get("KS_MIGRATE_PARENT_PID") or os.getppid())
     try:
         ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)
     except Exception:
@@ -314,7 +315,7 @@ class ZeroFsLiveLoader:
 
         # Never leave extra_groups=None (which would inherit root's supplementary groups).
         extra_groups: List[int] = []
-        env = dict(os.environ)
+        env = dict(os.environ, KS_MIGRATE_PARENT_PID=str(os.getpid()))
         try:
             pw = pwd.getpwuid(uid)
             env["HOME"] = pw.pw_dir

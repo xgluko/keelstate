@@ -114,8 +114,11 @@ class CliRoundTrip(unittest.TestCase):
         self.ks("promote", "--config", c, "--r2-config", "none", "--dataset", "d1", "--guard-mode", "rootless", "--json")
         self.assertEqual(tree_digest(m), zdig)
         self.assertEqual((m / "scratch.tmp").read_text(), "tmp")
-        left = subprocess.run(["pgrep", "-fc", f"zerofs mount.*{self.tmp}"], capture_output=True, text=True)
         self.ks("unmount", "--config", c, "--r2-config", "none", "--dataset", "d1", "--json")
+        time.sleep(1)
+        left = subprocess.run(["pgrep", "-f", "ksmz"], capture_output=True, text=True)
+        mine = [ln for ln in left.stdout.splitlines() if "ksmz" in ln]
+        self.assertEqual(mine, [], "migration zerofs processes left after CLI round trip")
 
 
 if __name__ == "__main__":
