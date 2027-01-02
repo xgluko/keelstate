@@ -363,7 +363,10 @@ class OrphanSweeperTests(unittest.TestCase):
         r = self.run_sweep(apply=True)
         self.assertTrue(r["ok"], r)
         before.pop(ORPHAN)
-        quarantine = PREFIX + "_grail_meta/fence/orphan-quarantine/05/0000000000000001/0000000000000005"
+        copies = [k for k in self.s3.objects if k.startswith(
+            PREFIX + "_grail_meta/fence/orphan-quarantine/05/0000000000000001/0000000000000005/")]
+        self.assertEqual(len(copies), 1)
+        quarantine = copies[0]
         self.assertEqual(self.s3.data(quarantine), self.fixture["fence/segments/05/0000000000000001/0000000000000005"])
         after = self.s3.contents()
         after.pop(quarantine)

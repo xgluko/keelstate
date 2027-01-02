@@ -39,7 +39,7 @@ read can still race with DELETE, even while the other checks are running.
 ## Quarantine and restore
 
 To make such a race recoverable, `--apply` first copies each candidate with a
-server-side copy to `<prefix>_grail_meta/<dataset>/orphan-quarantine/`, outside
+server-side copy to `<prefix>_grail_meta/<dataset>/orphan-quarantine/<segment>/<copy-id>` (a separate copy for every deletion), outside
 the dataset and PITR roots, and verifies the copy byte for byte. It repeats the
 final checks, then deletes the segment. After the DELETE it lists the key and
 checks ownership, metadata and references again. If anything changed, or the
@@ -65,6 +65,11 @@ copy is removed only when both are byte-identical.
 
 Each deletion adds one copy, a listing, verification reads and the post-delete
 checks, so an apply run uses more Class A requests than before.
+
+If the Class A budget runs out during the checks after DELETE, the run stops
+with the budget error and does not restore. The deletion is listed in
+`unverified_deletes`, and its copy stays in quarantine. The next `--apply` run
+restores the segment if it is referenced again.
 
 A reference that appears only after the quarantine copy has expired cannot be
 restored automatically. Run destructive sweeps during a maintenance window.

@@ -6,6 +6,7 @@ no storage requests. Enabled invocations are dry-runs unless --apply is given.
 from __future__ import annotations
 
 import argparse
+import secrets
 import hashlib
 import json
 import math
@@ -484,29 +485,21 @@ class Sweeper:
         return len(entries)
 
     def _quarantine_key(self, key):
-        return self.quarantine_root + key[len(self.root + "segments/"):]
+        # Each deletion gets its own copy, so expiry in another run can never
+        # remove the copy that belongs to a deletion in progress.
+        return (self.quarantine_root + key[len(self.root + "segments/"):] + "/"
+                + secrets.token_hex(8))
 
     def _quarantine(self, key, meta):
         """Copy the candidate before DELETE and verify the copy byte for byte."""
         qkey = self._quarantine_key(key)
-        existing = self.store.list(qkey).get(qkey)
-        if existing is not None:
-            # Left by an earlier run. Keep it only if it is the same object, and
-            # refresh it so the recovery period starts at this deletion.
-            require(existing["size"] == meta["size"]
-                    and self.store.same_content(key, qkey, meta["size"]),
-                    f"quarantine copy differs from candidate {key}; inspect {qkey}")
-            self.store.copy(key, qkey, meta["etag"])
-        else:
-            created = self.store.copy(key, qkey, meta["etag"], dst_absent=True)
-            require(created, f"quarantine copy {qkey} appeared concurrently; retry the command",
-                    "concurrent_change", 4)
+        created = self.store.copy(key, qkey, meta["etag"], dst_absent=True)
+        require(created, f"quarantine copy {qkey} already exists; retry the command",
+                "concurrent_change", 4)
         copied = self.store.list(qkey).get(qkey)
         require(copied is not None and copied["size"] == meta["size"]
                 and self.store.same_content(key, qkey, meta["size"]),
                 f"quarantine copy of {key} could not be verified")
-        current, current_etag = self.store.get(self.owner_key, optional=True)
-        require((current, current_etag) != (None, None), "owner.json disappeared", "owner_invalid", 8)
         return qkey
 
     def _restore(self, key, qkey, meta):
@@ -524,13 +517,20 @@ class Sweeper:
     def _recover_quarantine(self, snap, refs, report, grace):
         """Restore quarantined segments that became referenced; expire old copies."""
         seg_prefix = self.root + "segments/"
+        groups = {}
         for qkey, qmeta in sorted(self.store.list(self.quarantine_root).items()):
-            suffix = qkey[len(self.quarantine_root):]
+            rel = qkey[len(self.quarantine_root):]
+            suffix, _, gen = rel.rpartition("/")
             sid = parse_segment(suffix)
-            require(sid is not None, f"unrecognized object in quarantine: {qkey}")
+            require(sid is not None and re.fullmatch(r"[0-9a-f]{16}", gen),
+                    f"unrecognized object in quarantine: {qkey}")
+            groups.setdefault(suffix, []).append((qkey, qmeta))
+        for suffix, copies in sorted(groups.items()):
+            sid = parse_segment(suffix)
             key = seg_prefix + suffix
             present = snap["objects"].get(key)
             if present is None and sid in refs:
+                qkey, qmeta = copies[-1]
                 try:
                     outcome = self._restore(key, qkey, qmeta)
                 except Exception as exc:
@@ -539,25 +539,33 @@ class Sweeper:
                                      "restore_failed", 6) from exc
                 report["restored"].append({"key": key, "bytes": qmeta["size"], "quarantine": qkey,
                                            "outcome": outcome})
-            elif self.clock() - qmeta["mtime"] >= grace:
+                continue
+            for qkey, qmeta in copies:
+                if self.clock() - qmeta["mtime"] < grace:
+                    self._note_quarantined(report, qkey)
+                    continue
+                present = self.store.list(key).get(key)
                 if present is not None:
                     # The segment exists again: drop the copy only if it is identical.
                     if present["size"] != qmeta["size"] or not self.store.same_content(key, qkey, qmeta["size"]):
-                        report["quarantined"].append(qkey)
+                        self._note_quarantined(report, qkey)
                         continue
                 else:
-                    # Re-read state immediately before dropping the only copy.
+                    # Re-read state immediately before dropping a copy.
                     fresh = self.snapshot(snap)
                     self._check_signature(snap, fresh)
                     fresh_refs, _, _, _ = self.references(fresh)
                     if key in fresh["objects"] or sid in fresh_refs:
-                        report["quarantined"].append(qkey)
+                        self._note_quarantined(report, qkey)
                         continue
                     self._check_signature(snap, self.snapshot(snap))
                 self.store.delete(qkey)
                 report["quarantine_expired"].append(qkey)
-            else:
-                report["quarantined"].append(qkey)
+
+    @staticmethod
+    def _note_quarantined(report, qkey):
+        if qkey not in report["quarantined"]:
+            report["quarantined"].append(qkey)
 
     def _settle_after_delete(self, key, sid, qkey, meta, snap, item, report):
         """After DELETE, look again; undo the deletion if anything moved."""
@@ -580,7 +588,7 @@ class Sweeper:
         except SweepError as exc:
             if exc.code == 7:
                 # Budget exhausted: keep the verified copy and report the limit.
-                report["quarantined"].append(qkey)
+                self._note_quarantined(report, qkey)
                 report["unverified_deletes"] = report.get("unverified_deletes", []) + [key]
                 raise
             self._undo(key, qkey, meta, item, report)
@@ -593,7 +601,7 @@ class Sweeper:
             self._undo(key, qkey, meta, item, report)
             raise SweepError("ownership, metadata or references changed during deletion; "
                              f"{key} was restored from {qkey}", "concurrent_change", 4)
-        report["quarantined"].append(qkey)
+        self._note_quarantined(report, qkey)
 
     def _undo(self, key, qkey, meta, item, report):
         try:
@@ -735,7 +743,7 @@ class Sweeper:
                             raise
                         report["delete_outcome_unknown"] = key
                         # The failed DELETE may still complete later, so keep the copy.
-                        report["quarantined"].append(qkey)
+                        self._note_quarantined(report, qkey)
                         if self.store.list(key).get(key) is None:
                             self._settle_after_delete(key, sid, qkey, meta, current, item, report)
                         raise

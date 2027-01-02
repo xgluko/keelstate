@@ -7,7 +7,11 @@ import unittest
 
 import test_orphan_sweeper as base
 
-QUAR = base.PREFIX + "_grail_meta/fence/orphan-quarantine/05/0000000000000001/0000000000000005"
+QPREFIX = base.PREFIX + "_grail_meta/fence/orphan-quarantine/05/0000000000000001/0000000000000005/"
+
+
+def qcopies(s3):
+    return sorted(k for k in s3.objects if k.startswith(QPREFIX))
 
 
 class OrphanSweeperAtomicityTests(unittest.TestCase):
@@ -30,6 +34,10 @@ class OrphanSweeperAtomicityTests(unittest.TestCase):
     make_segment = base.OrphanSweeperTests.make_segment
     make_sst = base.OrphanSweeperTests.make_sst
     publish_manifest = base.OrphanSweeperTests.publish_manifest
+
+    def quar(self):
+        copies = qcopies(self.s3)
+        return copies[0] if copies else QPREFIX
 
     def race_at_delete(self, change, key=base.ORPHAN):
         """Run the change right before the DELETE of key is applied."""
@@ -56,10 +64,10 @@ class OrphanSweeperAtomicityTests(unittest.TestCase):
         r = self.run_sweep(apply=True)
         self.assertTrue(r["ok"], r)
         self.assertEqual([x["key"] for x in r["deleted"]], [base.ORPHAN])
-        self.assertEqual(r["quarantined"], [QUAR])
+        self.assertEqual(r["quarantined"], [self.quar()])
         self.assertEqual(r["restored"], [])
         self.assertNotIn(base.ORPHAN, self.s3.objects)
-        self.assertEqual(self.s3.data(QUAR), old)
+        self.assertEqual(self.s3.data(self.quar()), old)
 
     def test_owner_change_between_last_check_and_delete_is_restored(self):
         old = self.s3.data(base.ORPHAN)
@@ -146,15 +154,16 @@ class OrphanSweeperAtomicityTests(unittest.TestCase):
     def test_quarantine_expires_after_grace_when_still_unreferenced(self):
         r = self.run_sweep(apply=True)
         self.assertTrue(r["ok"], r)
-        self.assertIn(QUAR, self.s3.objects)
+        self.assertIn(self.quar(), self.s3.objects)
         again = self.run_sweep(apply=True)
         self.assertTrue(again["ok"], again)
-        self.assertIn(QUAR, self.s3.objects)
-        self.s3.objects[QUAR]["mtime"] -= base.datetime.timedelta(seconds=7200)
+        self.assertIn(self.quar(), self.s3.objects)
+        qkey = self.quar()
+        self.s3.objects[qkey]["mtime"] -= base.datetime.timedelta(seconds=7200)
         later = self.run_sweep(apply=True)
         self.assertTrue(later["ok"], later)
-        self.assertEqual(later["quarantine_expired"], [QUAR])
-        self.assertNotIn(QUAR, self.s3.objects)
+        self.assertEqual(later["quarantine_expired"], [qkey])
+        self.assertEqual(qcopies(self.s3), [])
 
     def test_failed_copy_prevents_delete(self):
         before = self.s3.contents()
@@ -177,26 +186,33 @@ class OrphanSweeperAtomicityTests(unittest.TestCase):
         r = self.run_sweep(apply=True)
         self.assertFalse(r["ok"], r)
         self.assertIn(base.ORPHAN, self.s3.objects)
-        self.assertEqual(r["quarantined"], [QUAR])
-        self.assertIn(QUAR, self.s3.objects)
+        self.assertEqual(r["quarantined"], [self.quar()])
+        self.assertIn(self.quar(), self.s3.objects)
 
     def test_expiry_keeps_copy_when_existing_segment_differs(self):
         r = self.run_sweep(apply=True)
         self.assertTrue(r["ok"], r)
-        old = self.s3.data(QUAR)
+        old = self.s3.data(self.quar())
         self.s3.put(base.ORPHAN, bytes([old[0] ^ 1]) + old[1:], age=7200)
-        self.s3.objects[QUAR]["mtime"] -= base.datetime.timedelta(seconds=7200)
+        self.s3.objects[self.quar()]["mtime"] -= base.datetime.timedelta(seconds=7200)
         later = self.run_sweep(apply=True)
-        self.assertIn(QUAR, self.s3.objects)
-        self.assertNotIn(QUAR, later["quarantine_expired"])
+        self.assertIn(self.quar(), self.s3.objects)
+        self.assertNotIn(self.quar(), later["quarantine_expired"])
 
-    def test_reused_copy_restarts_recovery_period(self):
-        self.s3.put(QUAR, self.s3.data(base.ORPHAN), age=3500)
+    def test_expiry_of_old_copy_keeps_copy_of_new_deletion(self):
+        # An old copy of a segment that exists again is expired, but a copy made
+        # by a new deletion of the same segment is a separate object.
+        old_copy = QPREFIX + "0000000000000001"
+        self.s3.put(old_copy, self.s3.data(base.ORPHAN), age=7200)
         r = self.run_sweep(apply=True)
         self.assertTrue(r["ok"], r)
         self.assertNotIn(base.ORPHAN, self.s3.objects)
-        age = base.datetime.datetime.now(base.datetime.timezone.utc) - self.s3.objects[QUAR]["mtime"]
-        self.assertLess(age.total_seconds(), 600)
+        copies = qcopies(self.s3)
+        self.assertEqual(len(copies), 1, copies)
+        self.assertNotIn(old_copy, copies)
+        self.assertEqual(r["quarantine_expired"], [old_copy])
+        self.assertEqual(r["quarantined"], copies)
+        self.assertEqual(self.s3.data(copies[0]), self.fixture["fence/segments/05/0000000000000001/0000000000000005"])
 
 
 if __name__ == "__main__":
