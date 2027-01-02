@@ -69,7 +69,7 @@ SCRYPT_MAXMEM = 64 * 1024 * 1024
 
 
 def derive_zfs_raw_key(
-    secret: bytes,
+    key_material: bytes,
     dataset_id: str,
     *,
     kdf: str = "scrypt-v1",
@@ -81,13 +81,13 @@ def derive_zfs_raw_key(
     - kdf="hkdf-v1": RFC 5869 HKDF-SHA256, strictly requires >= 32 bytes of
       high-entropy raw key material (rejects shorter secrets).
     """
-    if not isinstance(secret, (bytes, bytearray)) or len(secret) < 12:
-        raise BackendAuthError("ZFS key secret must be bytes with length >= 12")
+    if not isinstance(key_material, (bytes, bytearray)) or len(key_material) < 12:
+        raise BackendAuthError("ZFS key material must be bytes with length >= 12")
     validate_zfs_component(dataset_id, "dataset_id")
     if kdf == "scrypt-v1":
         salt = ZFS_SCRYPT_SALT_PREFIX + dataset_id.encode("utf-8")
         return hashlib.scrypt(
-            bytes(secret),
+            bytes(key_material),
             salt=salt,
             n=SCRYPT_N,
             r=SCRYPT_R,
@@ -96,12 +96,12 @@ def derive_zfs_raw_key(
             dklen=32,
         )
     if kdf == "hkdf-v1":
-        if len(secret) < 32:
+        if len(key_material) < 32:
             raise BackendAuthError(
                 "hkdf-v1 requires >= 32 bytes of high-entropy key material; use scrypt-v1 for passwords"
             )
         salt = ZFS_HKDF_SALT_PREFIX + dataset_id.encode("utf-8")
-        prk = hmac.new(salt, bytes(secret), hashlib.sha256).digest()
+        prk = hmac.new(salt, bytes(key_material), hashlib.sha256).digest()
         return hmac.new(prk, ZFS_HKDF_INFO + b"\x01", hashlib.sha256).digest()[:32]
     raise BackendConfigError(f"Unsupported ZFS KDF: {kdf!r} (expected 'scrypt-v1' or 'hkdf-v1')")
 
