@@ -29,7 +29,7 @@ and `expect.remote_promote_id` are recorded for these vectors.
 | `setup.promote_evidence` | Model `promote_handover.json` evidence and the status promote fields (see above). |
 | `setup.*` | `pitr_enabled`, `idle_unmount_secs`, `owner`, `r2_epoch`, `budget`, `status_reports_fencing` (status adds `fenced` and `local_epoch` like real `grailctl status`). |
 | `faults[]` | `{id, op, rc, out, count?, commit?}`: while switched on, calls to `op` (`promote`, `export`, `flush`, `status`) return `rc`/`out`, at most `count` times. `commit: true` moves the remote epoch although the call failed. |
-| `runs[]` | One entry per daemon process (a restart keeps the state directory). Each run is a list of `{t, actions}`; `t` is seconds after T0 = `1898861375.818559`. The daemon sleeps until the next step; after the last step the run ends. |
+| `runs[]` | One entry per daemon process (a restart keeps the state directory). Each run is a list of `{t, actions}`; `t` is seconds after T0 = `1798861375.818559`. The daemon sleeps until the next step; after the last step the run ends. |
 | actions | `write {path,value}`, `delete {path}`, `sqlite {value}`, `set {key,value}` (`fail_snapshot`, `race_on_flush`, `budget`, `owner`), `inc_r2_epoch`, `fault {id,on}`, `live_resume` (writes `resume-requests.json`). |
 | `expect.calls` | Every storage call in order: `{op, args, flags}`; paths are `$ROOT`-relative and the migrate script is `$MIGRATE`. |
 | `expect.volume` | Final local registry `state.json`. |

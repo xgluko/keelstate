@@ -14,7 +14,7 @@ Decision values: **fix** (port to Rust before 0.1.4), **document** (difference i
 | Area | Python `4cf6b52` | Rust `0c0c826` | Decision |
 |---|---|---|---|
 | Deferred PITR completion (#44) | Present | Ported in Rust #12 | accept |
-| Dead-mount retry bound for deferred PITR backlog (#49) | `pitr_rc6_retries`, pause `not_mounted_rc6_retry_exhausted` at 5 | Same field and pause reason present | accept, confirm with vector `dead_mount_promote_failures_bounded` |
+| Dead-mount retry bound for deferred PITR backlog (#49) | `pitr_rc6_retries`, pause `not_mounted_rc6_retry_exhausted` at `>= 5` | Same field and pause reason, but pauses at `> 5` (one more retry) | fix |
 | Wrapped S3/CAS promote timeouts not counted (#53) | CAS timeout wrapped as rc=5 `epoch_promote_failed` with timeout text is transient | `promote_transient_retry` only for `owner_check_failed` / `ro_password_check_failed` | fix |
 | Transient storage marker (#55) | Structured marker at the source | Typed errors exist, marker absent | fix |
 | Operator resume reconciles idle `known_epoch` (#51) | `resume_epoch`, `resume_prev_known` bound the resume | Older unbound `resume_accept_epoch` flow | fix, fencing |

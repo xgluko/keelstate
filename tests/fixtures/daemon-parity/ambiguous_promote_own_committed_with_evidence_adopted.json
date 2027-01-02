@@ -217,17 +217,7 @@
       "__db": "db0",
       "image.png": "synthetic image"
     },
-    "promote_handover": {
-      "host_id": "test-host",
-      "promote_id": "promote-0002",
-      "target_epoch": 11,
-      "backend": {
-        "s3_endpoint": "https://s3.example.test",
-        "s3_bucket": "bucket",
-        "s3_prefix": "base"
-      },
-      "local_epoch": 9
-    },
+    "promote_handover": null,
     "remote_promote_id": "promote-0002",
     "runs": [
       {

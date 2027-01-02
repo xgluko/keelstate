@@ -245,6 +245,9 @@ def replay(vec, daemon=None):
                     ids["remote"] = pid
                 return rc, out
             rc, out = base_command(cmd, env, timeout)
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "unmount" and rc == 0:
+                # Real grailctl unmount removes the attempt record.
+                handover.unlink(missing_ok=True)
             if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0:
                 local = s.vol.get("epoch")
                 lag = local is not None and int(s.r2_epoch) > int(local)
