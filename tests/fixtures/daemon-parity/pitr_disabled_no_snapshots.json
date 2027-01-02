@@ -165,6 +165,32 @@
       ]
     },
     "snapshots": 0,
-    "snapshot_matches_live": false
+    "snapshot_matches_live": false,
+    "last_snapshot": null,
+    "runs": [
+      {
+        "calls": 6,
+        "volume": {
+          "epoch": 10,
+          "flushed_at": "2027-01-02T03:47:55+00:00",
+          "host_id": "test-host",
+          "status": "unmounted"
+        },
+        "dataset": {
+          "failures": 0,
+          "known_epoch": 10,
+          "last_fp": "<opaque>",
+          "last_mount_ts": 1798861375.818559,
+          "last_sync_files_copied": 1,
+          "last_sync_ts": 1798861675.818559,
+          "mounted": false,
+          "recent_sync_ts": [
+            1798861375.818559,
+            1798861675.818559
+          ]
+        },
+        "snapshots": 0
+      }
+    ]
   }
 }

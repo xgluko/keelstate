@@ -188,6 +188,38 @@
       ]
     },
     "snapshots": 2,
-    "snapshot_matches_live": true
+    "snapshot_matches_live": true,
+    "last_snapshot": {
+      "image.png": "late image",
+      "initial.txt": "initial",
+      "__db": "db0"
+    },
+    "runs": [
+      {
+        "calls": 8,
+        "volume": {
+          "epoch": 10,
+          "flushed_at": "2027-01-02T03:57:56+00:00",
+          "host_id": "test-host",
+          "pitr_head_txg": 2,
+          "pitr_last_snapshot_ts": 1798862276.818559,
+          "status": "mounted"
+        },
+        "dataset": {
+          "failures": 0,
+          "known_epoch": 10,
+          "last_fp": "<opaque>",
+          "last_mount_ts": 1798861375.818559,
+          "last_sync_files_copied": 1,
+          "last_sync_ts": 1798861895.818559,
+          "mounted": true,
+          "recent_sync_ts": [
+            1798861375.818559,
+            1798861895.818559
+          ]
+        },
+        "snapshots": 2
+      }
+    ]
   }
 }

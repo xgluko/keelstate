@@ -1,7 +1,7 @@
 {
   "schema": "keelstate.daemon-parity/v1",
-  "name": "pitr_sqlite_and_delete_are_covered",
-  "summary": "Deferred PITR: a deletion and a SQLite change are in the pre-unmount snapshot.",
+  "name": "pitr_sqlite_change_is_covered",
+  "summary": "Deferred PITR: a SQLite-only change is exported and is in the pre-unmount snapshot.",
   "setup": {
     "preset": "fresh",
     "idle_unmount_secs": 310
@@ -15,10 +15,6 @@
       {
         "t": 80,
         "actions": [
-          {
-            "type": "delete",
-            "path": "initial.txt"
-          },
           {
             "type": "sqlite",
             "value": "db1"
@@ -197,6 +193,37 @@
       ]
     },
     "snapshots": 2,
-    "snapshot_matches_live": true
+    "snapshot_matches_live": true,
+    "last_snapshot": {
+      "initial.txt": "initial",
+      "__db": "db1"
+    },
+    "runs": [
+      {
+        "calls": 8,
+        "volume": {
+          "epoch": 10,
+          "flushed_at": "2027-01-02T03:53:06+00:00",
+          "host_id": "test-host",
+          "pitr_head_txg": 2,
+          "pitr_last_snapshot_ts": 1798861986.818559,
+          "status": "unmounted"
+        },
+        "dataset": {
+          "failures": 0,
+          "known_epoch": 10,
+          "last_fp": "<opaque>",
+          "last_mount_ts": 1798861375.818559,
+          "last_sync_files_copied": 0,
+          "last_sync_ts": 1798861675.818559,
+          "mounted": false,
+          "recent_sync_ts": [
+            1798861375.818559,
+            1798861675.818559
+          ]
+        },
+        "snapshots": 2
+      }
+    ]
   }
 }

@@ -22,6 +22,9 @@ from pathlib import Path
 
 os.environ["TZ"] = "UTC"
 time.tzset()
+# The daemon reads host and registry overrides from the environment; vectors must not depend on them.
+for _k in [k for k in os.environ if k.startswith(("GRAIL_", "KEELSTATE_"))]:
+    del os.environ[_k]
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -53,11 +56,14 @@ SCENARIOS = [
      "summary": "Deferred PITR: idle unmount before the cadence deadline snapshots the mounted volume first.",
      "setup": {"preset": "fresh", "idle_unmount_secs": 310},
      "runs": [run((0,), (80, W("image.png", "synthetic image")), (300,), (609,), (611,))]},
-    {"name": "pitr_sqlite_and_delete_are_covered",
-     "summary": "Deferred PITR: a deletion and a SQLite change are in the pre-unmount snapshot.",
+    {"name": "pitr_delete_is_covered",
+     "summary": "Deferred PITR: a deletion is in the pre-unmount snapshot.",
      "setup": {"preset": "fresh", "idle_unmount_secs": 310},
-     "runs": [run((0,), (80, {"type": "delete", "path": "initial.txt"}, {"type": "sqlite", "value": "db1"}),
-                  (300,), (609,), (611,))]},
+     "runs": [run((0,), (80, {"type": "delete", "path": "initial.txt"}), (300,), (609,), (611,))]},
+    {"name": "pitr_sqlite_change_is_covered",
+     "summary": "Deferred PITR: a SQLite-only change is exported and is in the pre-unmount snapshot.",
+     "setup": {"preset": "fresh", "idle_unmount_secs": 310},
+     "runs": [run((0,), (80, {"type": "sqlite", "value": "db1"}), (300,), (609,), (611,))]},
     {"name": "pitr_legacy_backlog_recovered_after_restart",
      "summary": "Deferred PITR: an unmounted backlog left by an older daemon is remounted, snapshotted and unmounted.",
      "setup": {"preset": "legacy_unmounted"},
@@ -179,6 +185,9 @@ def replay(vec, daemon=None):
             s.legacy_unmounted()
         if preset == "idle_after_same_host_promote":
             s.vol["pitr_last_snapshot_ts"] = T0 + 400
+            s.snapshot = dict(s.live)
+            s.snapshots.append(dict(s.live))
+            s.vol["pitr_head_txg"] = len(s.snapshots)
             s.r2_epoch = 10
             s.vol.update(status="unmounted", epoch=10)
             s.save_vol()
@@ -231,13 +240,21 @@ def replay(vec, daemon=None):
             else:
                 raise AssertionError(f"unknown action {t}")
 
+        root, migrate = str(s.root), str(s.migrate)
+
+        def dataset_state():
+            st = json.loads(s.statep.read_text()) if s.statep.exists() else {}
+            return _norm(_opaque(st.get("datasets", {}).get(DS, {})), root, migrate)
+
+        checkpoints = []
         for steps in vec["runs"]:
             for step in steps:
                 acts = step["actions"]
                 s.at(step["t"], (lambda acts=acts: [action(a) for a in acts]) if acts else None)
             s.run(daemon)
-
-        root, migrate = str(s.root), str(s.migrate)
+            # State each daemon process leaves behind, so a restart cannot mask a lost field.
+            checkpoints.append({"calls": len(s.calls), "volume": _norm(s.vol, root, migrate),
+                                "dataset": dataset_state(), "snapshots": len(s.snapshots)})
         events = []
         if s.events.exists():
             # "ts" (wall clock) and "pid" are process facts, not daemon behaviour.
@@ -251,6 +268,8 @@ def replay(vec, daemon=None):
             "dataset": _norm(_opaque(state.get("datasets", {}).get(DS, {})), root, migrate),
             "snapshots": len(s.snapshots),
             "snapshot_matches_live": s.snapshot == s.live,
+            "last_snapshot": s.snapshot,
+            "runs": checkpoints,
         }
     finally:
         s.close()
@@ -283,11 +302,12 @@ class DaemonParityVectors(unittest.TestCase):
 
     def test_python_daemon_reproduces_vectors(self):
         vectors = load_vectors()
-        self.assertGreaterEqual(len(vectors), 15)
+        self.assertGreaterEqual(len(vectors), 18)
         for v in vectors:
             with self.subTest(v["name"]):
                 got = replay(v)
-                for key in ("calls", "volume", "dataset", "events", "snapshots", "snapshot_matches_live"):
+                for key in ("calls", "volume", "dataset", "events", "snapshots", "snapshot_matches_live",
+                            "last_snapshot", "runs"):
                     self.assertEqual(got[key], v["expect"][key], f"{v['name']}: {key} differs")
 
 

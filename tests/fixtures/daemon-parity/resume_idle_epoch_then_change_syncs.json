@@ -138,7 +138,7 @@
       "epoch": 11,
       "flushed_at": "2027-01-02T05:22:55+00:00",
       "host_id": "test-host",
-      "pitr_head_txg": 2,
+      "pitr_head_txg": 3,
       "pitr_last_snapshot_ts": 1798867375.818559,
       "status": "unmounted"
     },
@@ -154,7 +154,38 @@
         1798867375.818559
       ]
     },
-    "snapshots": 2,
-    "snapshot_matches_live": true
+    "snapshots": 3,
+    "snapshot_matches_live": true,
+    "last_snapshot": {
+      "image.png": "after resume",
+      "initial.txt": "initial",
+      "__db": "db0"
+    },
+    "runs": [
+      {
+        "calls": 5,
+        "volume": {
+          "epoch": 11,
+          "flushed_at": "2027-01-02T05:22:55+00:00",
+          "host_id": "test-host",
+          "pitr_head_txg": 3,
+          "pitr_last_snapshot_ts": 1798867375.818559,
+          "status": "unmounted"
+        },
+        "dataset": {
+          "failures": 0,
+          "known_epoch": 11,
+          "last_fp": "<opaque>",
+          "last_mount_ts": 1798867375.818559,
+          "last_sync_files_copied": 1,
+          "last_sync_ts": 1798867375.818559,
+          "mounted": false,
+          "recent_sync_ts": [
+            1798867375.818559
+          ]
+        },
+        "snapshots": 3
+      }
+    ]
   }
 }
