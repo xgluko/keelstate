@@ -151,6 +151,7 @@ jobs:
           python3 tests/test_bot_ws_backend_guard_config.py
           python3 tests/test_ks_migrate_round2.py
           python3 tests/test_ks_migrate_round3.py
+          python3 tests/test_ks_migrate_reverse.py
           python3 tests/test_zfs_round17_unit.py
           python3 tests/test_zfs_tuner_dedup_pareto.py
       - name: Security & correctness audit regression tests

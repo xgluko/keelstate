@@ -164,14 +164,25 @@ def copy_stream(src: str, dst: str) -> int:
 
 def walk_tree(root: str) -> Iterator[Tuple[str, str, os.stat_result]]:
     """Yield (relpath, kind, lstat) for every entry under root, sorted, without following symlinks."""
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    if not os.path.isdir(root):
+        raise AdapterError(f"tree root is missing or not a directory: {root}")
+    def _onerror(err: OSError) -> None:
+        raise AdapterError(f"cannot traverse {root}: {err}") from err
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_onerror):
         if os.path.abspath(dirpath) == os.path.abspath(root) and ".zfs" in dirnames:
             dirnames.remove(".zfs")  # ZFS snapshot control directory is not dataset content
+        # Directory symlinks appear in dirnames under followlinks=False; emit them as symlinks
+        # and do not descend into them.
+        dir_symlinks: List[str] = []
+        for dn in list(dirnames):
+            if os.path.islink(os.path.join(dirpath, dn)):
+                dirnames.remove(dn)
+                dir_symlinks.append(dn)
         dirnames.sort()
         rel_dir = os.path.relpath(dirpath, root)
         if rel_dir != ".":
             yield rel_dir.replace(os.sep, "/"), "dir", os.lstat(dirpath)
-        for fn in sorted(filenames):
+        for fn in sorted(list(filenames) + dir_symlinks):
             ap = os.path.join(dirpath, fn)
             st = os.lstat(ap)
             rel = os.path.relpath(ap, root).replace(os.sep, "/")
@@ -265,9 +276,19 @@ class CopyStats:
         return dict(self.__dict__)
 
 
-def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchanged_from: Optional[str] = None) -> CopyStats:
+def _try_lchown(path: str, uid: int, gid: int) -> None:
+    try:
+        os.lchown(path, uid, gid)
+    except (PermissionError, OSError):
+        pass
+
+
+def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchanged_from: Optional[str] = None,
+              preserve_owner: bool = True) -> CopyStats:
     """Make dst equal to src, touching only entries that differ (per-snapshot delta). Streams file data."""
     stats = stats or CopyStats()
+    if os.path.islink(dst):
+        raise AdapterError(f"destination root is a symlink: {dst}")
     os.makedirs(dst, exist_ok=True)
     want: Dict[str, Tuple[str, os.stat_result]] = {rel: (kind, st) for rel, kind, st in walk_tree(src)}
     have: Dict[str, Tuple[str, os.stat_result]] = {rel: (kind, st) for rel, kind, st in walk_tree(dst)}
@@ -291,19 +312,29 @@ def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchan
                 os.unlink(dp)
             cur = None
         if kind == "dir":
+            if os.path.islink(dp):
+                os.unlink(dp)
             os.makedirs(dp, exist_ok=True)
+            if preserve_owner:
+                _try_lchown(dp, st.st_uid, st.st_gid)
             os.chmod(dp, stat.S_IMODE(st.st_mode))
         elif kind == "symlink":
             tgt = os.readlink(sp)
             if cur and os.readlink(dp) == tgt:
+                if preserve_owner and (cur[1].st_uid != st.st_uid or cur[1].st_gid != st.st_gid):
+                    _try_lchown(dp, st.st_uid, st.st_gid)
                 stats.files_unchanged += 1
                 continue
             if os.path.lexists(dp):
                 os.unlink(dp)
             os.symlink(tgt, dp)
+            if preserve_owner:
+                _try_lchown(dp, st.st_uid, st.st_gid)
             stats.files_copied += 1
         elif kind == "file":
             if cur and cur[1].st_size == st.st_size and sha256_file(dp) == sha256_file(sp):
+                if preserve_owner and (cur[1].st_uid != st.st_uid or cur[1].st_gid != st.st_gid):
+                    _try_lchown(dp, st.st_uid, st.st_gid)
                 if stat.S_IMODE(cur[1].st_mode) != stat.S_IMODE(st.st_mode):
                     os.chmod(dp, stat.S_IMODE(st.st_mode))
                 stats.files_unchanged += 1
@@ -311,6 +342,9 @@ def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchan
             if os.path.lexists(dp):
                 os.unlink(dp)
             stats.bytes_copied += copy_stream(sp, dp)
+            if preserve_owner:
+                _try_lchown(dp, st.st_uid, st.st_gid)
+                os.chmod(dp, stat.S_IMODE(st.st_mode))
             stats.files_copied += 1
     return stats
 
@@ -375,17 +409,51 @@ class S3PitrAdapter:
         ring, _, _ = self.store.read_ring(verify=True)
         return bool(ring and ring.get("handover_pending"))
 
-    def write_point(self, staging: str, point: Dict[str, Any]) -> str:
-        # ring epochs must be monotonic; manual snapshots carry no epoch (0). The source epoch is
-        # kept in the migration map either way.
-        ep = max(int(point["epoch"] or 0), getattr(self, "_last_epoch", 0)) or None
+    def write_point(self, staging: str, point: Dict[str, Any], max_epoch: Optional[int] = None) -> str:
+        # ring epochs must be monotonic and must never exceed the authoritative fenced owner epoch.
+        ring, _, _ = self.store.read_ring(verify=True)
+        ring_ep = 0
+        if ring:
+            ring_ep = max([int(ring.get("head_epoch", 0) or 0), int(ring.get("owner_epoch", 0) or 0)]
+                          + [int(e.get("epoch", 0) or 0) for e in ring.get("entries", [])])
+        pt_ep = int(point["epoch"] or 0)
+        if max_epoch is not None and (pt_ep > max_epoch or ring_ep > max_epoch):
+            raise AdapterError(f"epoch {max(pt_ep, ring_ep)} exceeds fenced owner epoch {max_epoch}; refusing PITR write")
+        ep = max(pt_ep, getattr(self, "_last_epoch", 0), ring_ep) or None
         res = self.store.snapshot(staging, tier=point["tier"] if point["kind"] == "pitr" else "hot",
                                   force=True, timestamp_override=point["timestamp"],
                                   expected_epoch=ep)
         self._last_epoch = ep or 0
+        self.last_written_epoch = ep or 0
         if res.get("skipped"):
             raise AdapterError(f"target snapshot skipped unexpectedly: {res}")
         return f"txg:{res['uberblock']['txg']}"
+
+    # Sidecar for old-volume entries that PITR does not store (*.tmp, *.pyc, excluded dirs,
+    # symlinks, empty dirs). Encrypted with the PITR key, written once (If-None-Match: *), never deleted.
+    def _sidecar_key(self, name: str) -> str:
+        st = self.store
+        p = f"{st.base_prefix}/" if st.base_prefix else ""
+        return f"{p}pitr/{st.dataset}/migration-sidecar/{name}"
+
+    def put_sidecar(self, name: str, data: bytes) -> str:
+        key = self._sidecar_key(name)
+        blob = self.pitr._encrypt_blob(self.store.key, data, key.encode("utf-8"))
+        client = self.store.s3.client
+        st, _, _ = client.request("PUT", key, body=blob, extra_headers={"If-None-Match": "*"})
+        if st == 412:
+            gst, _, existing = client.request("GET", key)
+            if not (200 <= gst < 300) or existing != blob:
+                raise AdapterError(f"sidecar {key} already exists with different content; refusing to overwrite")
+        elif not (200 <= st < 300):
+            raise AdapterError(f"sidecar PUT {key} failed HTTP {st}")
+        return key
+
+    def get_sidecar(self, key: str) -> bytes:
+        gst, _, blob = self.store.s3.client.request("GET", key)
+        if not (200 <= gst < 300):
+            raise AdapterError(f"sidecar GET {key} failed HTTP {gst}")
+        return self.pitr._decrypt_blob(self.store.key, blob, key.encode("utf-8"))
 
     def head_txg(self) -> Optional[int]:
         ring, _, _ = self.store.read_ring(verify=True)

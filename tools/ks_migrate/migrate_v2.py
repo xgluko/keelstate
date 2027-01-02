@@ -3,15 +3,19 @@ owner-record binding, durable journal."""
 from __future__ import annotations
 
 import copy
+import hashlib
+import io
+import tarfile
 import datetime as dt
 import json
 import os
 import re
 import shutil
 import tempfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from adapters import (AdapterError, CopyStats, S3PitrAdapter, ZfsCommandAdapter, pitr_merkle_of_dir,
+import pitr_lib as pitr_excludes
+from adapters import (AdapterError, walk_tree, sha256_file, is_sqlite, sqlite_logical_digest, CopyStats, S3PitrAdapter, ZfsCommandAdapter, pitr_merkle_of_dir,
                       sqlite_integrity, sync_tree, tree_digest, content_digest, SNAP_NAME_RE)
 
 S3, ZFS = "s3_zerofs", "zfs"
@@ -183,7 +187,8 @@ class Migrator:
 
     def __init__(self, dataset: str, source: Any, target: Any, binding: OwnerBinding, live_src: str,
                  target_live: str, workdir: str, journal_path: str, pitr_lib: Any, migration_id: str = "mig-1",
-                 manual_policy: str = "preserve", crash_after: Optional[str] = None) -> None:
+                 manual_policy: str = "preserve", crash_after: Optional[str] = None,
+                 live_loader: Any = None) -> None:
         if source.name == target.name:
             raise MigrationError("backends must differ")
         if manual_policy not in ("preserve", "skip"):
@@ -196,6 +201,8 @@ class Migrator:
         self.manual_policy = manual_policy
         self.crash_after = crash_after
         self.stats = CopyStats()
+        # ZFS->S3: loads the live head into the dataset's ZeroFS volume (zerofs_loader.ZeroFsLiveLoader).
+        self.live_loader = live_loader
         os.makedirs(workdir, exist_ok=True)
 
     # staging dirs: two alternating slots are not needed; one staging dir is updated by deltas
@@ -236,7 +243,11 @@ class Migrator:
     def plan(self):
         if self.journal.load() is not None:
             raise MigrationError("journal exists")
+        if not os.path.isdir(self.live_src):
+            raise MigrationError(f"live_src is missing or not a directory: {self.live_src}")
         rec = self.bind.read()
+        if str(rec.get("owner", "")).startswith(MIGRATION_OWNER_PREFIX):
+            raise MigrationError(f"dataset is already fenced by {rec.get('owner')}; abort or resume that migration")
         if OwnerBinding.backend_of(rec) != self.src.name:
             raise MigrationError("source is not the bound backend")
         st = {"migration_id": self.mid, "dataset": self.dataset, "direction": f"{self.src.name}->{self.dst.name}",
@@ -310,20 +321,46 @@ class Migrator:
             self.dst.materialize(last, self.extract)
             if content_digest(self.extract, regular_only=True) == content_digest(self.staging, regular_only=True):
                 return last
-        return self.dst.write_point(self.staging, h)
+        max_ep = int(self.state().get("source_epoch", 0)) or None
+        self._assert_fenced(self.state())
+        return self.dst.write_point(self.staging, h, max_epoch=max_ep)
+
+    def _assert_fenced(self, st: Dict[str, Any]) -> None:
+        rec = self.bind.read()
+        mig = rec.get(MIGRATION_FIELD) or {}
+        if not (str(rec.get("owner", "")) == MIGRATION_OWNER_PREFIX + self.mid
+                and mig.get("id") == self.mid
+                and mig.get("state") == "copying"
+                and mig.get("direction") == st.get("direction")):
+            raise MigrationError("migration fence was lost or aborted; refusing to mutate target")
 
     def seed(self):
         st = self.state()
         if st["phase"] != FENCED:
             return st
+        self._assert_fenced(st)
         if self.dst.name == ZFS and not self.dst.exists():
             raise MigrationError("target ZFS dataset must be created first")
         if not st.get("target_prepared"):
-            if self._target_has_data():
+            # Validate local target_live staging directory independently of retained S3 history.
+            if os.path.isdir(self.target_live) and any(n != ".zfs" for n in os.listdir(self.target_live)):
+                if self.dst.name == S3:
+                    raise MigrationError(f"target staging directory is not empty: {self.target_live}")
+            retained = self.dst.history() if self.dst.name == S3 else []
+            if retained:
+                # Return to a prefix that kept its PITR ring: keep every entry, append after it.
+                st["retained_history"] = [{"id": x["id"], "timestamp": x["timestamp"], "epoch": x["epoch"],
+                                           "merkle_root": x.get("merkle_root")}
+                                          for x in retained]
+                st["warnings"].append(f"target S3 PITR ring keeps {len(retained)} earlier entries; "
+                                      "migrated points are appended after them")
+            elif self._target_has_data():
                 if not st.get("target_retained_readonly"):
                     raise MigrationError("target holds data and is not marked as a retained read-only copy")
                 self._reset_target()
                 st["target_rebuilt"] = True
+            if self.dst.name == S3 and self.live_loader is not None and hasattr(self.live_loader, "export_existing"):
+                self._preserve_existing_volume_in_pitr(st)
             st["target_prepared"] = True
             self.journal.save(st)
         done = {m["src"] for m in st["snapshot_map"]}
@@ -336,6 +373,7 @@ class Migrator:
                 continue
             k += 1
             self.src.materialize(h["id"], self.extract)
+            reuse = self._retained_match(st, h, self.extract)
             if self.src.name == S3 and h.get("merkle_root"):
                 got = pitr_merkle_of_dir(self.extract, self.pitr.compute_merkle_root)
                 if got != h["merkle_root"]:
@@ -345,11 +383,24 @@ class Migrator:
                 # ZFS snapshots capture the live dataset, so stage the point into the dataset first.
                 os.makedirs(self.target_live, exist_ok=True)
                 sync_tree(self.staging, self.target_live, self.stats)
-            tid = self._write_target_point(h, k)
-            st["snapshot_map"].append({"src": h["id"], "dst": tid, "timestamp": h["timestamp"], "tier": h["tier"],
+            entry_extra: Dict[str, Any] = {}
+            if reuse is not None:
+                tid = reuse["id"]
+                entry_extra = {"reused_retained": True, "dst_epoch": int(reuse["epoch"]),
+                               "dst_timestamp": reuse["timestamp"]}
+            else:
+                tid = self._write_target_point(h, k)
+                if self.dst.name == S3 and getattr(self.dst, "last_written_epoch", None) is not None:
+                    entry_extra = {"dst_epoch": int(self.dst.last_written_epoch)}
+            st["snapshot_map"].append(dict({"src": h["id"], "dst": tid, "timestamp": h["timestamp"], "tier": h["tier"],
                                        "epoch": h["epoch"], "kind": h["kind"], "holds": h.get("holds", []),
                                        "restored_from": h.get("restored_from"),
-                                       "digest": content_digest(self.staging, regular_only=True)})
+                                       "digest": content_digest(self.staging, regular_only=True)}, **entry_extra))
+            if reuse is not None:
+                self.dst.materialize(tid, os.path.join(self.workdir, "retained-check"))
+                if (content_digest(os.path.join(self.workdir, "retained-check"), regular_only=True)
+                        != content_digest(self.staging, regular_only=True)):
+                    raise VerificationError(f"{h['id']} claims to come from retained {tid} but its content differs")
             if self.dst.name == S3 and h["kind"] != "pitr":
                 st["warnings"].append(f"{h['kind']} snapshot {h['id']} stored as S3 ring entry {tid} (tier=hot)")
             if self.dst.name == S3 and h.get("holds"):
@@ -368,14 +419,178 @@ class Migrator:
         self._phase(st, SEEDED)
         return st
 
+    @staticmethod
+    def _pitr_excluded(rel: str, is_dir: bool = False) -> bool:
+        parts = rel.split("/")
+        dirs = parts if is_dir else parts[:-1]
+        if any(d in pitr_excludes.DEFAULT_EXCLUDE_DIRS for d in dirs):
+            return True
+        if is_dir:
+            return False
+        name = parts[-1]
+        return name in pitr_excludes.DEFAULT_EXCLUDE_NAMES or os.path.splitext(name)[1] in pitr_excludes.DEFAULT_EXCLUDE_EXTS
+
+    @staticmethod
+    def _file_cmp(path: str) -> str:
+        # PITR stores SQLite databases logically; compare them the same way content_digest does.
+        return sqlite_logical_digest(path) if is_sqlite(path) else sha256_file(path)
+
+    def _omitted_by_pitr(self, export_dir: str, restored_dir: str) -> List[Tuple[str, str]]:
+        """Entries of the old volume that the restored PITR point does not hold.
+        Only entries PITR excludes by rule, symlinks and empty dirs are acceptable; anything else is data loss."""
+        exp = {rel: (kind, stt) for rel, kind, stt in walk_tree(export_dir)}
+        res = {rel: (kind, stt) for rel, kind, stt in walk_tree(restored_dir)} if os.path.isdir(restored_dir) else {}
+        extra = [r for r in res if r not in exp]
+        if extra:
+            raise VerificationError(f"restored PITR backup holds entries absent from the old volume: {extra[:5]}")
+        omitted: List[Tuple[str, str]] = []
+        for rel, (kind, stt) in sorted(exp.items()):
+            got = res.get(rel)
+            if got is not None and got[0] == kind:
+                if kind == "file" and \
+                        self._file_cmp(os.path.join(export_dir, rel)) != self._file_cmp(os.path.join(restored_dir, rel)):
+                    raise VerificationError(f"restored PITR backup differs from the old volume at {rel}")
+                if kind == "symlink" and os.readlink(os.path.join(export_dir, rel)) != os.readlink(os.path.join(restored_dir, rel)):
+                    raise VerificationError(f"restored PITR backup differs from the old volume at symlink {rel}")
+                continue
+            if kind == "file" and self._pitr_excluded(rel):
+                omitted.append((rel, kind))
+            elif kind == "symlink":
+                omitted.append((rel, kind))
+            elif kind == "dir" and self._pitr_excluded(rel, is_dir=True):
+                omitted.append((rel, kind))
+            elif kind == "dir" and not any(os.scandir(os.path.join(export_dir, rel))):
+                omitted.append((rel, kind))
+            else:
+                raise VerificationError(f"PITR backup omitted {kind} {rel} from the old volume without an exclusion rule; "
+                                        "refusing overwrite")
+        return omitted
+
+    def _write_sidecar(self, st, export_dir: str, omitted: List[Tuple[str, str]], restored_dir: str) -> None:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for rel, kind in omitted:
+                tf.add(os.path.join(export_dir, rel), arcname=rel, recursive=False)
+        data = buf.getvalue()
+        digest = hashlib.sha256(data).hexdigest()
+        key = self.dst.put_sidecar(f"{self.mid}-{digest[:16]}.tar", data)
+        # Read back, decrypt, extract and compare every omitted entry before permitting overwrite.
+        back = self.dst.get_sidecar(key)
+        if hashlib.sha256(back).hexdigest() != digest:
+            raise VerificationError("sidecar read-back differs from what was written")
+        chk = os.path.join(self.workdir, "sidecar-verify")
+        if os.path.exists(chk):
+            shutil.rmtree(chk)
+        os.makedirs(chk)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(back), mode="r") as tf:
+                tf.extractall(chk, filter="data")
+            for rel, kind in omitted:
+                a, b = os.path.join(export_dir, rel), os.path.join(chk, rel)
+                if kind == "file" and (not os.path.isfile(b) or sha256_file(a) != sha256_file(b)):
+                    raise VerificationError(f"sidecar did not preserve {rel}")
+                if kind == "symlink" and (not os.path.islink(b) or os.readlink(a) != os.readlink(b)):
+                    raise VerificationError(f"sidecar did not preserve symlink {rel}")
+                if kind == "dir" and not os.path.isdir(b):
+                    raise VerificationError(f"sidecar did not preserve directory {rel}")
+        finally:
+            shutil.rmtree(chk, ignore_errors=True)
+        st["pre_overwrite_sidecar"] = {"key": key, "sha256": digest, "entries": [r for r, _ in omitted]}
+        st["warnings"].append(f"{len(omitted)} old-volume entries that PITR does not store (e.g. *.tmp, symlinks) "
+                              f"preserved encrypted in sidecar {key}")
+
+    def _preserve_existing_volume_in_pitr(self, st) -> None:
+        """Before overwriting an existing S3 ZeroFS volume, ensure its content exists in PITR (plus an
+        encrypted sidecar for entries PITR excludes) and is recoverable."""
+        if st.get("existing_volume_checked"):
+            return
+        self._assert_fenced(st)
+        preserve_dir = os.path.join(self.workdir, "pre-overwrite-volume")
+        verify_dir = os.path.join(self.workdir, "pre-overwrite-verify")
+        try:
+            has_files = bool(self.live_loader.export_existing(preserve_dir))
+            if has_files:
+                merkle = pitr_merkle_of_dir(preserve_dir, self.pitr.compute_merkle_root)
+                cur_hist = self.dst.history()
+                tid = next((x["id"] for x in cur_hist if x.get("merkle_root") == merkle), None)
+                if tid is None:
+                    ring_ep = max([int(x.get("epoch", 0) or 0) for x in cur_hist] or [1])
+                    # Keep the ring chronological: timestamp <= earliest new ZFS point to be appended.
+                    new_ts = [h["timestamp"] for h in st.get("history") or [] if not h.get("migrated_from")]
+                    if new_ts:
+                        earliest = dt.datetime.fromisoformat(min(new_ts).replace("Z", "+00:00"))
+                        pres_ts = (earliest - dt.timedelta(seconds=1)).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    else:
+                        pres_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    max_ep = int(st.get("source_epoch", 0)) or None
+                    tid = self.dst.write_point(preserve_dir, {
+                        "id": "pre-overwrite-volume", "epoch": ring_ep, "tier": "hot",
+                        "kind": "pitr", "timestamp": pres_ts,
+                    }, max_epoch=max_ep)
+                    ep_written = getattr(self.dst, "last_written_epoch", ring_ep)
+                    st.setdefault("retained_history", []).append({
+                        "id": tid, "timestamp": pres_ts, "epoch": int(ep_written), "merkle_root": merkle,
+                    })
+                    st["pre_overwrite_pitr_point"] = tid
+                    st["warnings"].append(f"existing ZeroFS volume had un-snapshotted data; preserved in PITR as {tid} before overwrite")
+                # Independently restore and compare the whole old volume before permitting overwrite.
+                self.dst.materialize(tid, verify_dir)
+                omitted = self._omitted_by_pitr(preserve_dir, verify_dir)
+                if omitted:
+                    self._write_sidecar(st, preserve_dir, omitted, verify_dir)
+                st["pre_overwrite_backup_point"] = tid
+        finally:
+            for d in (preserve_dir, verify_dir):
+                if os.path.exists(d):
+                    shutil.rmtree(d, ignore_errors=True)
+        st["existing_volume_checked"] = True
+
+    def _retained_match(self, st, h, extract_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Retained S3 ring entry matching this ZFS point (by migrated_from or retry timestamp+content)."""
+        if self.dst.name != S3:
+            return None
+        retained = st.get("retained_history") or []
+        mf = h.get("migrated_from")
+        if mf:
+            for x in retained:
+                if x["id"] == mf:
+                    return x
+        if extract_dir and retained:
+            want = content_digest(extract_dir, regular_only=True)
+            chk = os.path.join(self.workdir, "retained-retry-check")
+            for x in retained:
+                if x.get("timestamp") == h.get("timestamp"):
+                    self.dst.materialize(x["id"], chk)
+                    if content_digest(chk, regular_only=True) == want:
+                        return x
+        return None
+
     def sync_live(self):
         st = self.state()
         if st["phase"] != SEEDED:
             return st
+        self._assert_fenced(st)
         if tree_digest(self.live_src) != st["fenced_live_digest"]:
             raise MigrationError("source live view changed after fence")
         os.makedirs(self.target_live, exist_ok=True)
         sync_tree(self.live_src, self.target_live, self.stats)
+        if self.live_loader is not None:
+            st["zerofs_live"] = self.live_loader.load(self.live_src, self.stats)
+            self.journal.save(st)
+            self._crash("zerofs_loaded")
+            sig_dir = os.environ.get("KS_MIGRATE_TEST_SIGNAL_DIR")
+            if sig_dir:
+                os.makedirs(sig_dir, exist_ok=True)
+                marker = os.path.join(sig_dir, "after_load")
+                with open(marker + ".tmp", "w") as f:
+                    json.dump({"pid": os.getpid()}, f)
+                os.replace(marker + ".tmp", marker)
+                if os.environ.get("KS_MIGRATE_TEST_PAUSE") == "after_load":
+                    rel = os.path.join(sig_dir, "release_after_load")
+                    import time as _t
+                    end = _t.time() + 45.0
+                    while _t.time() < end and not os.path.exists(rel):
+                        _t.sleep(0.1)
         self._phase(st, SYNCED)
         return st
 
@@ -383,8 +598,14 @@ class Migrator:
         errors: List[str] = []
         sqlite_n = 0
         dst_hist = {x["id"]: x for x in self.dst.history()}
-        if len(dst_hist) != len(st["snapshot_map"]):
-            errors.append(f"target history count {len(dst_hist)} != map {len(st['snapshot_map'])}")
+        retained_ids = [x["id"] for x in st.get("retained_history") or []]
+        expected_ids = set(retained_ids) | {m["dst"] for m in st["snapshot_map"]}
+        if len(dst_hist) != len(expected_ids):
+            errors.append(f"target history count {len(dst_hist)} != expected {len(expected_ids)} "
+                          f"(map {len(st['snapshot_map'])}, retained {len(retained_ids)})")
+        for rid in retained_ids:
+            if rid not in dst_hist:
+                errors.append(f"retained target point {rid} is missing")
         for m in st["snapshot_map"]:
             d = dst_hist.get(m["dst"])
             if d is None:
@@ -396,9 +617,9 @@ class Migrator:
             dd = content_digest(self.extract, regular_only=True)
             if sd != dd or sd != m["digest"]:
                 errors.append(f"content mismatch {m['src']} -> {m['dst']}")
-            if d["timestamp"] != m["timestamp"]:
+            if d["timestamp"] != m.get("dst_timestamp", m["timestamp"]):
                 errors.append(f"timestamp mismatch {m['src']} -> {m['dst']}: {d['timestamp']} vs {m['timestamp']}")
-            if int(d["epoch"]) != int(m["epoch"]) and m["kind"] != "manual":
+            if int(d["epoch"]) != int(m.get("dst_epoch", m["epoch"])) and m["kind"] != "manual":
                 errors.append(f"epoch mismatch {m['src']} -> {m['dst']}")
             if self.dst.name == ZFS:
                 for tag in m["holds"]:
@@ -416,6 +637,12 @@ class Migrator:
             sqlite_n += 1
             if not ok:
                 errors.append(f"sqlite integrity live:{p}: {msg}")
+        if self.live_loader is not None:
+            try:
+                if self.live_loader.verify() != tree_digest(self.live_src):
+                    errors.append("ZeroFS volume differs from the live view")
+            except Exception as e:
+                errors.append(f"ZeroFS volume verification failed: {str(e)[:200]}")
         rec = self.bind.read()
         mig = rec.get(MIGRATION_FIELD) or {}
         if not (mig.get("id") == self.mid and mig.get("state") == "copying"):
@@ -460,6 +687,8 @@ class Migrator:
             self.dst.set("readonly=off")
         st["cutover_epoch"] = int(rec["epoch"])
         st["target_live_at_cutover"] = tree_digest(self.target_live)
+        if self.live_loader is not None:
+            st["target_volume_at_cutover"] = self.live_loader.verify()
         st["target_hist_at_cutover"] = len(self.dst.history())
         self._phase(st, CUTOVER)
         return st
@@ -480,7 +709,13 @@ class Migrator:
         if ph == ROLLED_BACK:
             return st
         if ph in (CUTOVER, REVERSE_REQUIRED):
-            diverged = (tree_digest(self.target_live) != st["target_live_at_cutover"]
+            vol_changed = False
+            if self.live_loader is not None:
+                try:
+                    vol_changed = self.live_loader.verify() != st.get("target_volume_at_cutover")
+                except Exception:
+                    vol_changed = True
+            diverged = (vol_changed or tree_digest(self.target_live) != st["target_live_at_cutover"]
                         or len(self.dst.history()) != st["target_hist_at_cutover"])
             if diverged:
                 self._phase(st, REVERSE_REQUIRED)
