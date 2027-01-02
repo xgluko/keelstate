@@ -4,6 +4,11 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- `zfs-tune plan` uses the dedup advisor's rules (schema 3.0, vendored `dedup_rules.json`) instead of legacy thresholds; the Pareto dominance check is a callable `pareto_front()`.
+- `bot-ws` honours `ks_backend_guard` from the config file (`GRAIL_KS_BACKEND_GUARD` still takes precedence).
+- `grailctl replicate` without `--snapshot` no longer fails with `NameError` (`datetime` was not imported).
+
 ### Changed
 - `grailctl flush` reuses the pre-flush owner.json read for the flush ack: one owner GET fewer per flush (3 -> 2 requests, measured locally). The If-Match PUT now proves the owner record did not change during the whole flush; a benign ETag change falls back to a fresh read-and-PUT, and a takeover is still reported as fenced.
 
