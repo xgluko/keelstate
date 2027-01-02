@@ -903,10 +903,16 @@ class EpochStore:
             try:
                 c3, _ = self.get_owner(dataset)
             except S3EpochError:
-                c3 = None
+                # Unknown outcome: the caller re-reads (and surfaces the real error) or
+                # reports fencing, exactly as before.
+                raise _StaleFlushEtag(st) from None
             if c3 is not None and c3.get("flush_id") == fid:
                 return c3
-            if c3 is not None and int(c3.get("epoch", 0)) == cur_epoch and c3.get("owner") == host_id:
+            try:
+                c3_epoch = int(c3.get("epoch", 0)) if c3 is not None else None
+            except (TypeError, ValueError, OverflowError):
+                c3_epoch = None
+            if c3_epoch is not None and c3_epoch == cur_epoch and c3.get("owner") == host_id:
                 # Same owner and epoch, only the ETag moved: let the caller decide.
                 raise _StaleFlushEtag(st)
             raise EpochConflictError(

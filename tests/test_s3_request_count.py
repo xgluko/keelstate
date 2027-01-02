@@ -105,6 +105,13 @@ class RecordFlushReuse(unittest.TestCase):
             st.record_flush("ds", "host-a", 3, initial_owner=cur)
         self.assertEqual(json.loads(c.body)["owner"], "host-b")
 
+    def test_malformed_epoch_after_conflict_is_fenced(self):
+        c, st = self.store()
+        cur = st.get_owner("ds")
+        c.set(dict(REC, epoch="not-a-number"))
+        with self.assertRaises(s3_epoch.EpochConflictError):
+            st.record_flush("ds", "host-a", 3, initial_owner=cur)
+
     def test_mismatched_initial_owner_is_ignored(self):
         c, st = self.store()
         stale = (dict(REC, epoch=2), "e1")

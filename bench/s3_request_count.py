@@ -116,7 +116,7 @@ def write_tree(root, n, seed):
 
 
 def run(args):
-    rclone = shutil.which("rclone") or "/home/box/bin/rclone"
+    rclone = os.environ.get("RCLONE") or shutil.which("rclone") or "rclone"
     tmp = tempfile.mkdtemp(prefix="ks-s3count-")
     (Path(tmp) / "s3" / "bucket").mkdir(parents=True)
     port = _free_port()
