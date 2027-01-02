@@ -171,7 +171,7 @@ class ResumeIdleEpochTests(unittest.TestCase):
         self.assertEqual(s.ds().get("known_epoch"), 9, s.ds())
         self.assertNotIn("promote", s.ops())
 
-    def test_transient_status_at_resume_keeps_known_epoch_and_marker(self):
+    def test_transient_status_at_resume_is_retried_on_later_cycle(self):
         s = self.sim
         s.idle_after_external_same_host_promote()
 
@@ -180,9 +180,73 @@ class ResumeIdleEpochTests(unittest.TestCase):
             s.live_resume()
         s.at(5000, resume)
         s.at(5010, lambda: setattr(s, "status_fails", False))
+        s.at(5060)
         s.run()
-        self.assertEqual(s.ds().get("known_epoch"), 9, s.ds())
-        self.assertTrue(s.ds().get("resume_accept_epoch"), s.ds())
+        self.assertEqual(s.ds().get("known_epoch"), 10, s.ds())
+        self.assertNotIn("resume_reconcile_pending", s.ds())
+
+    def test_epoch_moved_again_after_resume_before_sync_pauses(self):
+        # Resume reconciled epoch 10. Before the next sync the dataset moved on to epoch 12
+        # and is owned by this host again: that later move was not approved by the resume.
+        s = self.sim
+        s.idle_after_failback()
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(5500, lambda: setattr(s, "r2_epoch", 12))
+        s.at(6000, lambda: s.write("image.png", "after second move"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertIn("paused_reason", s.ds(), s.ds())
+        self.assertNotIn("promote", s.ops())
+
+    def test_restart_after_resume_does_not_adopt_later_epoch(self):
+        s = self.sim
+        s.idle_after_failback()
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.run()
+        self.assertEqual(s.ds().get("resume_epoch"), 10, s.ds())
+        s.r2_epoch = 12
+        s.at(6000)
+        s.at(6040)
+        s.run()  # daemon restart: offline reconciliation must not adopt epoch 12
+        self.assertEqual(s.ds().get("known_epoch"), 10, s.ds())
+        self.assertEqual(s.ds().get("resume_epoch"), 10, s.ds())
+
+    def test_genuine_fence_on_unmounted_volume_is_not_accepted(self):
+        # local epoch equals the remote epoch, but the local state is marked fenced.
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        s.vol["status"] = "fenced"
+        s.save_vol()
+        orig = s.command
+
+        def command(cmd, env, timeout=120):
+            rc, out = orig(cmd, env, timeout)
+            c = [str(x) for x in cmd]
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0:
+                out = dict(out, fenced=True, mount_state="fenced")
+            return rc, out
+        s.command = command
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "after resume"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("promote", s.ops())
+        self.assertIn("paused_reason", s.ds(), s.ds())
+
+    def test_once_mode_resume_dataset_failback_unchanged_source_not_paused(self):
+        s = self.sim
+        s.idle_after_failback()
+        s.once = True
+        s.offline_resume()
+        s.at(5000)
+        s.run()
+        self.assertNotIn("paused_reason", s.ds(), s.ds())
+        self.assertEqual(s.ds().get("known_epoch"), 10, s.ds())
 
 
 if __name__ == "__main__":

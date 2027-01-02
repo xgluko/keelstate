@@ -195,38 +195,83 @@ def reconcile_resume_epoch(
     right away, using the existing read-only status check. It never mounts or promotes.
 
     The epoch is adopted only when the R2 owner is this host or absent, so an epoch
-    owned by another host is never adopted. resume_accept_epoch stays set: the next
-    guarded sync still needs it, because status reports fenced for an unmounted local
-    volume whose registry epoch is older than the remote epoch (legitimate failback).
-    A transient status failure or a foreign owner leaves known_epoch unchanged.
+    owned by another host is never adopted. The adopted epoch is remembered in
+    resume_epoch: the operator approved that epoch, and resume_accept_epoch then
+    authorizes only it. resume_accept_epoch stays set because the next guarded sync
+    still needs it: status reports fenced for an unmounted local volume whose registry
+    epoch is older than the remote epoch (legitimate failback).
+    A transient status failure or a foreign owner leaves known_epoch unchanged and
+    sets resume_reconcile_pending so a later cycle retries.
     """
     safe, reason, st_json = check_standby_epoch_guard(grailctl, cfg_path, ds_id, host_id, ds_state, env)
     if st_json.get("_transient"):
+        ds_state["resume_reconcile_pending"] = True
         return "deferred_transient", reason
     owner = st_json.get("r2_owner")
     if owner not in (None, host_id):
+        ds_state.pop("resume_reconcile_pending", None)
         return "rejected_foreign_owner", reason
     if st_json.get("r2_epoch") is None:
+        ds_state["resume_reconcile_pending"] = True
         return "deferred_no_epoch", reason
     ds_state["known_epoch"] = st_json.get("r2_epoch")
+    ds_state["resume_epoch"] = st_json.get("r2_epoch")
+    ds_state.pop("resume_reconcile_pending", None)
     return "adopted", reason
+
+
+def clear_resume_authorization(ds_state: Dict[str, Any]) -> None:
+    for key in ("resume_accept_epoch", "resume_epoch", "resume_reconcile_pending"):
+        ds_state.pop(key, None)
+
+
+def resume_epoch_matches(ds_state: Dict[str, Any], st_json: Dict[str, Any]) -> bool:
+    """A reconciled resume authorizes only the epoch it recorded."""
+    if "resume_epoch" not in ds_state:
+        return True
+    r2_epoch = st_json.get("r2_epoch")
+    return r2_epoch is not None and r2_epoch == ds_state.get("resume_epoch")
+
+
+def resume_accepts_epoch_move(
+    ds_state: Dict[str, Any], reason: str, st_json: Dict[str, Any], host_id: str
+) -> bool:
+    """epoch_moved_externally during an operator resume, only for the reconciled epoch."""
+    return bool(
+        ds_state.get("resume_accept_epoch")
+        and reason.startswith("epoch_moved_externally")
+        and st_json.get("r2_owner") in (None, host_id)
+        and resume_epoch_matches(ds_state, st_json)
+    )
 
 
 def resume_accepts_unmounted_fence(
     ds_state: Dict[str, Any], reason: str, st_json: Dict[str, Any], host_id: str
 ) -> bool:
-    """After a resume reconciled known_epoch, status may report local_mount_fenced
+    """After a resume reconciled known_epoch, status reports local_mount_fenced
     (remote epoch above the unmounted local registry epoch) instead of
     epoch_moved_externally. Accept it only for an operator resume, only when the R2
-    owner is this host or absent, only when the volume is not mounted here, and only
-    while the remote epoch is still the reconciled one."""
+    owner is this host or absent, only when the volume is not mounted here, only when
+    the remote epoch is exactly the reconciled one, and only when the fence comes from
+    that epoch mismatch: the local registry epoch is older than the remote epoch and
+    the local state is not itself marked fenced."""
     if not ds_state.get("resume_accept_epoch") or not reason.startswith("local_mount_fenced"):
+        return False
+    if "resume_epoch" not in ds_state:
         return False
     if st_json.get("r2_owner") not in (None, host_id) or st_json.get("mounted") is not False:
         return False
-    known = ds_state.get("known_epoch")
     r2_epoch = st_json.get("r2_epoch")
-    return known is not None and r2_epoch is not None and r2_epoch <= known
+    local_epoch = st_json.get("local_epoch")
+    if r2_epoch is None or r2_epoch != ds_state.get("resume_epoch"):
+        return False
+    if ds_state.get("known_epoch") != r2_epoch:
+        return False
+    if local_epoch is None or int(local_epoch) >= int(r2_epoch):
+        return False
+    if st_json.get("mount_state") == "fenced" or st_json.get("fenced_reason"):
+        return False
+    return True
 
 
 def check_standby_epoch_guard(
@@ -468,6 +513,7 @@ def main() -> int:
             state["datasets"][ds_id].pop("paused_reason", None)
             # Operator explicitly resumes after failback: accept the current epoch on next check.
             state["datasets"][ds_id]["resume_accept_epoch"] = True
+            state["datasets"][ds_id].pop("resume_epoch", None)
             state["datasets"][ds_id].pop("next_retry_ts", None)
             outcome, why = reconcile_resume_epoch(
                 args.grailctl, args.config, ds_id, host_id, state["datasets"][ds_id], env
@@ -886,15 +932,14 @@ def main() -> int:
             ds_st.setdefault("pitr_pending", {"since": pending, "snapshot_before": snap})
 
         safe, reason, status = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
-        if (not safe and ds_st.get("resume_accept_epoch") and reason.startswith("epoch_moved_externally")
-                and status.get("r2_owner") in (None, host_id)):
+        if not safe and resume_accepts_epoch_move(ds_st, reason, status, host_id):
             safe = True
         if not safe and resume_accepts_unmounted_fence(ds_st, reason, status, host_id):
             safe = True
         if ds_st.get("resume_accept_epoch") and safe and status.get("r2_owner") in (None, host_id):
             if status.get("r2_epoch") is not None:
                 ds_st["known_epoch"] = status.get("r2_epoch")
-            ds_st.pop("resume_accept_epoch", None)
+            clear_resume_authorization(ds_st)
         if not safe:
             if status.get("_transient"):
                 pitr_retry(ds_id, reason)
@@ -1048,13 +1093,13 @@ def main() -> int:
 
         # Standby epoch-move guard BEFORE any mount or write
         safe, reason, st_json = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
-        if not safe and ds_st.get("resume_accept_epoch") and (reason.startswith("epoch_moved_externally") or (reason.startswith("standby_took_over") and st_json.get("r2_owner") == host_id)):
+        if not safe and ds_st.get("resume_accept_epoch") and resume_epoch_matches(ds_st, st_json) and (reason.startswith("epoch_moved_externally") or (reason.startswith("standby_took_over") and st_json.get("r2_owner") == host_id)):
             safe = True
         if not safe and resume_accepts_unmounted_fence(ds_st, reason, st_json, host_id):
             safe = True
         if ds_st.get("resume_accept_epoch") and safe and st_json.get("r2_owner") in (None, host_id):
             ds_st["known_epoch"] = st_json.get("r2_epoch")
-            ds_st.pop("resume_accept_epoch", None)
+            clear_resume_authorization(ds_st)
         if not safe:
             if st_json.get("_transient"):
                 f = int(ds_st.get("failures", 0)) + 1
@@ -1286,6 +1331,22 @@ def main() -> int:
             "known_epoch": ds_st.get("known_epoch"),
         }
 
+    # Offline resume (daemon was stopped) only left resume_accept_epoch in the state file.
+    # A resume already reconciled to resume_epoch is not reconciled again, so a restart
+    # cannot silently adopt an epoch that moved after the operator resume.
+    startup_reconciled = False
+    for ds in datasets:
+        ds_id = ds["dataset_id"]
+        ds_st = state["datasets"].get(ds_id) or {}
+        if (ds_st.get("resume_accept_epoch") and "resume_epoch" not in ds_st
+                and ds_id not in args.resume_dataset):
+            outcome, why = reconcile_resume_epoch(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+            startup_reconciled = True
+            log_event(log_path, {"event": "resume_epoch_reconcile", "dataset": ds_id, "epoch_reconcile": outcome,
+                                 "reason": str(why)[:160], "known_epoch": ds_st.get("known_epoch"), "startup": True})
+    if startup_reconciled:
+        save_state(state_path, state)
+
     if args.mode == "once":
         now = time.time()
         ok_bud, used_a = check_budget_ok(now)
@@ -1305,7 +1366,11 @@ def main() -> int:
             if ds_st.get("last_sync_ts") and ds_st.get("last_fp") == fp and not ds_st.get("paused_reason"):
                 # Still run read-only epoch guard when explicitly checking in once mode?
                 # If mounted locally or checking standby safety, verify epoch didn't move:
-                safe, reason, _ = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+                safe, reason, pre_json = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+                if not safe and resume_accepts_epoch_move(ds_st, reason, pre_json, host_id):
+                    safe = True
+                if not safe and resume_accepts_unmounted_fence(ds_st, reason, pre_json, host_id):
+                    safe = True
                 if not safe:
                     ds_st["paused_reason"] = reason
                     ds_st["mounted"] = False
@@ -1352,16 +1417,6 @@ def main() -> int:
     state["heartbeat_ts"] = time.time()
     save_state(state_path, state)
 
-    # Offline resume (daemon was stopped) only left resume_accept_epoch in the state file.
-    for ds in datasets:
-        ds_id = ds["dataset_id"]
-        ds_st = state["datasets"].get(ds_id) or {}
-        if args.mode == "watch" and ds_st.get("resume_accept_epoch") and ds_id not in args.resume_dataset:
-            outcome, why = reconcile_resume_epoch(args.grailctl, args.config, ds_id, host_id, ds_st, env)
-            log_event(log_path, {"event": "resume_epoch_reconcile", "dataset": ds_id, "epoch_reconcile": outcome,
-                                 "reason": str(why)[:160], "known_epoch": ds_st.get("known_epoch"), "startup": True})
-    save_state(state_path, state)
-
     resume_req_path = state_path.parent / "resume-requests.json"
     while True:
         now = time.time()
@@ -1376,6 +1431,7 @@ def main() -> int:
                         if r_ds in state["datasets"]:
                             state["datasets"][r_ds].pop("paused_reason", None)
                             state["datasets"][r_ds]["resume_accept_epoch"] = True
+                            state["datasets"][r_ds].pop("resume_epoch", None)
                             state["datasets"][r_ds].pop("next_retry_ts", None)
                             state["datasets"][r_ds]["failures"] = 0
                             outcome, why = reconcile_resume_epoch(
@@ -1386,6 +1442,14 @@ def main() -> int:
                     save_state(state_path, state)
             except Exception:
                 pass
+        for ds in datasets:
+            ds_id = ds["dataset_id"]
+            ds_st = state["datasets"].get(ds_id) or {}
+            if ds_st.get("resume_accept_epoch") and ds_st.get("resume_reconcile_pending"):
+                outcome, why = reconcile_resume_epoch(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+                if outcome != "deferred_transient":
+                    log_event(log_path, {"event": "resume_epoch_reconcile", "dataset": ds_id, "epoch_reconcile": outcome,
+                                         "reason": str(why)[:160], "known_epoch": ds_st.get("known_epoch"), "retry": True})
         ok_bud, used_a = check_budget_ok(now)
         pitr_cycle_budget = bool(ok_bud)
         eff_interval = state.get("budget_effective_interval_secs") or args.min_sync_interval_secs
