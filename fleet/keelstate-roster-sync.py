@@ -283,7 +283,18 @@ def add_dataset_row(cfg, ds, row):
         cfg["datasets"][ds] = row
 
 
-def initialize(args, ds, host, *, allow_promote, remount=False):
+def verified_epoch(ds, host, rc, st):
+    epoch = st.get("r2_epoch")
+    if (rc or st.get("r2_ok") is not True or st.get("r2_owner") != host
+            or type(epoch) is not int or epoch <= 0 or st.get("local_epoch", epoch) != epoch
+            or st.get("healthy", True) is not True or st.get("ok", True) is not True
+            or st.get("reason") not in (None, "", "ok")
+            or any(st.get(k) for k in ("fenced", "degraded", "remount_required", "alert", "r2_error"))):
+        raise RuntimeError(f"{ds}: unsafe status rc={rc}")
+    return epoch
+
+
+def initialize(args, ds, host, *, allow_promote, remount=False, fence=None, persist=None):
     def run(cmd, *extra):
         r = subprocess.run([args.grailctl, cmd, "--config", args.config, "--dataset", ds, *extra, "--json"],
                            capture_output=True, timeout=120 if cmd == "promote" else 30)
@@ -295,36 +306,72 @@ def initialize(args, ds, host, *, allow_promote, remount=False):
             raise RuntimeError(f"{ds}: invalid {cmd} response")
         return r.returncode, authority_view(data) if cmd == "status" else data
 
+    def record(epoch, intent=False):
+        if persist is not None:
+            value = {"owner": host, "epoch": epoch}
+            if intent:
+                value["remounting"] = True
+            persist(value)
+
+    if remount:
+        if (not isinstance(fence, dict) or type(fence.get("epoch")) is not int or fence["epoch"] <= 0
+                or not isinstance(fence.get("owner"), str)):
+            raise RuntimeError(f"{ds}: no recorded onboarding owner and epoch, refusing to resume")
+        if fence["owner"] != host:
+            raise RuntimeError(f"{ds}: onboarding owner changed, refusing to resume")
+
     rc, st = run("status")
     fresh = (rc == 10 and st.get("reason") == "not_initialized") or (rc == 0 and st.get("zfs_uninitialized") is True)
+    promoted = None
     if (allow_promote and fresh and st.get("reason") == "not_initialized" and st.get("r2_ok") is True
             and "r2_owner" in st and st["r2_owner"] is None and "r2_epoch" in st and st["r2_epoch"] is None
             and st.get("local_epoch") is None and st.get("r2_generation") is None
             and st.get("mount_state", "unmounted") == "unmounted"
             and not any(st.get(k) for k in ("fenced", "mounted", "degraded", "remount_required", "r2_error", "alert"))):
-        rc, result = run("promote", "--expect-epoch", "0", "--profile", "mirror", "--reuse-if-owner")
-        if rc or result.get("ok") is not True:
+        rc, promoted = run("promote", "--expect-epoch", "0", "--profile", "mirror", "--reuse-if-owner")
+        if rc or promoted.get("ok") is not True:
             raise RuntimeError(f"{ds}: promote failed rc={rc}")
         rc, st = run("status")
-    epoch = st.get("r2_epoch")
-    if (rc or st.get("r2_ok") is not True or st.get("r2_owner") != host
-            or type(epoch) is not int or epoch <= 0 or st.get("local_epoch", epoch) != epoch
-            or st.get("healthy", True) is not True or st.get("ok", True) is not True
-            or st.get("reason") not in (None, "", "ok")
-            or any(st.get(k) for k in ("fenced", "degraded", "remount_required", "alert", "r2_error"))):
-        raise RuntimeError(f"{ds}: unsafe status rc={rc}")
+
+    if remount:
+        expected = fence["epoch"]
+        current = st.get("r2_epoch")
+        if st.get("r2_owner") != fence["owner"]:
+            raise RuntimeError(f"{ds}: owner changed since onboarding, refusing to resume")
+        allowed = [expected]
+        if fence.get("remounting") is True:
+            # A previous retry may have finished its fenced remount before saving the new epoch.
+            allowed.append(expected + 1)
+        if type(current) is not int or current not in allowed:
+            raise RuntimeError(f"{ds}: epoch changed since onboarding, refusing to resume")
+
+    epoch = verified_epoch(ds, host, rc, st)
+    if promoted is not None and "epoch" in promoted and promoted["epoch"] != epoch:
+        raise RuntimeError(f"{ds}: epoch changed after promotion")
     if st.get("mounted") is not True or st.get("mount_state", "mounted") != "mounted":
         if not remount:
             raise RuntimeError(f"{ds}: initialized but unmounted, restore mount before retry")
         # Onboarding unmounts each new dataset after its seed to free mount slots; remount it.
-        rc, result = run("promote", "--reuse-if-owner")
+        # The CAS on the recorded epoch keeps a takeover between status and promote from being stolen.
+        if fence.get("remounting") is True and epoch != fence["epoch"]:
+            raise RuntimeError(f"{ds}: previous remount outcome is unclear, restore mount before retry")
+        record(epoch, intent=True)
+        rc, result = run("promote", "--expect-epoch", str(epoch), "--profile", "mirror", "--reuse-if-owner")
         if rc or result.get("ok") is not True:
             raise RuntimeError(f"{ds}: remount failed rc={rc}")
         rc, st = run("status")
-        if (rc or st.get("r2_owner") != host or st.get("mounted") is not True
-                or st.get("mount_state", "mounted") != "mounted"
-                or any(st.get(k) for k in ("fenced", "degraded", "remount_required", "alert", "r2_error"))):
+        after = verified_epoch(ds, host, rc, st)
+        if st.get("mounted") is not True or st.get("mount_state", "mounted") != "mounted":
             raise RuntimeError(f"{ds}: unsafe status after remount rc={rc}")
+        if "epoch" in result:
+            matched = result["epoch"] == after and after in (epoch, epoch + 1)
+        else:
+            matched = after in (epoch, epoch + 1)
+        if not matched:
+            raise RuntimeError(f"{ds}: epoch changed after remount rc={rc}")
+        epoch = after
+    record(epoch)
+    return epoch
 
 
 def release_mount(args, ds):
@@ -527,6 +574,9 @@ def sync(args):
     seeds = set(pending.get("seeds", []))
     completed = pending.get("seeded", [])
     initialized = pending.get("initialized", [])
+    fences = pending.get("fences", {})
+    if not isinstance(fences, dict):
+        raise ValueError("invalid pending onboarding fences")
     if args.seed_new:
         state = Path(args.state_file)
         synced = json.loads(state.read_text()).get("datasets", {}) if state.exists() else {}
@@ -590,7 +640,7 @@ def sync(args):
     deploy_ok = True
     if args.apply and (changed or args.sync_standbys or pending):
         pending = dict(entries=new_entries, initialized=initialized, work=work, reactivate=bool(reactivating),
-                       seeds=sorted(seeds), seeded=completed, restart=restart)
+                       seeds=sorted(seeds), seeded=completed, restart=restart, fences=fences)
         try:
             if publish or seeds:
                 save(journal, pending)
@@ -608,10 +658,13 @@ def sync(args):
                         save(stage, mf)
                     done_seeds = []
                     for ds in new_ids:
-                        initialize(args, ds, host, allow_promote=ds not in initialized, remount=ds in initialized)
-                        if ds not in initialized:
-                            initialized.append(ds)
+                        def persist_fence(value, ds=ds):
+                            fences[ds] = value
+                            if ds not in initialized:
+                                initialized.append(ds)
                             save(journal, pending)
+                        initialize(args, ds, host, allow_promote=ds not in initialized, remount=ds in initialized,
+                                   fence=fences.get(ds), persist=persist_fence)
                         if ds in seeds:
                             seed(args, stage, ds, require_mounted=True)
                             seeded.append({"dataset_id": ds, "ok": True, "rc": 0})
@@ -633,7 +686,7 @@ def sync(args):
                         stage.unlink(missing_ok=True)
                 if publish:
                     save(mf_path, mf, Path(args.backup_dir) if args.backup_dir else mf_path.parent / "backups")
-                    pending.update(entries=[], initialized=[], work=[], reactivate=False, seeded=[])
+                    pending.update(entries=[], initialized=[], fences={}, work=[], reactivate=False, seeded=[])
                     save(journal, pending)
             if args.sync_standbys:
                 opts = ["-o", "ConnectTimeout=10", "-o", "BatchMode=yes"]
