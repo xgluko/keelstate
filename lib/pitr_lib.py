@@ -1969,6 +1969,8 @@ class PitrStore:
             def parallel_read(fn, paths):
                 nonlocal read_pool
                 if read_pool is not None:
+                    futures = []
+                    submit_error = None
                     try:
                         size = (len(paths) + 3) // 4
                         size = max(1, size)
@@ -1976,13 +1978,32 @@ class PitrStore:
                         def batch(items):
                             return [fn(path) for path in items]
 
-                        futures = [read_pool.submit(batch, paths[i:i + size])
-                                   for i in range(0, len(paths), size)]
-                    except RuntimeError:
+                        for i in range(0, len(paths), size):
+                            futures.append(read_pool.submit(batch, paths[i:i + size]))
+                    except RuntimeError as exc:
+                        submit_error = exc
+                    values: List[Any] = []
+                    errors: List[Exception] = []
+                    for future in futures:
+                        try:
+                            values.extend(future.result())
+                        except Exception as exc:  # collected; re-raised below
+                            errors.append(exc)
+                    if errors:
+                        # Inspect every submitted batch first: a non-retryable
+                        # failure must not be hidden by a transient error (e.g.
+                        # EMFILE) raised by another batch, nor by a failed
+                        # submission that falls back to serial reads.
+                        for exc in errors:
+                            if not (isinstance(exc, OSError) and exc.errno in _SQLITE_PROBE_TRANSIENT_ERRNOS):
+                                raise exc
+                    if submit_error is not None:
                         read_pool.shutdown(wait=True, cancel_futures=True)
                         read_pool = None
+                    elif errors:
+                        raise errors[0]
                     else:
-                        return [value for future in futures for value in future.result()]
+                        return values
                 return [fn(path) for path in paths]
 
             # Workspaces whose previous snapshot contained SQLite keep the original

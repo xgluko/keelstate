@@ -152,6 +152,59 @@ class SqliteProbeFailSafeTests(unittest.TestCase):
         self.assertTrue(files["f000"].get("sqlite"), "replaced database stored as a plain file")
         self.assertNotIn("f000-wal", files)
 
+    def test_parallel_probe_nonretryable_error_wins_over_transient(self):
+        # An EMFILE in an earlier batch must not hide an EIO in a later batch.
+        self.store.snapshot(str(self.src), full=True)
+        (self.src / "f000").write_bytes(b"changed")
+        real_open = os.open
+        seen = []
+
+        def opener(path, flags, *a, **k):
+            name = os.path.basename(str(path))
+            if name == "f010" and "f010" not in seen:
+                seen.append(name)
+                raise OSError(errno.EMFILE, "Too many open files")
+            if name == "f120" and "f120" not in seen:
+                # One-shot read error: a serial retry would succeed and, if the
+                # error were dropped, silently snapshot anyway.
+                seen.append(name)
+                raise OSError(errno.EIO, "Input/output error")
+            return real_open(path, flags, *a, **k)
+        with mock.patch.object(p, "_source_is_fuse", return_value=True), \
+                mock.patch.object(p.os, "open", side_effect=opener):
+            with self.assertRaises(p.SnapshotReadError) as cm:
+                self.store.snapshot(str(self.src))
+        self.assertIn("f010", seen)
+        self.assertIn("f120", seen)
+        self.assertIn("Input/output error", str(cm.exception))
+
+    def test_single_pass_missed_sidecar_probe_still_skips_sidecars(self):
+        # The preliminary sidecar-base probe reports "not a database" (for
+        # example the file was replaced later); the content check must still
+        # classify the database and drop its -wal/-shm.
+        real = p.is_sqlite_file
+        missed = []
+
+        def probe(path, vanished=None):
+            if str(path) == str(self.db):
+                missed.append(1)
+                return False
+            return real(path, vanished)
+        with mock.patch.object(p, "is_sqlite_file", side_effect=probe):
+            res = self.store.snapshot(str(self.src), full=True)
+        self.assertTrue(missed)
+        files, ub = self.files(res)
+        self.assertTrue(files["state.db"].get("sqlite"))
+        self.assertNotIn("state.db-wal", files)
+        self.assertNotIn("state.db-shm", files)
+        out = Path(self.tmp.name) / "restore"
+        self.store.restore(str(ub["txg"]), to_dir=str(out))
+        conn = sqlite3.connect(out / "state.db")
+        try:
+            self.assertEqual(conn.execute("select v from t").fetchall(), [("committed",)])
+        finally:
+            conn.close()
+
 
 class AffinityFallbackTests(unittest.TestCase):
     def test_compression_workers_fall_back_when_affinity_fails(self):
@@ -167,10 +220,15 @@ class AffinityFallbackTests(unittest.TestCase):
         reader = p._ChunkReader(b"k" * 32)
         manifest = {"files": [{"chunks": [["a", 0, 0, 2 * 1024 * 1024, 0], ["b", 0, 0, 10, 0]]}],
                     "referenced_packs": ["p"]}
-        with mock.patch.object(p.os, "sched_getaffinity", side_effect=PermissionError("blocked"), create=True):
-            reader.enable_parallel(manifest, {})
-        reader.close()
-
+        scope_token = p._RING_VERIFY_SCOPE.set({"readers": []})
+        try:
+            with mock.patch.object(p.os, "sched_getaffinity", side_effect=PermissionError("blocked"), create=True), \
+                    mock.patch.object(p.os, "cpu_count", return_value=4):
+                reader.enable_parallel(manifest, {})
+            self.assertEqual(getattr(reader, "workers", None), 4)
+        finally:
+            p._RING_VERIFY_SCOPE.reset(scope_token)
+            reader.close()
 
 class ReconcileAbbreviationTests(unittest.TestCase):
     def parse(self, *args):
