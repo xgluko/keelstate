@@ -13,7 +13,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 # Map "tests/test_name.py" to the reason CI does not run it.
-EXCLUDED = {}
+EXCLUDED = {
+    "tests/test_zfs_backend_integration.py": "live OpenZFS lab test (skips without KS_ZFS_LIVE_TEST); run on a Linux host with OpenZFS",
+    "tests/test_zfs_phase3_integration.py": "live OpenZFS lab test requiring zpool and root; run on a Linux host with OpenZFS",
+    "tests/test_zfs_round6_integration.py": "live OpenZFS lab test requiring zpool and root; run on a Linux host with OpenZFS",
+}
 
 PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 DURATION = re.compile(r"\d+(?:\.\d+)?[smhd]?")
