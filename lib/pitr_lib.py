@@ -10,6 +10,7 @@ v2.3.7 segment deletion and repacking remain 100% unblocked).
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import datetime
 import errno
@@ -2700,6 +2701,9 @@ class PitrStore:
         sqlite_verified: List[Dict[str, Any]] = []
         reconstructed_entries: List[Dict[str, Any]] = []
         seen_out_paths: set = set()
+        verify_tree: Dict[str, Any] = {}
+        verify_name_max: Optional[int] = None
+        verify_path_max: int = 4096
         syncer: Optional[_RestoreSyncer] = None
         syncfs_fd: Optional[int] = None
         try:
@@ -2750,14 +2754,58 @@ class PitrStore:
                 if out_path in seen_out_paths:
                     raise VerificationError(f"Duplicate path in manifest: {rel!r}")
                 seen_out_paths.add(out_path)
-                parent_dir = os.path.dirname(out_path)
-                if parent_dir not in created_dirs:
-                    os.makedirs(parent_dir, exist_ok=True)
-                    created_dirs.add(parent_dir)
+                if verify_only:
+                    if verify_name_max is None:
+                        try:
+                            verify_name_max = os.pathconf(stage_dir, "PC_NAME_MAX")
+                        except (AttributeError, OSError, ValueError):
+                            verify_name_max = 255
+                        if verify_name_max <= 0:
+                            verify_name_max = 255
+                        try:
+                            verify_path_max = os.pathconf(stage_dir, "PC_PATH_MAX")
+                        except (AttributeError, OSError, ValueError):
+                            verify_path_max = 4096
+                        if verify_path_max <= 0:
+                            verify_path_max = 4096
+                    if len(os.fsencode(out_path)) >= verify_path_max:
+                        raise VerificationError(f"Manifest path is too long: {rel!r}")
+
+                    # Writing each file used to fail when one manifest path was an
+                    # ancestor of another (a file and a directory with the same name).
+                    # Entries that are not written must still be rejected.
+                    # A component trie uses memory linear in the total path length.
+                    node = verify_tree
+                    parts = out_path[len(stage_abs) + 1:].split(os.sep)
+                    for part in parts[:-1]:
+                        child = node.get(part)
+                        if child is None:
+                            child = {}
+                            node[part] = child
+                        elif child is False:
+                            raise VerificationError(f"Manifest path is inside another file: {rel!r}")
+                        node = child
+                    if parts[-1] in node:
+                        raise VerificationError(f"Manifest path is a directory of another file: {rel!r}")
+                    node[parts[-1]] = False
+                # verify-only publishes nothing, so non-SQLite files are hashed and
+                # size-checked from the decoded chunks without writing a temp copy.
+                # SQLite files are still written because integrity_check reads the file.
+                materialize = not verify_only or bool(fe.get("sqlite"))
+                if not materialize:
+                    # Creating the file used to enforce filesystem name limits.
+                    for part in Path(norm).parts:
+                        if len(os.fsencode(part)) > verify_name_max:
+                            raise VerificationError(f"Manifest path component is too long: {rel!r}")
+                if materialize:
+                    parent_dir = os.path.dirname(out_path)
+                    if parent_dir not in created_dirs:
+                        os.makedirs(parent_dir, exist_ok=True)
+                        created_dirs.add(parent_dir)
 
                 h = hashlib.sha256()
                 written = 0
-                with open(out_path, "wb") as out_f:
+                with (open(out_path, "wb") if materialize else contextlib.nullcontext()) as out_f:
                     for ch_sha, p_idx, off, rlen, plen in fe["chunks"]:
                         pk = packs[p_idx]
                         if pk not in pack_cache:
@@ -2766,20 +2814,38 @@ class PitrStore:
                                 raise VerificationError(f"Failed to GET pack {pk} (HTTP {st})")
                             pack_cache[pk] = pb
                         raw = chunk_reader.read(pk, pack_cache[pk], off, ch_sha)
-                        out_f.write(raw)
+                        if out_f is not None:
+                            out_f.write(raw)
                         h.update(raw)
                         written += len(raw)
 
-                    out_f.flush()
+                    if out_f is not None:
+                        out_f.flush()
                     actual_sha = h.hexdigest()
                     if actual_sha != fe["sha256"] or written != int(fe["size"]):
                         raise VerificationError(f"Restored file verification failed for {rel}")
-                    os.chmod(out_path, int(fe["mode"]) & 0o777)
-                    if fe.get("mtime_ns"):
-                        try:
-                            os.utime(out_path, ns=(fe["mtime_ns"], fe["mtime_ns"]))
-                        except OSError:
-                            pass
+                    if materialize:
+                        os.chmod(out_path, int(fe["mode"]) & 0o777)
+                        if fe.get("mtime_ns"):
+                            try:
+                                os.utime(out_path, ns=(fe["mtime_ns"], fe["mtime_ns"]))
+                            except OSError:
+                                pass
+                    else:
+                        # Same metadata conversion as the chmod above, so a missing or
+                        # malformed mode still fails verify-only.
+                        int(fe["mode"]) & 0o777
+                        if fe.get("mtime_ns"):
+                            mtime_ns = fe["mtime_ns"]
+                            if isinstance(mtime_ns, float) or not isinstance(mtime_ns, int):
+                                raise TypeError(f"mtime_ns must be an integer, got {type(mtime_ns).__name__}")
+                            elif not -(2**63) <= mtime_ns < 2**63:
+                                # Unusual range: use the same conversion as restore on the
+                                # private staging directory, which is removed afterwards.
+                                try:
+                                    os.utime(stage_dir, ns=(mtime_ns, mtime_ns))
+                                except OSError:
+                                    pass
 
                     if fe.get("sqlite"):
                         ok, msg = verify_restored_sqlite(out_path)
