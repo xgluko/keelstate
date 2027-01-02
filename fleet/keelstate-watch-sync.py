@@ -41,9 +41,33 @@ DEFAULT_BUNDLE_REF = os.environ.get("KEELSTATE_BUNDLE_REF") or ""
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache"}
 
 
-def load_bundle_once(pp_bin: str, bundle_ref: str, retries: int = 3) -> Dict[str, str]:
+def resolve_fleet_backends(cfg: Dict[str, Any], datasets: List[Dict[str, Any]]) -> Dict[str, str]:
+    """Resolve effective backend ('s3_zerofs' or 'zfs') per active dataset using grailctl precedence."""
+    env_backend = os.environ.get("GRAIL_BACKEND")
+    top_backend = cfg.get("backend") if isinstance(cfg, dict) else None
+    raw_ds = cfg.get("datasets") if isinstance(cfg, dict) else None
+    by_id: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw_ds, list):
+        for item in raw_ds:
+            if isinstance(item, dict) and item.get("id"):
+                by_id[str(item["id"])] = item
+    elif isinstance(raw_ds, dict):
+        for k, v in raw_ds.items():
+            if isinstance(v, dict):
+                by_id[str(k)] = v
+    out: Dict[str, str] = {}
+    for d in datasets:
+        ds_id = str(d["dataset_id"])
+        row = by_id.get(ds_id) or {}
+        out[ds_id] = str(row.get("backend") or env_backend or top_backend or "s3_zerofs")
+    return out
+
+
+def load_bundle_once(pp_bin: str, bundle_ref: str, retries: int = 3, require_s3_creds: bool = True) -> Dict[str, str]:
     """Load GRAIL_BUNDLE once into child env with bounded exponential backoff. Never logs secrets."""
     env = os.environ.copy()
+    if not require_s3_creds:
+        return env
     if env.get("GRAIL_BUNDLE") or (env.get("AWS_ACCESS_KEY_ID") and env.get("AWS_SECRET_ACCESS_KEY") and (env.get("GRAIL_MASTER_KEY") or env.get("ZEROFS_PASSWORD"))):
         return env
     if not pp_bin or not bundle_ref:
@@ -391,11 +415,43 @@ def own_ambiguous_promotion(cfg_path: str, ds_id: str, host_id: str, ds_state: D
         return False
 
 
+def zfs_status_as_authority(st: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a backend=zfs status onto the authority fields the epoch guard reads.
+
+    S3 status carries r2_ok/r2_owner/r2_epoch/local_epoch. A ZFS dataset keeps its owner
+    record in the local epoch authority (owner_record) and its mounted epoch in the
+    org.keelstate:epoch property. Without this mapping every ZFS dataset in a mixed fleet
+    fails the guard as status_check_failed and is never synced. S3 status is returned as is.
+    """
+    if not isinstance(st, dict) or st.get("backend") != "zfs" or "r2_ok" in st:
+        return st
+    rec = st.get("owner_record") if isinstance(st.get("owner_record"), dict) else None
+    out = dict(st)
+    out["r2_ok"] = bool(st.get("ok"))
+    out["r2_owner"] = rec.get("owner") if rec else None
+    try:
+        out["r2_epoch"] = int(rec["epoch"]) if rec and rec.get("epoch") is not None else None
+    except (TypeError, ValueError):
+        out["r2_epoch"] = None
+    props = st.get("zfs_properties") if isinstance(st.get("zfs_properties"), dict) else {}
+    raw_local = props.get("org.keelstate:epoch")
+    try:
+        out["local_epoch"] = int(raw_local) if raw_local not in (None, "", "-") else None
+    except (TypeError, ValueError):
+        out["local_epoch"] = None
+    out.setdefault("mounted", False)
+    # A mounted dataset whose property epoch is behind the owner record lost ownership.
+    out["fenced"] = bool(out["mounted"] and out["local_epoch"] is not None
+                         and out["r2_epoch"] is not None and out["local_epoch"] < out["r2_epoch"])
+    return out
+
+
 def check_standby_epoch_guard(
     grailctl: str, cfg_path: str, ds_id: str, host_id: str, ds_state: Dict[str, Any], env: Dict[str, str]
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """Read-only S3 status check before sync/mount. Returns (safe_to_sync, reason, status_json)."""
     rc, st = run_json_cmd([grailctl, "status", "--config", cfg_path, "--dataset", ds_id, "--json"], env=env, timeout=30)
+    st = zfs_status_as_authority(st)
     if rc != 0 or not st.get("r2_ok"):
         return False, f"status_check_failed_rc={rc}", dict(st, _transient=True)
 
@@ -647,7 +703,10 @@ def main() -> int:
         return 9
     log_path = Path(args.log_file) if args.log_file else state_path.parent / "watch-sync-events.jsonl"
 
-    env = load_bundle_once(args.pp_bin, args.bundle_ref)
+    ds_backends = resolve_fleet_backends(cfg, datasets)
+    has_s3 = any(b != "zfs" for b in ds_backends.values()) if ds_backends else (str(os.environ.get("GRAIL_BACKEND") or cfg.get("backend") or "s3_zerofs") != "zfs")
+    s3_dataset_count = sum(1 for b in ds_backends.values() if b != "zfs")
+    env = load_bundle_once(args.pp_bin, args.bundle_ref, require_s3_creds=has_s3)
     state = load_state(state_path)
     log_event(log_path, {"event": "start", "pid": os.getpid(), "mode": args.mode})
 
@@ -671,6 +730,9 @@ def main() -> int:
             res["status"] = "fixed"
         elif not priority_ids:
             res = fallback_priority_cadence("no_priority_datasets")
+        elif not has_s3:
+            res = fallback_priority_cadence("zfs_only_fleet")
+            res["status"] = "fixed"
         else:
             cmd = [args.grailctl, "cadence", "--priority", "--config", args.config, "--json"]
             ua = state.get("budget_used_class_a")
@@ -707,6 +769,14 @@ def main() -> int:
     def check_budget_ok(now: float) -> Tuple[bool, int]:
         """Account-scope budget: prod fleet aggregate (all hosts, this prefix) + other local
         Keelstate ledgers on this host (canary registries). Rolls over cleanly on UTC month boundary."""
+        if not has_s3:
+            state["budget_tier"] = "normal"
+            state["budget_used_class_a"] = 0
+            state["budget_used_class_b"] = 0
+            state["budget_gc_reserve_class_a"] = 0
+            state["last_budget_check"] = now
+            state.pop("budget_usage_error", None)
+            return True, 0
         cur_month = _month()
         if state.get("budget_month") != cur_month:
             # Clean UTC monthly rollover: clear prior month's fleet totals and force immediate re-aggregate.
@@ -788,7 +858,7 @@ def main() -> int:
         import calendar, datetime as _dt
         today = _dt.datetime.now(_dt.timezone.utc).date()
         days_left = calendar.monthrange(today.year, today.month)[1] - today.day + 1
-        gc_reserve = len(datasets) * 256 * days_left
+        gc_reserve = s3_dataset_count * 256 * days_left
         used = used + gc_reserve
         state["budget_gc_reserve_class_a"] = gc_reserve
         state["last_budget_check"] = now
@@ -1563,6 +1633,7 @@ def main() -> int:
     # Reconcile actual FUSE mounts on startup (covers kill -9 crash recovery)
     def reconcile_mounts() -> None:
         live_mounts = set()
+        live_zfs_mounts = set()
         target_prefix = os.path.realpath(args.target_root).rstrip("/") + "/"
         try:
             with open("/proc/self/mountinfo", "r", encoding="utf-8") as mf_f:
@@ -1571,16 +1642,22 @@ def main() -> int:
                     if len(parts) != 2:
                         continue
                     left, right = parts[0].split(), parts[1].split()
-                    if len(left) >= 5 and right and (right[0].startswith("fuse") or "zerofs" in right[0].lower()):
+                    if len(left) >= 5 and right and (right[0].startswith("fuse") or "zerofs" in right[0].lower() or right[0] == "zfs"):
                         mp = left[4].replace("\\040", " ")
                         if mp.startswith(target_prefix):
-                            live_mounts.add(mp[len(target_prefix):].split("/", 1)[0])
+                            name = mp[len(target_prefix):].split("/", 1)[0]
+                            if right[0] == "zfs":
+                                live_zfs_mounts.add(name)
+                            else:
+                                live_mounts.add(name)
         except OSError:
             pass
         for ds in datasets:
             ds_id = ds["dataset_id"]
             ds_st = state["datasets"].setdefault(ds_id, {})
-            ds_st["mounted"] = ds_id in live_mounts
+            # S3 datasets keep the previous rule (FUSE/ZeroFS only); ZFS mounts count only for ZFS datasets.
+            ds_st["mounted"] = ds_id in live_mounts or (
+                ds_id in live_zfs_mounts and ds_backends.get(ds_id) == "zfs")
 
     # Continuous watch mode with debounce + max_dirty_age_secs
     reconcile_mounts()

@@ -23,6 +23,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -914,6 +915,13 @@ class ZfsStorageBackend:
             except Exception:
                 self.runner.run(["zfs", "set", "readonly=on", "org.keelstate:role=standby", ds_path], check=False)
                 raise
+        if (
+            isinstance(self.runner, SubprocessZfsRunner)
+            and self.runner.use_sudo
+            and hasattr(os, "geteuid")
+            and os.geteuid() != 0
+        ):
+            self._claim_root_owned_mountpoint(dataset, ds_path, mnt)
         return {
             "ok": True,
             "backend": "zfs",
@@ -925,6 +933,32 @@ class ZfsStorageBackend:
             "promote_id": promote_id,
             "readonly": False,
         }
+
+    def _claim_root_owned_mountpoint(self, dataset: str, ds_path: str, mnt: str) -> None:
+        """Give the unprivileged caller write access to a freshly promoted mountpoint.
+
+        With use_sudo the dataset root is created root:root, so the daemon cannot export into it.
+        The privileged helper (backends/zfs_claim_helper.py, run via sudo -n) opens the path with
+        O_NOFOLLOW|O_DIRECTORY, checks on that descriptor that it is a root-owned dataset root
+        mount of this Keelstate dataset, and fchowns the descriptor, all in one process.
+        """
+        helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zfs_claim_helper.py")
+        try:
+            r = subprocess.run(
+                ["sudo", "-n", sys.executable or "python3", helper, mnt, ds_path, dataset,
+                 str(os.getuid()), str(os.getgid())],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
+            )
+            try:
+                res = json.loads((r.stdout or "").strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                res = {"ok": False, "reason": f"helper_rc={r.returncode}"}
+        except (OSError, subprocess.TimeoutExpired) as e:
+            res = {"ok": False, "reason": type(e).__name__}
+        if not os.access(mnt, os.W_OK):
+            raise BackendOpError(
+                f"ZFS mountpoint '{mnt}' of '{dataset}' is not writable by uid {os.getuid()} after promote "
+                f"(claim: {res.get('reason')})")
 
     def _run_sqlite_pre_snapshot(self, mnt: str, sqlite_dbs: Optional[Sequence[Dict[str, Any]]]) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
@@ -939,6 +973,25 @@ class ZfsStorageBackend:
                 raise BackendOpError(f"SQLite backup integrity check failed for {src}: {msg}")
             results.append({"source": str(src), "dest": str(dst), "integrity": msg})
         return results
+
+    def _create_snapshot_unique(self, snap: str, props: Sequence[str]) -> str:
+        """Create snapshot snap; if that exact name already exists, retry with -r2, -r3, ...
+
+        Snapshot names carry a one-second timestamp and generation = owner generation + 1.
+        Two snapshots in the same second that both use the same next generation (for example a
+        flush and a history snapshot, or a retry after a crash between snapshot and
+        record_flush) collide, and the failed flush made the daemon back off. The optional
+        suffix is part of SNAP_NAME_RE, so listing, selectors and prune keep working.
+        """
+        for n in range(1, 50):
+            cand = snap if n == 1 else f"{snap}-r{n}"
+            r = self.runner.run(["zfs", "snapshot", *props, cand], check=False)
+            if r.returncode == 0:
+                return cand
+            err = (r.stderr or "").lower()
+            if "already exists" not in err:
+                raise BackendOpError(f"ZFS command failed (rc={r.returncode}): zfs snapshot {cand}: {(r.stderr or '').strip()}")
+        raise BackendOpError(f"Could not find a free snapshot name for '{snap}'")
 
     def _next_snap_name(self, ds_path: str, tier: str, epoch: int, generation: int, ts_override: Optional[str] = None) -> str:
         t = validate_zfs_component(tier.lower(), "tier")
@@ -976,12 +1029,10 @@ class ZfsStorageBackend:
             pass
         next_gen = int(owner_rec.get("generation", 0)) + 1
         snap = self._next_snap_name(ds_path, tier, epoch, next_gen)
-        self.runner.run([
-            "zfs", "snapshot",
+        snap = self._create_snapshot_unique(snap, [
             "-o", f"org.keelstate:epoch={epoch}",
             "-o", f"org.keelstate:owner={host_id}",
             "-o", f"org.keelstate:tier={tier}",
-            snap,
         ])
         snap_guid = self.get_prop(snap, "guid")
         updated = self.epoch_authority.record_flush(dataset, host_id, epoch, head_guid=snap_guid)
@@ -1034,12 +1085,10 @@ class ZfsStorageBackend:
             if owner_rec and int(owner_rec.get("epoch", 0)) == int(epoch) and owner_rec.get("owner") == host_id:
                 next_gen = int(owner_rec.get("generation", 0)) + 1
                 final_snap = self._next_snap_name(ds_path, "hot", epoch, next_gen)
-                self.runner.run([
-                    "zfs", "snapshot",
+                final_snap = self._create_snapshot_unique(final_snap, [
                     "-o", f"org.keelstate:epoch={epoch}",
                     "-o", f"org.keelstate:owner={host_id}",
                     "-o", "org.keelstate:tier=hot",
-                    final_snap,
                 ])
                 snap_guid = self.get_prop(final_snap, "guid")
                 self.epoch_authority.record_flush(dataset, host_id, epoch, head_guid=snap_guid)
@@ -1209,7 +1258,7 @@ class ZfsPitrBackend:
         if not snaps:
             raise BackendConfigError(f"No snapshots found for dataset '{self.dataset}'")
         sel = (selector or "latest").strip()
-        if sel == "latest":
+        if sel in ("latest", "head"):
             return snaps[0]
         if sel.startswith("@"):
             sel = sel[1:]
@@ -1221,6 +1270,29 @@ class ZfsPitrBackend:
             return matches[0]
         if len(matches) > 1:
             raise BackendConfigError(f"Ambiguous snapshot selector '{selector}' ({len(matches)} matches)")
+
+        # Time selector parity with S3 PITR: relative ("-30m", "-6h", "-3d") or ISO-8601/RFC3339.
+        # PITR floor semantics: latest snapshot with creation time <= target_dt.
+        target_dt: Optional[datetime.datetime] = None
+        m_rel = re.fullmatch(r"-(\d+(?:\.\d+)?)([smhdw])", sel.lower())
+        if m_rel:
+            mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[m_rel.group(2)]
+            delta = float(m_rel.group(1)) * mult
+            target_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=delta)
+        else:
+            try:
+                target_dt = _parse_rfc3339(sel)
+            except Exception:
+                target_dt = None
+        if target_dt is not None:
+            target_ts = target_dt.timestamp()
+            # snaps is sorted newest-first by (created_epoch, short_name)
+            for s in snaps:
+                if float(s["created_epoch"]) <= target_ts:
+                    return s
+            ts_fmt = target_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            raise BackendConfigError(f"No snapshot at or before {ts_fmt} for dataset '{self.dataset}'")
+
         raise BackendConfigError(f"Snapshot selector '{selector}' not found for dataset '{self.dataset}'")
 
     def snapshot(
@@ -1240,12 +1312,10 @@ class ZfsPitrBackend:
         if timestamp_override:
             ts_str = _parse_rfc3339(timestamp_override).strftime("%Y%m%dT%H%M%SZ")
         snap = self.storage._next_snap_name(ds_path, tier, epoch, gen + 1, ts_override=ts_str)
-        self.runner.run([
-            "zfs", "snapshot",
+        snap = self.storage._create_snapshot_unique(snap, [
             "-o", f"org.keelstate:epoch={epoch}",
             "-o", f"org.keelstate:owner={self.host_id}",
             "-o", f"org.keelstate:tier={tier}",
-            snap,
         ])
         guid = self.storage.get_prop(snap, "guid")
         return {
@@ -1476,12 +1546,10 @@ class ZfsPitrBackend:
             self.runner.run(["zfs", "mount", ds_path], check=False)
             raise
         fwd_snap = self.storage._next_snap_name(ds_path, "restore", epoch, gen + 1)
-        self.runner.run([
-            "zfs", "snapshot",
+        fwd_snap = self.storage._create_snapshot_unique(fwd_snap, [
             "-o", f"org.keelstate:epoch={epoch}",
             "-o", f"org.keelstate:owner={self.host_id}",
             "-o", f"org.keelstate:restored_from={snap['guid']}",
-            fwd_snap,
         ])
         return {
             "backend": "zfs",
