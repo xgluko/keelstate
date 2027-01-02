@@ -821,8 +821,7 @@ class Sweeper:
                         report["delete_outcome_unknown"] = key
                         # The failed DELETE may still complete later, so keep the copy.
                         self._note_quarantined(report, qkey)
-                        if self.store.list(key).get(key) is None:
-                            self._settle_after_delete(key, sid, qkey, meta, current, item, report)
+                        self._settle_after_delete(key, sid, qkey, meta, current, item, report)
                         raise
                     report["deleted"].append(item)
                     self._settle_after_delete(key, sid, qkey, meta, current, item, report)
