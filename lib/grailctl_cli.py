@@ -5352,6 +5352,15 @@ def build_parser(command: Optional[str] = None) -> "argparse.ArgumentParser":
     sp_prof.add_argument("--target-dataset", default=None, help="Full ZFS dataset path for apply")
     sp_prof.add_argument("--execute", action="store_true", help="Apply for real (default: dry-run)")
 
+    # Dispatched before argparse (see main()); listed here so that --help shows them.
+    for _name, _help in (
+        ("zfs-doctor", "ZFS backend: read-only health check (own options; see zfs-doctor --help)"),
+        ("zfs-dedup-advisor", "ZFS backend: dedup/reflink advisor, advisory only (own options; see zfs-dedup-advisor --help)"),
+        ("zfs-migrate", "ZFS backend: migrate one dataset between S3/ZeroFS and ZFS, experimental (see zfs-migrate --help)"),
+        ("zfs-tune", "ZFS backend: ARC/property auto-tuner (see zfs-tune --help)"),
+    ):
+        sub.add_parser(_name, help=_help, add_help=False)
+
     return p
 
 
@@ -5965,7 +5974,10 @@ def _dispatch_zfs_backend(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             if not snap_short:
                 ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                 snap_short = f"ks-repl-{ts}"
-                storage.runner.run(["zfs", "snapshot", make_snapshot_name(src_ds, snap_short)])
+                # Names carry a one-second timestamp: a second replicate in the same second
+                # collided ("dataset already exists"). Retry with -r2, -r3, ... like PITR snapshots.
+                snap_short = storage._create_snapshot_unique(
+                    make_snapshot_name(src_ds, snap_short), []).split("@", 1)[1]
             use_sudo = bool((cfg.get("zfs") or {}).get("use_sudo", False))
             dst_runner = SshZfsRunner(args.ssh_target, use_sudo=use_sudo) if args.ssh_target else storage.runner
             try:

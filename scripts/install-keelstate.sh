@@ -47,6 +47,14 @@ mkdir -p "$PREFIX/bin" "$PREFIX/lib" "$PREFIX/scripts" "$BIN_LINK_DIR"
 for f in "$SRC_DIR"/lib/*.py; do
   install -m 644 "$f" "$PREFIX/lib/$(basename "$f")"
 done
+# ZFS backend modules and data files (lib/backends) and the zfs-migrate implementation (tools/ks_migrate).
+mkdir -p "$PREFIX/lib/backends" "$PREFIX/tools/ks_migrate"
+for f in "$SRC_DIR"/lib/backends/*.py "$SRC_DIR"/lib/backends/*.json; do
+  [[ -f "$f" ]] && install -m 644 "$f" "$PREFIX/lib/backends/$(basename "$f")"
+done
+for f in "$SRC_DIR"/tools/ks_migrate/*.py; do
+  [[ -f "$f" ]] && install -m 644 "$f" "$PREFIX/tools/ks_migrate/$(basename "$f")"
+done
 for f in bin/grailctl bin/keelstate bin/bot-ws; do
   install -m 755 "$SRC_DIR/$f" "$PREFIX/$f"
 done
