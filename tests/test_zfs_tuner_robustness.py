@@ -91,6 +91,45 @@ class TestLowDiskPreflight(unittest.TestCase):
                 self.assertEqual(resolved, Path(td).resolve())
 
 
+    def test_sparse_scratch_accepts_normal_setup_with_less_than_virtual_capacity(self) -> None:
+        class PreflightPassed(Exception):
+            pass
+
+        roles = {"p/data": {"role": "hot", "total_bytes": 100 * t.MIB, "file_count": 200}}
+
+        def attempt(free_mib):
+            fake = mock.Mock(f_bavail=free_mib * 256, f_frsize=4096)
+            with tempfile.TemporaryDirectory() as td:
+                original = t.check_scratch_storage
+
+                def check(*args, **kwargs):
+                    original(*args, **kwargs)
+                    raise PreflightPassed()
+
+                with mock.patch.object(t, "_pool_imported", return_value=False), \
+                     mock.patch.object(t, "_mount_info", return_value=(td, "ext4", "/dev/sda1")), \
+                     mock.patch.object(t, "check_scratch_storage", side_effect=check), \
+                     mock.patch.object(os, "statvfs", return_value=fake):
+                    t.create_scratch_replay(roles, "ks_preflight_test_pool", Path(td), Path(td) / "journal", {})
+
+        # The sparse image is 2 GiB, but a 100 MiB replay fits comfortably in 1 GiB.
+        with self.assertRaises(PreflightPassed):
+            attempt(1024)
+        with self.assertRaisesRegex(RuntimeError, "Insufficient free space"):
+            attempt(200)
+
+    def test_scratch_estimate_accounts_for_property_rewrites(self) -> None:
+        roles = {"p/data": {"total_bytes": 512 * t.MIB, "file_count": 100}}
+        with mock.patch.object(t, "SCRATCH_COPY_REAL", False):
+            normal = t.estimate_scratch_free_bytes(roles, 2 * t.GIB)
+            self.assertEqual(t.estimate_scratch_free_bytes(roles, 2 * t.GIB, tune_props=True), normal)
+        with mock.patch.object(t, "SCRATCH_COPY_REAL", True):
+            tuning = t.estimate_scratch_free_bytes(roles, 2 * t.GIB, tune_props=True)
+        self.assertGreaterEqual(normal, 512 * t.MIB)
+        self.assertLess(normal, 2 * t.GIB)
+        self.assertGreater(tuning, normal + 512 * t.MIB)
+        self.assertLessEqual(t.estimate_scratch_free_bytes({"p": {"total_bytes": 10 * t.GIB}}, 2 * t.GIB), 2 * t.GIB + 128 * t.MIB)
+
 class TestMonotonicVdevBytesRead(unittest.TestCase):
     def test_reads_cumulative_arc_and_direct_bytes_from_iostats(self) -> None:
         with tempfile.TemporaryDirectory() as td:

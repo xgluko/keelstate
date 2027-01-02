@@ -3510,7 +3510,19 @@ def verify_scratch_mount(ds):
 SCRATCH_COPY_REAL = False
 
 
-def create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path, journal_state, max_scratch_gb=12):
+def estimate_scratch_free_bytes(dataset_roles, virtual_bytes: int, tune_props: bool = False) -> int:
+    """Estimate physical space needed by the sparse scratch image, not its virtual capacity."""
+    total = sum(max(0, int(info.get("total_bytes", 0) or 0)) for info in dataset_roles.values())
+    files = sum(max(0, int(info.get("file_count", 0) or 0)) for info in dataset_roles.values())
+    required = 128 * MIB + total + total // 8 + files * 4096
+    if tune_props and SCRATCH_COPY_REAL:
+        largest = max([max(0, int(info.get("total_bytes", 0) or 0)) for info in dataset_roles.values()] or [0])
+        # One rewritten arm is resident at a time; allow for COW rewrites and metadata.
+        required += 128 * MIB + largest + total // 4
+    return min(required, virtual_bytes + 128 * MIB)
+
+
+def create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path, journal_state, max_scratch_gb=12, tune_props: bool = False):
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", scratch_pool):
         raise RuntimeError("Invalid scratch pool name: %s" % scratch_pool)
     user_pools = {ds.split("/")[0] for ds in dataset_roles}
@@ -3523,7 +3535,7 @@ def create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path
     need_gb = int(sum(sizes.values()) / GIB * 1.6) + 2
     if need_gb > max_scratch_gb:
         raise RuntimeError("Replay needs ~%d GiB scratch, above limit %d GiB" % (need_gb, max_scratch_gb))
-    check_scratch_storage(scratch_dir, min_free_bytes=need_gb * GIB + 256 * MIB)
+    check_scratch_storage(scratch_dir, min_free_bytes=estimate_scratch_free_bytes(dataset_roles, need_gb * GIB, tune_props=tune_props))
     scratch_dir = Path(scratch_dir).absolute()
     scratch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     st = os.lstat(scratch_dir)
@@ -3806,7 +3818,7 @@ def run_auto_verify_pipeline(
             throttle_cg = None
             bench_map = {ds: ds for ds in datasets}
             if not in_place_lab:
-                scratch = create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path, journal_state)
+                scratch = create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path, journal_state, tune_props=tune_props)
                 bench_map = scratch["mapping"]
                 for cand in candidates:
                     cand["dataset_props_user"] = cand["dataset_props"]
