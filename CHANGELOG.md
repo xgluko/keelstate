@@ -11,6 +11,9 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 - Security: ZFS backend hardening — validate gate helper pool/scope/commands/recv argv, use private mktemp dir for remote SSH gate helper, block nested destination symlinks in restore while preserving snapshot symlinks, restrict zfs-tune apply/rollback properties and paths with scratch ownership checks, use mkstemp/O_NOFOLLOW for tuner temp and lock files, and sanitize secret environment variables across ZFS subprocesses.
 
 ### Fixed
+- SQLite lane restore checkpoints an existing destination database before removing its WAL or journal, so a crash during publication leaves either the complete previous database or the restored one. Destinations that are not readable SQLite databases keep a durable undo record of their sidecars.
+- SQLite lane shippers without a state file reconcile with remote storage before appending WAL, so newly shipped commits are not left in an older generation.
+- Fleet merge-back reports standby symlinks as conflicts instead of deleting the corresponding live files; migrate export keeps the last replicated copy of files or directories replaced by symlinks.
 - `zfs-tune plan` uses the dedup advisor's rules (schema 3.0, vendored `dedup_rules.json`) instead of legacy thresholds; the Pareto dominance check is a callable `pareto_front()`.
 - `bot-ws` honours `ks_backend_guard` from the config file (`GRAIL_KS_BACKEND_GUARD` still takes precedence).
 - `grailctl replicate` without `--snapshot` no longer fails with `NameError` (`datetime` was not imported).
