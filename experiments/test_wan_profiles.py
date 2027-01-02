@@ -2,7 +2,8 @@
 """
 WAN Latency Benchmarks & Regression Suite (R17-R20) for ZFS-on-S3 (ZeroFS + bot-ws).
 Single-command run: python3 ./experiments/test_wan_profiles.py
-Outputs JSON report to ./experiments/wan-report.json
+Builds the local WAN proxy if needed. Use --report PATH to save a JSON report.
+The obsolete remote probe runs only with --remote.
 """
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -24,12 +25,13 @@ import time
 import traceback
 import urllib.request
 
-BOT_WS = "./bin/bot-ws"
-ZEROFS = "./bin/zerofs"
-WAN_PROXY = "./bin/wan-s3-proxy"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BOT_WS = os.path.join(ROOT, "bin", "bot-ws")
+ZEROFS = os.path.join(ROOT, "bin", "zerofs")
+WAN_PROXY = os.path.join(ROOT, "bin", "wan-s3-proxy")
 RCLONE = "rclone"
 REMOTESSH = "<SSH_KEY_PATH>"
-REPORT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wan-report.json")
+REPORT_PATH = None
 
 AK = "wanak"
 SK = "wansk"
@@ -119,7 +121,17 @@ def run_bot_ws(args: list, env: dict, check: bool = True, timeout: float = 120.0
     return r.returncode, parsed, r.stdout, r.stderr
 
 
-LOCAL_ONLY = "--local-only" in sys.argv and __name__ == "__main__"
+REMOTE = False
+LOCAL_ONLY = False
+
+
+def parse_args():
+    import argparse
+    parser = argparse.ArgumentParser(description="Local WAN latency regression tests")
+    parser.add_argument("--local-only", action="store_true", help="run only the zero-latency R17 profile")
+    parser.add_argument("--remote", action="store_true", help="also run the optional R20 remote probe")
+    parser.add_argument("--report", help="write the JSON report to this path")
+    return parser.parse_args()
 _wan_runtime = {}
 
 
@@ -296,10 +308,30 @@ def run_r20_remote_probe() -> dict:
     }
 
 
+def ensure_proxy():
+    global WAN_PROXY
+    if os.path.lexists(WAN_PROXY):
+        if not (os.path.isfile(WAN_PROXY) and os.access(WAN_PROXY, os.X_OK)):
+            raise RuntimeError(f"WAN proxy is not an executable file: {WAN_PROXY}")
+        return
+    go = shutil.which("go")
+    if not go:
+        raise RuntimeError("WAN proxy is missing and Go is required to build tools/wan-s3-proxy (Go 1.24 or later)")
+    build_dir = _proc.mkdtemp(prefix="keelstate-wan-build-")
+    output = os.path.join(build_dir, "wan-s3-proxy")
+    env = dict(os.environ, GOPROXY="off", GOSUMDB="off", GOTOOLCHAIN="local")
+    print("[INFO] Building WAN proxy from tools/wan-s3-proxy", flush=True)
+    subprocess.run([go, "build", "-p", "2", "-o", output, "."],
+                   cwd=os.path.join(ROOT, "tools", "wan-s3-proxy"),
+                   env=env, check=True, timeout=180)
+    WAN_PROXY = output
+
+
 def main() -> int:
     global PROFILES
     if LOCAL_ONLY:
         PROFILES = [p for p in PROFILES if p["id"] == "local_0ms"]
+    ensure_proxy()
     t_start = time.monotonic()
     workdir = _proc.mkdtemp(prefix="zfs-s3-wan-")
     s3_dir = os.path.join(workdir, "s3data")
@@ -568,7 +600,16 @@ def main() -> int:
                     f.write("base-line-1\nbase-line-2\n")
                 with open(os.path.join(mnt_a, "docs/delme.txt"), "w") as f:
                     f.write("delete-me-in-branch\n")
-                run_bot_ws(["checkpoint", "create", ws_name, "c0", "--json"], env_a)
+                env_a.pop("BOT_WS_ALLOW_EXPERIMENTAL_BRANCHES", None)
+                rc_default, _, _, err_default = run_bot_ws(
+                    ["checkpoint", "create", ws_name, "c0", "--json"], env_a, check=False,
+                )
+                if rc_default != 2 or "--allow-persistent-checkpoint" not in err_default:
+                    raise RuntimeError(f"Default persistent checkpoint creation was not rejected: rc={rc_default} stderr={err_default}")
+                run_bot_ws(["checkpoint", "--allow-persistent-checkpoint", "create", ws_name, "c0", "--json"], env_a)
+                # R19 explicitly exercises the experimental branch feature.
+                env_a["BOT_WS_ALLOW_EXPERIMENTAL_BRANCHES"] = "1"
+                env_b["BOT_WS_ALLOW_EXPERIMENTAL_BRANCHES"] = "1"
 
                 # 1. branch create
                 proxy.reset_stats()
@@ -701,8 +742,11 @@ def main() -> int:
         }
 
         # ==================== R20: Live box <-> remote host WAN Probe ====================
-        print("[INFO] Running R20 live box <-> remote host WAN probe...", flush=True)
-        r20_res = run_r20_remote_probe()
+        if REMOTE:
+            print("[INFO] Running R20 live box <-> remote host WAN probe...", flush=True)
+            r20_res = run_r20_remote_probe()
+        else:
+            r20_res = {"status": "SKIP", "reason": "optional remote probe; enable with --remote"}
         report["results"]["R20"] = r20_res
         print(f"[R20] {json.dumps(r20_res)}", flush=True)
 
@@ -759,16 +803,25 @@ def main() -> int:
             "mem_available_end_gib": read_mem_available_gib(),
             "total_elapsed_s": round(time.monotonic() - t_start, 2),
         }
-        with open(REPORT_PATH, "w") as f:
-            json.dump(report, f, indent=2)
-        print(f"[DONE] Report saved to {REPORT_PATH} in {report['teardown']['total_elapsed_s']}s, MemAvail={report['teardown']['mem_available_end_gib']} GiB", flush=True)
+        if REPORT_PATH:
+            with open(REPORT_PATH, "w") as f:
+                json.dump(report, f, indent=2)
+            print(f"[DONE] Report saved to {REPORT_PATH} in {report['teardown']['total_elapsed_s']}s, MemAvail={report['teardown']['mem_available_end_gib']} GiB", flush=True)
 
-    statuses = [v.get("status", "FAIL") for v in report["results"].values()]
-    return 0 if all(s.startswith("PASS") for s in statuses) and "fatal_error" not in report else 1
+    statuses = [
+        v.get("status", "FAIL") for k, v in report["results"].items()
+        if not (k == "R20" and not REMOTE and v.get("status") == "SKIP")
+    ]
+    expected = {"R17"} if LOCAL_ONLY else {"R17", "R18", "R19", "R20"}
+    complete = expected.issubset(report["results"])
+    clean = (report["teardown"]["workdir_removed"] and report["teardown"]["leftover_mounts"] == 0)
+    return 0 if complete and clean and all(s.startswith("PASS") for s in statuses) and "fatal_error" not in report else 1
 
 
 if __name__ == "__main__":
-    if LOCAL_ONLY:
-        BOT_WS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "bot-ws")
+    args = parse_args()
+    LOCAL_ONLY = args.local_only
+    REMOTE = args.remote
+    REPORT_PATH = args.report
     with _proc.session():
         sys.exit(main())

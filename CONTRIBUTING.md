@@ -27,6 +27,25 @@ Thanks for helping improve Keelstate. Please follow the [Code of Conduct](CODE_O
    ```
 
    The full set of checks is in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+   Compatibility and experimental integration tests use a local S3 server and
+   require stock ZeroFS at ./bin/zerofs:
+
+   ```bash
+   git fetch --no-tags --depth=1 origin 1ed285d6bc3b289056a6d6ee603afea566d22612
+   python3 tests/test_upgrade_rollback.py
+   python3 experiments/test_cost2_pagination.py
+   python3 experiments/test_wan_profiles.py
+   ```
+
+   The upgrade test checks datasets created by pinned v0.1.2 and by the current
+   checkout, with and without PITR, including fencing, crash recovery, and
+   snapshot restoration. The cost experiments run their stock checks when
+   `bin/zerofs-patched` is absent and explicitly report skipped patched checks.
+   Pass `--require-patched` to require the full comparison.
+   The WAN test builds its proxy automatically if `bin/wan-s3-proxy` is absent
+   (requires Go 1.24+). These experimental tests save JSON reports only when
+   given `--report PATH`, leaving the recorded reports in the repository unchanged.
 5. Open a pull request against `main`, describe what changed and how you tested it, and make sure CI passes.
 
 ## License
