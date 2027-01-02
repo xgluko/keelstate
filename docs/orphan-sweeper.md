@@ -64,7 +64,9 @@ If a DELETE fails with an unknown outcome, its quarantine copy is kept, because
 the DELETE may still complete later. Copies are created only if absent, and a copy that
 fails verification is removed again. Before expiring a copy whose segment is missing, the sweeper
 re-reads ownership, metadata and references; if the segment exists again, the
-copy is removed only when both are byte-identical.
+copy is never removed while the segment exists, because the copy may belong to a
+deletion that is still in progress. The retention period is counted from an
+empty marker `<copy>.retained` written after the DELETE.
 
 Each deletion adds one copy, a listing, verification reads and the post-delete
 checks, so an apply run uses more Class A requests than before.

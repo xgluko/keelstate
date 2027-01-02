@@ -25,6 +25,7 @@ import s3_epoch
 MIN_GRACE = 600.0
 VERIFIED_SUFFIX = ".verified"
 RESTORE_MAX_BYTES = 256 << 20
+RETAINED_SUFFIX = ".retained"
 DEFAULT_GRACE = 3600.0
 SEGMENT_RE = re.compile(r"([0-9a-f]{2})/([0-9a-f]{16})/([0-9a-f]{16})")
 MANIFEST_RE = re.compile(r"([0-9]{20})\.manifest")
@@ -566,8 +567,16 @@ class Sweeper:
         groups = {}
         listed = self.store.list(self.quarantine_root)
         markers = {k for k in listed if k.endswith(VERIFIED_SUFFIX)}
+        retained = {k[:-len(RETAINED_SUFFIX)]: listed[k] for k in listed if k.endswith(RETAINED_SUFFIX)}
         # Validate the whole listing before any cleanup.
         for qkey, qmeta in sorted(listed.items()):
+            if qkey.endswith(RETAINED_SUFFIX):
+                rrel = qkey[:-len(RETAINED_SUFFIX)][len(self.quarantine_root):]
+                rsuffix, _, rgen = rrel.rpartition("/")
+                require(parse_segment(rsuffix) is not None and re.fullmatch(r"[0-9a-f]{16}", rgen)
+                        and qmeta["size"] == 0,
+                        f"unrecognized object in quarantine: {qkey}")
+                continue
             if qkey in markers:
                 mrel = qkey[:-len(VERIFIED_SUFFIX)][len(self.quarantine_root):]
                 msuffix, _, mgen = mrel.rpartition("/")
@@ -579,17 +588,22 @@ class Sweeper:
             require(parse_segment(suffix) is not None and re.fullmatch(r"[0-9a-f]{16}", gen),
                     f"unrecognized object in quarantine: {qkey}")
         for qkey, qmeta in sorted(listed.items()):
-            if qkey in markers:
+            if qkey in markers or qkey.endswith(RETAINED_SUFFIX):
                 continue
             suffix = qkey[len(self.quarantine_root):].rpartition("/")[0]
             if qkey + VERIFIED_SUFFIX not in markers:
                 # Never verified (interrupted or failed verification): not a recovery source.
-                if self.clock() - qmeta["mtime"] >= grace:
+                suffix = qkey[len(self.quarantine_root):].rpartition("/")[0]
+                if (self.clock() - qmeta["mtime"] >= grace
+                        and self.store.list(seg_prefix + suffix).get(seg_prefix + suffix) is None):
                     self.store.delete(qkey)
                     report["quarantine_expired"].append(qkey)
                 else:
                     self._note_quarantined(report, qkey)
                 continue
+            if qkey in retained:
+                # Retention counts from after the deletion.
+                qmeta = dict(qmeta, mtime=max(qmeta["mtime"], retained[qkey]["mtime"]))
             groups.setdefault(suffix, []).append((qkey, qmeta))
         for marker in sorted(markers):
             if marker[:-len(VERIFIED_SUFFIX)] not in listed:
@@ -620,10 +634,10 @@ class Sweeper:
                     continue
                 present = self.store.list(key).get(key)
                 if present is not None:
-                    # The segment exists again: drop the copy only if it is identical.
-                    if present["size"] != qmeta["size"] or not self.store.same_content(key, qkey, qmeta["size"]):
-                        self._note_quarantined(report, qkey)
-                        continue
+                    # Never expire a copy while its segment exists: the copy may
+                    # belong to a deletion that is still in progress.
+                    self._note_quarantined(report, qkey)
+                    continue
                 else:
                     # Re-read state immediately before dropping a copy.
                     fresh = self.snapshot(snap)
@@ -635,6 +649,8 @@ class Sweeper:
                     self._check_signature(snap, self.snapshot(snap))
                 self.store.delete(qkey)
                 self.store.delete(qkey + VERIFIED_SUFFIX)
+                if qkey in retained:
+                    self.store.delete(qkey + RETAINED_SUFFIX)
                 report["quarantine_expired"].append(qkey)
 
     @staticmethod
@@ -659,6 +675,12 @@ class Sweeper:
         except Exception:
             self._undo(key, qkey, meta, item, report)
             raise
+        if present is None:
+            # Start the retention period after the deletion.
+            try:
+                self.store.put_empty(qkey + RETAINED_SUFFIX)
+            except Exception:
+                pass  # Without it, retention counts from the copy time (earlier).
         if present is not None:
             # The DELETE did not happen, or the key was written again.
             if item in report["deleted"]:
