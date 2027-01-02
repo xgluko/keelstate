@@ -695,7 +695,21 @@ def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[
             ) or 1000,
         },
         "raw_datasets": raw.get("datasets") or [],
+        "backend": (
+            getattr(args, "backend", None)
+            or os.environ.get("GRAIL_BACKEND")
+            or raw.get("backend")
+            or "s3_zerofs"
+        ),
+        "zfs": raw.get("zfs") if isinstance(raw.get("zfs"), dict) else {},
     }
+    cfg["ks_backend_guard"] = _ks_guard_enabled(os.environ.get("GRAIL_KS_BACKEND_GUARD", raw.get("ks_backend_guard")))
+    if cfg["backend"] not in ("s3_zerofs", "zfs"):
+        raise GrailError(
+            f"Unsupported backend {cfg['backend']!r}; expected 's3_zerofs' or 'zfs'",
+            exit_code=2,
+            reason="invalid_config",
+        )
     if getattr(args, "cmd", None) not in ("status", "flush", "unmount"):
         import rpo_policy
         cfg["rpo"] = rpo_policy.resolve_rpo_config(raw, ds)
@@ -705,7 +719,7 @@ def _resolve_config(args, dataset_override: Optional[str] = None) -> Tuple[Dict[
 
 def _maybe_reexec_via_pp(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> None:
     """If secrets are not in env and --env-file or credential_ref/password_ref/r2-config exist, resolve via pp run --env-file."""
-    if args.cmd in ("unmount", "provision-password", "cadence") or os.environ.get("GRAIL_PP_RESOLVED") == "1":
+    if cfg.get("backend") == "zfs" or args.cmd in ("unmount", "provision-password", "cadence") or os.environ.get("GRAIL_PP_RESOLVED") == "1":
         return
     need_ak_sk = not (cfg["access_key"] and cfg["secret_key"])
     need_pw = (args.cmd in ("preflight", "promote", "reconcile", "sqlite-lane")) and not cfg["password"]
@@ -1777,6 +1791,8 @@ def cmd_promote(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         except s3_epoch.S3EpochError as e:
             raise GrailError(str(e), exit_code=e.exit_code, reason="s3_error") from e
 
+        if cfg.get("ks_backend_guard"):
+            _check_ks_backend_record(prev_rec, cfg.get("backend") or "s3_zerofs", dataset_id, "promote")
         cur_owner_ep = int(prev_rec.get("epoch", 0)) if prev_rec else 0
         if args.expect_epoch is not None and cur_owner_ep != args.expect_epoch:
             raise GrailError(
@@ -4829,6 +4845,9 @@ def _run_history(args, cfg):
         st = lib.read_json_safe(_state_path(cfg, dataset_id)) or {}
         if st.get("epoch") is not None:
             expected_epoch = int(st["epoch"])
+    if action == "snapshot" and check_epoch and expected_epoch is None and cfg.get("ks_backend_guard"):
+        raise GrailError(f"history snapshot for '{dataset_id}' requires the writer's epoch "
+                         "(no local epoch state and no --expected-epoch)", exit_code=4, reason="epoch_required")
 
     pstore = _make_pitr_store(cfg, dataset_id, check_epoch=check_epoch)
     try:
@@ -4842,6 +4861,7 @@ def _run_history(args, cfg):
                 verify_chunks=args.verify_chunks,
             )
         elif action == "snapshot":
+            _enforce_ks_backend_binding(cfg, dataset_id, "history snapshot", tolerate_s3_errors=not check_epoch)
             _refuse_unmounted_snapshot_source(cfg, dataset_id, args.source)
             res = pstore.snapshot(
                 args.source,
@@ -5079,6 +5099,7 @@ def build_parser(command: Optional[str] = None) -> "argparse.ArgumentParser":
         sp.add_argument("--runtime-dir", default=None)
         sp.add_argument("--mount-root", default=None)
         sp.add_argument("--guard-mode", default=None, choices=["auto", "sudo", "rootless", "none"])
+        sp.add_argument("--backend", default=None, choices=["s3_zerofs", "zfs"], help="Storage backend (default: s3_zerofs)")
         if require_dataset:
             sp.add_argument("--dataset", required=True)
         else:
@@ -5238,6 +5259,69 @@ def build_parser(command: Optional[str] = None) -> "argparse.ArgumentParser":
     sp_sql.add_argument("--no-auto-gc", action="store_true", help="Disable automatic retention GC after new base snapshots")
     sp_sql.add_argument("--no-encrypt", action="store_true", help="Disable AES-256-GCM encryption (testing only)")
 
+
+    sp_repl = sub.add_parser("replicate", help="ZFS backend: replicate a dataset snapshot to a peer pool (local or SSH)")
+    add_common(sp_repl, require_dataset=True)
+    sp_repl.add_argument("--dst-dataset", required=True, help="Destination ZFS dataset path (e.g. tank2/ks/bot-a)")
+    sp_repl.add_argument("--peer-id", required=True, help="Peer host ID for bookmark tracking")
+    sp_repl.add_argument("--ssh-target", default=None, help="Optional SSH target (user@host) for remote peer")
+    sp_repl.add_argument("--snapshot", default=None, help="Short snapshot name to send (creates a fresh snapshot if omitted)")
+    sp_repl.add_argument("--dst-mountpoint", default=None, help="Optional destination mountpoint property")
+    sp_repl.add_argument("--latency-ms", type=float, default=0.0, help="Optional userspace emulated latency (ms)")
+    sp_repl.add_argument("--bandwidth-mbps", type=float, default=None, help="Optional userspace bandwidth cap (Mbps)")
+
+    sp_ho = sub.add_parser("handover", help="ZFS backend: planned RPO=0 durable handover to a peer")
+    add_common(sp_ho, require_dataset=True)
+    sp_ho.add_argument("--dst-pool", required=True, help="Destination ZFS pool")
+    sp_ho.add_argument("--dst-parent", default="ks", help="Destination parent dataset (default: ks)")
+    sp_ho.add_argument("--dst-host", required=True, help="Destination host ID")
+    sp_ho.add_argument("--dst-mount-root", required=True, help="Destination mount root")
+    sp_ho.add_argument("--dst-state-dir", required=True, help="Destination epoch state dir")
+    sp_ho.add_argument("--intent-dir", required=True, help="Directory for durable handover intent JSON")
+    sp_ho.add_argument("--ssh-target", default=None, help="Optional SSH target for destination ZFS runner")
+    sp_ho.add_argument("--transfer-id", default=None, help="Optional transfer ID (or resume existing intent)")
+    sp_ho.add_argument("--distributed", action="store_true", help="Use the shared CAS witness lease (required with distributed_lease)")
+    sp_ho.add_argument("--src-host", default=None, help="Current source owner host ID (distributed handover; default: witness owner)")
+    sp_ho.add_argument("--src-ssh-target", default=None, help="SSH target of the source host (when running on the destination)")
+    sp_ho.add_argument("--lease-group", default=None, help="Shared host/group lease key")
+    sp_ho.add_argument("--lease-state-dir", default=None, help="File CAS witness directory (uses S3 CAS if omitted and configured)")
+    sp_ho.add_argument("--lock-dir", default=None, help="Host-local writer lock directory")
+    sp_ho.add_argument("--abort", action="store_true", help="Abort a locked (not yet transferred) shared handover")
+
+    sp_to = sub.add_parser("takeover", help="ZFS backend: unplanned lease takeover (requires external fence hook or --manual-override)")
+    add_common(sp_to, require_dataset=True)
+    sp_to.add_argument("--lease-group", default=None, help="Shared host/group lease key (default: host-group-default)")
+    sp_to.add_argument("--lease-state-dir", default=None, help="File CAS witness directory (uses S3 CAS if omitted and configured)")
+    sp_to.add_argument("--lease-ttl-secs", type=float, default=60.0)
+    sp_to.add_argument("--takeover-margin-secs", type=float, default=10.0)
+    sp_to.add_argument("--fence-cmd", nargs="+", default=None, help="External STONITH command argv template ({host} {scope} {epoch})")
+    sp_to.add_argument("--manual-override", action="store_true", help="Explicit operator override when no fence hook is configured")
+    sp_to.add_argument("--skip-observation-after-fence", action="store_true", help="Skip monotonic wait after fence hook succeeds")
+    sp_to.add_argument("--lease-only", action="store_true", help="Acquire CAS lease without mounting RW (for external supervisor)")
+    sp_to.add_argument("--expected-snap-guid", default=None, help="Optional expected replicated snapshot GUID to require before takeover")
+    sp_to.add_argument("--group-datasets", nargs="+", default=None, help="All datasets covered by this host/group lease watchdog")
+    sp_to.add_argument("--confirm-owner", default=None, help="Owner host the operator confirmed down")
+    sp_to.add_argument("--confirm-epoch", type=int, default=None, help="Epoch of the lease instance the operator confirmed down")
+    sp_to.add_argument("--confirm-lease-id", default=None, help="lease_id of the lease instance the operator confirmed down")
+    sp_to.add_argument("--confirm-old-owner-down", action="store_true", help="Operator attestation that the old owner is stopped (manual override only)")
+    sp_to.add_argument("--old-owner-ssh-target", default=None, help="SSH target of the OLD owner, used to fence its datasets when no fence hook is configured")
+
+    sp_rd = sub.add_parser("repl-daemon", help="ZFS backend: run periodic incremental replication loop")
+    add_common(sp_rd, require_dataset=True)
+    sp_rd.add_argument("--dst-dataset", required=True, help="Destination ZFS dataset path")
+    sp_rd.add_argument("--peer-id", required=True, help="Peer host ID")
+    sp_rd.add_argument("--ssh-target", default=None, help="Optional SSH target (user@host)")
+    sp_rd.add_argument("--interval-secs", type=float, default=30.0, help="Replication interval seconds (default: 30)")
+    sp_rd.add_argument("--max-cycles", type=int, default=None, help="Stop after N cycles (default: run until SIGTERM/SIGINT)")
+    sp_rd.add_argument("--dst-mountpoint", default=None)
+
+    sp_prof = sub.add_parser("zfs-profile", help="ZFS backend: list/show dataset property profiles (vendored PROPS-CANDIDATES schema 4.0) or apply one")
+    add_common(sp_prof, require_dataset=False)
+    sp_prof.add_argument("profile_action", choices=["list", "show", "apply"])
+    sp_prof.add_argument("--profile-id", default="default", help="Profile id: default or a per-class alternative")
+    sp_prof.add_argument("--target-dataset", default=None, help="Full ZFS dataset path for apply")
+    sp_prof.add_argument("--execute", action="store_true", help="Apply for real (default: dry-run)")
+
     return p
 
 
@@ -5249,7 +5333,7 @@ def _fast_parse(argv):
         return None
     cmd = argv[0]
     values = dict(config=None, r2_config=None, env_file=None, pp_bin=None, registry_dir=None,
-                  runtime_dir=None, mount_root=None, guard_mode=None, dataset=None, json=False)
+                  runtime_dir=None, mount_root=None, guard_mode=None, dataset=None, json=False, backend=None)
     if cmd == "promote":
         values.update(expect_epoch=None, reuse_if_owner=False, profile=None, cost_tuning=False,
                       fencing_poll_secs=None, lease_ttl_secs=None, takeover_hook=None,
@@ -5311,7 +5395,63 @@ def _validate_pitr_timeout(value) -> float:
     return timeout
 
 
+def _backends_dir():
+    from pathlib import Path as _PP
+    here = _PP(__file__).resolve().parent
+    for c in (here / "backends", here.parent / "lib" / "backends"):
+        if c.is_dir():
+            return c
+    return here / "backends"
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["zfs-tune"]:
+        # ARC / property auto-tuner (vendored ks_zfs_tuner). Global ARC changes stay opt-in
+        # (--allow-global-arc-change); apply is a dry run unless --execute.
+        import importlib.util
+        from pathlib import Path as _P
+        _spec = importlib.util.spec_from_file_location("ks_zfs_tuner", _backends_dir() / "ks_zfs_tuner.py")
+        _tun = importlib.util.module_from_spec(_spec)
+        sys.modules["ks_zfs_tuner"] = _tun
+        _spec.loader.exec_module(_tun)
+        return _tun.main(sys.argv[2:])
+    if sys.argv[1:2] == ["zfs-doctor"]:
+        # Read-only ZFS health check (ops/ks_zfs_doctor.py); its own arguments and exit codes pass through.
+        import importlib.util
+        from pathlib import Path as _P
+        _spec = importlib.util.spec_from_file_location("ks_zfs_doctor", _backends_dir() / "ks_zfs_doctor.py")
+        _doc = importlib.util.module_from_spec(_spec)
+        sys.modules["ks_zfs_doctor"] = _doc
+        _spec.loader.exec_module(_doc)
+        return _doc.main(sys.argv[2:])
+    if sys.argv[1:2] == ["zfs-dedup-advisor"]:
+        # Advisory only: dedup/reflink recommendation (rules in backends/dedup_rules.json, schema 3.0).
+        # "reflink <dir>" plans extent sharing and is a dry run unless --execute is given.
+        import importlib.util
+        from pathlib import Path as _P
+        _rest = sys.argv[2:]
+        _name = "reflink_apply" if _rest[:1] == ["reflink"] else "dedup_advisor"
+        if _name == "reflink_apply":
+            _rest = _rest[1:]
+        _spec = importlib.util.spec_from_file_location(_name, _backends_dir() / (_name + ".py"))
+        _mod = importlib.util.module_from_spec(_spec)
+        sys.modules[_name] = _mod
+        _spec.loader.exec_module(_mod)
+        return _mod.main(_rest)
+    if sys.argv[1:2] == ["zfs-migrate"]:
+        import importlib.util
+        from pathlib import Path as _P
+        from types import SimpleNamespace
+        _spec = importlib.util.spec_from_file_location("ks_migrate_cli", _P(__file__).resolve().parent.parent / "tools" / "ks_migrate" / "cli.py")
+        _m = importlib.util.module_from_spec(_spec)
+        sys.modules["ks_migrate_cli"] = _m
+        _spec.loader.exec_module(_m)
+        _ctl = SimpleNamespace(_resolve_config=_resolve_config, _dataset_client=_dataset_client, _state_path=_state_path, GrailError=GrailError)
+        try:
+            return _m.run(sys.argv[2:], _ctl)
+        except GrailError as e:
+            print(json.dumps({"ok": False, "reason": e.reason, "error": str(e)}), file=sys.stderr)
+            return e.exit_code
     if sys.argv[1:2] == ["sweep-orphans"]:
         _ensure_site()
         import orphan_sweeper
@@ -5373,6 +5513,540 @@ def main() -> int:
         _pitr_deadline["active"] = False
 
 
+
+def _zfs_master_key_bytes(cfg: Dict[str, Any]) -> Optional[bytes]:
+    mk = cfg.get("master_key") or cfg.get("password") or os.environ.get("GRAIL_MASTER_KEY")
+    if not mk:
+        return None
+    if isinstance(mk, bytes):
+        return mk
+    return str(mk).encode("utf-8")
+
+
+def _zfs_profiles() -> Dict[str, Dict[str, str]]:
+    import json as _json
+    from pathlib import Path as _P
+    import backends as _b
+    doc = _json.loads((_P(_b.__file__).resolve().parent / "props_candidates.json").read_text())
+    out = {"default": dict((doc.get("default_profile") or {}).get("properties") or doc.get("universal_defaults") or {})}
+    for k, v in (doc.get("per_class_alternatives") or {}).items():
+        if isinstance(v, dict) and isinstance(v.get("properties"), dict):
+            out[k] = dict(v["properties"])
+    return out
+
+
+def _dispatch_zfs_profile(args, cfg: Dict[str, Any]) -> int:
+    profiles = _zfs_profiles()
+    if args.profile_action == "list":
+        _emit({"ok": True, "profiles": sorted(profiles)}, cfg)
+        return 0
+    pid = args.profile_id
+    if pid not in profiles:
+        raise GrailError(f"Unknown profile '{pid}'; have {sorted(profiles)}", exit_code=2, reason="unknown_profile")
+    if args.profile_action == "show":
+        _emit({"ok": True, "profile_id": pid, "properties": profiles[pid]}, cfg)
+        return 0
+    if not args.target_dataset:
+        raise GrailError("zfs-profile apply requires --target-dataset", exit_code=2, reason="invalid_args")
+    from backends import build_zfs_backends
+    from backends.zfs_profile import TunedProfile, ZfsProfileApplier
+    storage, _, _ = build_zfs_backends(cfg, "profile")
+    prof = TunedProfile(pid, "props-candidates", {k: str(v) for k, v in profiles[pid].items()}, {}, {}, {})
+    res = ZfsProfileApplier(storage.runner).apply([args.target_dataset], prof, execute=bool(args.execute))
+    _emit({"ok": True, "profile_id": pid, **res}, cfg)
+    return 0
+
+def _ks_guard_enabled(v: Any) -> bool:
+    """Opt-in for the ks_backend binding guard and the snapshot epoch_required check (off by default)."""
+    if isinstance(v, bool):
+        return v
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _enforce_ks_backend_binding(cfg: Dict[str, Any], dataset_id: Optional[str], action: str,
+                               tolerate_s3_errors: bool = False) -> None:
+    """Refuse promote/snapshot when the owner record binds the dataset to another backend.
+
+    The migration tool stores the binding in owner.json extension field "ks_backend"
+    (absent == legacy, no check) and sets owner to "ks-migration:<id>" while copying.
+    Reads the shared S3 owner record when S3 is configured; otherwise does nothing.
+    An owner record that cannot be read is a refusal (fail closed).
+    """
+    if not cfg.get("ks_backend_guard"):
+        return
+    if not dataset_id or not cfg.get("s3_endpoint") or not cfg.get("s3_url"):
+        return
+    try:
+        rec, _ = _make_epoch_store(cfg, dataset_id).get_owner(dataset_id)
+    except s3_epoch.S3EpochError:
+        if tolerate_s3_errors:
+            # --no-epoch-check: the operator opted out of owner-record access; keep legacy behaviour.
+            return
+        raise GrailError(f"Cannot read the owner record of '{dataset_id}' to check its backend binding; refusing {action}",
+                         exit_code=4, reason="backend_binding_unreadable")
+    except Exception as e:
+        # Fail closed: an unreadable owner record may carry a binding to another backend.
+        raise GrailError(f"Cannot read the owner record of '{dataset_id}' to check its backend binding; refusing {action}: {e}",
+                         exit_code=4, reason="backend_binding_unreadable") from e
+    _check_ks_backend_record(rec, cfg.get("backend") or "s3_zerofs", dataset_id, action)
+
+
+def _check_ks_backend_record(rec: Optional[Dict[str, Any]], mine: str, dataset_id: str, action: str) -> None:
+    if not isinstance(rec, dict):
+        return
+    if str(rec.get("owner", "")).startswith("ks-migration:"):
+        raise GrailError(f"Dataset '{dataset_id}' is frozen by migration {rec.get('owner')}; refusing {action}",
+                         exit_code=4, reason="migration_in_progress")
+    bound = rec.get("ks_backend")
+    if bound and bound != mine:
+        raise GrailError(f"Dataset '{dataset_id}' is bound to backend '{bound}', this client uses '{mine}'; refusing {action}",
+                         exit_code=4, reason="backend_mismatch")
+
+
+def _dispatch_zfs_backend(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
+    from backends import BackendError, build_zfs_backends
+
+    dataset_id = getattr(args, "dataset", None)
+    if not dataset_id:
+        raise GrailError("ZFS backend requires --dataset", exit_code=2, reason="invalid_args")
+    try:
+        storage, epoch_auth, pitr = build_zfs_backends(cfg, dataset_id)
+        mk = _zfs_master_key_bytes(cfg)
+        pitr.master_key = mk
+
+        if args.cmd == "preflight":
+            res = storage.preflight(dataset_id)
+            _emit(res, cfg)
+            return 0
+
+        if args.cmd == "promote":
+            _enforce_ks_backend_binding(cfg, dataset_id, "promote")
+            # P0 #7: Refuse unsupervised local-only promote when distributed lease mode is configured!
+            zfs_cfg = cfg.get("zfs") or {}
+            if zfs_cfg.get("distributed_lease") or zfs_cfg.get("lease_state_dir") or zfs_cfg.get("lease_group"):
+                raise GrailError(
+                    "Local one-shot promote is disabled when distributed leasing is configured; "
+                    "use supervised lease takeover/handover so the shared witness and watchdog enforce single-writer safety",
+                    exit_code=2, reason="distributed_lease_required",
+                )
+            if storage.encryption_enabled and mk is not None:
+                storage.validate_key(dataset_id, mk)
+            rec, etag = epoch_auth.promote_epoch(
+                dataset_id,
+                cfg["host_id"],
+                expect_epoch=getattr(args, "expect_epoch", None),
+            )
+            try:
+                mnt_res = storage.promote_mount(
+                    dataset_id,
+                    cfg["host_id"],
+                    int(rec["epoch"]),
+                    rec["promote_id"],
+                    mk,
+                )
+            except Exception:
+                epoch_auth.rollback_epoch(dataset_id, etag, epoch_auth.last_replaced_rec)
+                raise
+            _emit({**mnt_res, "owner_record": rec}, cfg)
+            return 0
+
+        if args.cmd == "flush":
+            rec, _ = epoch_auth.get_owner(dataset_id)
+            if rec is None:
+                raise GrailError(f"Dataset '{dataset_id}' has no owner record; promote first", exit_code=4, reason="not_promoted")
+            sqlite_dbs = ds.get("sqlite_dbs") if isinstance(ds.get("sqlite_dbs"), list) else None
+            res = storage.flush(
+                dataset_id,
+                cfg["host_id"],
+                int(rec["epoch"]),
+                rec.get("promote_id", ""),
+                tier="hot",
+                sqlite_dbs=sqlite_dbs,
+            )
+            _emit(res, cfg)
+            return 0
+
+        if args.cmd == "unmount":
+            rec, _ = epoch_auth.get_owner(dataset_id)
+            epoch = int(rec["epoch"]) if rec else 0
+            flush_first = not bool(getattr(args, "no_flush", False))
+            res = storage.unmount(dataset_id, cfg["host_id"], epoch, flush_first=flush_first)
+            _emit(res, cfg)
+            return 0
+
+        if args.cmd == "status":
+            res = storage.status(dataset_id)
+            _emit(res, cfg)
+            return 0
+
+        if args.cmd == "history":
+            action = args.history_cmd
+            promote_restore = action == "restore" and getattr(args, "promote", False)
+            if promote_restore and not (
+                getattr(args, "experimental_promote", False)
+                and os.environ.get("KEELSTATE_EXPERIMENTAL_PROMOTE") == "1"
+            ):
+                raise GrailError(
+                    "in-place promote disabled in v1; restore into a new path and swap manually after unmount",
+                    exit_code=2,
+                    reason="promote_disabled_v1",
+                )
+            _zc = cfg.get("zfs") or {}
+            if promote_restore and (_zc.get("distributed_lease") or _zc.get("lease_state_dir") or _zc.get("lease_group")):
+                raise GrailError(
+                    "In-place restore promote is disabled under distributed leasing; restore to a new path instead",
+                    exit_code=2, reason="distributed_lease_required",
+                )
+            check_epoch = not bool(getattr(args, "no_epoch_check", False))
+            expected_epoch = getattr(args, "expected_epoch", None)
+            if expected_epoch is None and check_epoch and action == "snapshot":
+                # Use the epoch recorded when this host promoted the dataset, not the current owner epoch.
+                _ds = storage.dataset_path(dataset_id)
+                if storage.dataset_exists(_ds):
+                    _loc = storage.get_prop(_ds, "org.keelstate:epoch")
+                    if _loc.isdigit() and int(_loc) > 0:
+                        expected_epoch = int(_loc)
+                if expected_epoch is None:
+                    raise GrailError(f"history snapshot for '{dataset_id}' requires the writer's epoch "
+                                     "(no epoch on the ZFS dataset and no --expected-epoch)", exit_code=4, reason="epoch_required")
+            if expected_epoch is None and check_epoch and action in ("snapshot", "restore", "prune"):
+                rec, _ = epoch_auth.get_owner(dataset_id)
+                if rec is not None:
+                    expected_epoch = int(rec["epoch"])
+            if action == "list":
+                res = pitr.list_history(tier=args.tier, since=args.since, limit=args.limit, verify=args.verify)
+            elif action == "show":
+                res = pitr.show_snapshot(args.at, include_files=args.files, diff_prev=args.diff_prev, verify_chunks=args.verify_chunks)
+            elif action == "snapshot":
+                _enforce_ks_backend_binding(cfg, dataset_id, "history snapshot")
+                res = pitr.snapshot(getattr(args, "source", "") or "", tier=args.tier, full=args.full, force=args.force, expected_epoch=expected_epoch)
+            elif action == "restore":
+                res = pitr.restore(
+                    args.at,
+                    to_dir=args.to_dir,
+                    promote=args.promote,
+                    target_dir=args.target_dir,
+                    verify_only=args.verify_only,
+                    dry_run=args.dry_run,
+                    expected_epoch=expected_epoch,
+                )
+            elif action == "prune":
+                res = pitr.prune(
+                    keep_hot=args.keep_hot,
+                    keep_daily=args.keep_daily,
+                    keep_weekly=args.keep_weekly,
+                    grace_secs=args.grace,
+                    unsafe_grace=bool(getattr(args, "unsafe_grace", False)),
+                    pin_selector=args.at,
+                    dry_run=args.dry_run,
+                    expected_epoch=expected_epoch,
+                )
+            else:
+                raise GrailError(f"Unknown history subcommand: {action}", exit_code=2, reason="invalid_args")
+            _emit({"ok": True, "action": f"history.{action}", "dataset": dataset_id, **res}, cfg)
+            return 0
+
+
+        if args.cmd == "replicate":
+            from backends.zfs_repl import SshZfsRunner, ZfsReplicator
+            from backends.base import make_snapshot_name
+            src_ds = storage.dataset_path(dataset_id)
+            snap_short = getattr(args, "snapshot", None)
+            if not snap_short:
+                ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                snap_short = f"ks-repl-{ts}"
+                storage.runner.run(["zfs", "snapshot", make_snapshot_name(src_ds, snap_short)])
+            use_sudo = bool((cfg.get("zfs") or {}).get("use_sudo", False))
+            dst_runner = SshZfsRunner(args.ssh_target, use_sudo=use_sudo) if args.ssh_target else storage.runner
+            try:
+                repl = ZfsReplicator(src_runner=storage.runner, dst_runner=dst_runner)
+                use_raw = storage.get_prop(src_ds, "encryption") not in ("", "-", "off")
+                res = repl.replicate_snapshot(
+                    src_ds=src_ds,
+                    dst_ds=args.dst_dataset,
+                    snap_short=snap_short,
+                    peer_id=args.peer_id,
+                    raw=use_raw,
+                    dst_mountpoint=args.dst_mountpoint,
+                    latency_ms=float(args.latency_ms or 0.0),
+                    bandwidth_mbps=args.bandwidth_mbps,
+                )
+            finally:
+                if isinstance(dst_runner, SshZfsRunner):
+                    dst_runner.close()
+            _emit(res, cfg)
+            return 0
+
+        if args.cmd == "handover":
+            zfs_cfg = cfg.get("zfs") or {}
+            distributed = bool(getattr(args, "distributed", False) or zfs_cfg.get("distributed_lease")
+                               or zfs_cfg.get("lease_state_dir") or zfs_cfg.get("lease_group")
+                               or getattr(args, "lease_state_dir", None) or getattr(args, "lease_group", None)
+                               or getattr(args, "abort", False) or getattr(args, "src_host", None)
+                               or getattr(args, "src_ssh_target", None))
+            from backends.zfs import LocalZfsEpochAuthority, ZfsStorageBackend
+            from backends.zfs_repl import SshZfsRunner, ZfsReplicator
+            use_sudo = bool(zfs_cfg.get("use_sudo", False))
+            if distributed:
+                from backends.zfs_group import SharedWitnessPlannedHandover, remote_source_lock
+                from backends.zfs_lease import FileCasRecordStore, LeaseEpochAuthority, S3EpochCasRecordStore
+                if args.lease_state_dir or zfs_cfg.get("lease_state_dir"):
+                    store = FileCasRecordStore(args.lease_state_dir or zfs_cfg.get("lease_state_dir"))
+                elif cfg.get("s3_endpoint") and cfg.get("bucket") and cfg.get("access_key") and cfg.get("secret_key"):
+                    store = S3EpochCasRecordStore(_make_epoch_store(cfg, dataset_id))
+                else:
+                    raise GrailError("Distributed handover requires a shared witness (S3 config or --lease-state-dir)",
+                                     exit_code=2, reason="missing_shared_witness")
+                lgroup = args.lease_group or zfs_cfg.get("lease_group") or "host-group-default"
+                auth = LeaseEpochAuthority(store, lease_group=lgroup)
+                lock_dir = args.lock_dir or os.path.join(cfg.get("registry_dir", "/tmp"), "zfs-writer-locks")
+                src_runner = SshZfsRunner(args.src_ssh_target, use_sudo=use_sudo) if args.src_ssh_target else storage.runner
+                dst_runner = SshZfsRunner(args.ssh_target, use_sudo=use_sudo) if args.ssh_target else storage.runner
+                try:
+                    src_storage = storage if src_runner is storage.runner else ZfsStorageBackend(
+                        runner=src_runner, epoch_authority=epoch_auth, pool=storage.pool,
+                        parent_dataset=storage.parent_dataset, mount_root=storage.mount_root, zfs_cfg=zfs_cfg)
+                    dst_storage = ZfsStorageBackend(
+                        runner=dst_runner, epoch_authority=LocalZfsEpochAuthority(args.dst_state_dir), pool=args.dst_pool,
+                        parent_dataset=args.dst_parent, mount_root=args.dst_mount_root, zfs_cfg=zfs_cfg)
+                    cur, _ = auth.get_owner(lgroup)
+                    src_host = args.src_host or (cur or {}).get("prev_owner" if (cur or {}).get("owner") == args.dst_host else "owner")
+                    if not src_host:
+                        raise GrailError("Cannot determine source host; pass --src-host", exit_code=2, reason="invalid_args")
+                    if not args.src_ssh_target and src_host != cfg.get("host_id"):
+                        raise GrailError(
+                            "Distributed handover from a host other than the source requires --src-ssh-target so the "
+                            "source writer lock can be held while fencing the source",
+                            exit_code=2, reason="missing_source_lock")
+                    repl = ZfsReplicator(src_runner=src_runner, dst_runner=dst_runner)
+                    sho = SharedWitnessPlannedHandover(
+                        intent_dir=args.intent_dir, authority=auth, scope=lgroup, src_storage=src_storage,
+                        dst_storage=dst_storage, src_host=src_host, dst_host=args.dst_host, replicator=repl,
+                        lock_dir=lock_dir, master_key=mk,
+                        source_lock=(remote_source_lock(args.src_ssh_target, lock_dir,
+                                                        lgroup, use_sudo=use_sudo) if args.src_ssh_target else None))
+                    tid = args.transfer_id
+                    if args.abort:
+                        if not tid:
+                            raise GrailError("--abort requires --transfer-id", exit_code=2, reason="invalid_args")
+                        res = sho.abort(tid)
+                    elif tid and sho._intent_path(tid).exists():
+                        res = sho.resume(tid)
+                    else:
+                        res = sho.start(transfer_id=tid)
+                finally:
+                    if isinstance(src_runner, SshZfsRunner):
+                        src_runner.close()
+                _emit(res, cfg)
+                sess = getattr(sho, "dst_session", None)
+                if sess is None or res.get("state") != "committed":
+                    if isinstance(dst_runner, SshZfsRunner):
+                        dst_runner.close()
+                    return 0
+                stop_ev = threading.Event()
+                def _sig(signum, frame):
+                    stop_ev.set()
+                if threading.current_thread() is threading.main_thread():
+                    signal.signal(signal.SIGTERM, _sig)
+                    signal.signal(signal.SIGINT, _sig)
+                try:
+                    while sess.supervision_ok() and not stop_ev.is_set():
+                        stop_ev.wait(timeout=0.5)
+                finally:
+                    try:
+                        released = sess.release()
+                    except Exception:
+                        released = False
+                    if isinstance(dst_runner, SshZfsRunner):
+                        dst_runner.close()
+                return 0 if released else 6
+            raise GrailError("Legacy local-file planned handover was removed; use distributed handover with a shared witness (--distributed)",
+                             exit_code=2, reason="legacy_handover_removed")
+        if args.cmd == "takeover":
+            from backends.zfs_lease import (
+                CommandFenceHook, FileCasRecordStore, LeaseEpochAuthority, LeasePolicy,
+                S3EpochCasRecordStore, ZfsLeaseWatchdog,
+            )
+            if args.lease_state_dir or (cfg.get("zfs") or {}).get("lease_state_dir"):
+                store = FileCasRecordStore(args.lease_state_dir or (cfg.get("zfs") or {}).get("lease_state_dir"))
+            elif cfg.get("s3_endpoint") and cfg.get("bucket") and cfg.get("access_key") and cfg.get("secret_key"):
+                store = S3EpochCasRecordStore(_make_epoch_store(cfg, dataset_id))
+            else:
+                raise GrailError(
+                    "Distributed takeover requires a shared witness: configure S3 credentials/bucket or pass --lease-state-dir",
+                    exit_code=2, reason="missing_shared_witness",
+                )
+            # P0 #5 & #6: Verify valid standby replica provenance (no auto-create, no partial receive, managed snapshot/GUID)
+            ds_path = storage.dataset_path(dataset_id)
+            def _verify_replica_ready() -> None:
+                if not storage.dataset_exists(ds_path):
+                    raise GrailError(
+                        f"Cannot takeover '{dataset_id}': local replica dataset '{ds_path}' does not exist",
+                        exit_code=6, reason="missing_replica",
+                    )
+                rt = storage.get_prop(ds_path, "receive_resume_token")
+                if rt not in ("", "-"):
+                    raise GrailError(
+                        f"Cannot takeover '{dataset_id}': local replica '{ds_path}' has an incomplete partial receive",
+                        exit_code=6, reason="incomplete_replica",
+                    )
+                if storage.get_prop(ds_path, "readonly") != "on":
+                    raise GrailError(
+                        f"Cannot takeover '{dataset_id}': local dataset '{ds_path}' is not readonly=on standby",
+                        exit_code=6, reason="not_standby_replica",
+                    )
+                snap_chk = storage.runner.run(["zfs", "list", "-Hp", "-t", "snapshot", "-d", "1", "-o", "name,guid", ds_path], check=False)
+                snaps = [l.split("\t") for l in snap_chk.stdout.splitlines() if "\t" in l]
+                ks_snaps = [(n, g) for n, g in snaps if "@" in n and n.split("@", 1)[1].startswith("ks-")]
+                if snap_chk.returncode != 0 or not ks_snaps:
+                    raise GrailError(
+                        f"Cannot takeover '{dataset_id}': local replica '{ds_path}' has no managed Keelstate snapshots",
+                        exit_code=6, reason="empty_replica",
+                    )
+                want_guid = getattr(args, "expected_snap_guid", None)
+                if want_guid and ks_snaps[-1][1].strip() != want_guid:
+                    raise GrailError(
+                        f"Cannot takeover '{dataset_id}': replica head snapshot GUID {ks_snaps[-1][1].strip()} != expected {want_guid}",
+                        exit_code=6, reason="replica_guid_mismatch",
+                    )
+
+            _verify_replica_ready()
+            storage.auto_create = False
+            ttl = float(args.lease_ttl_secs)
+            pol = LeasePolicy(
+                lease_ttl_secs=ttl,
+                renew_interval_secs=round(ttl / 3.0, 2),
+                safety_margin_secs=round(ttl / 6.0, 2),
+                takeover_margin_secs=float(args.takeover_margin_secs),
+            )
+            if getattr(args, "fence_cmd", None):
+                raise GrailError("Automatic hook-driven unplanned takeover is out of scope; unplanned takeover is operator-confirmed only (--manual-override --confirm-old-owner-down)",
+                                 exit_code=2, reason="unsupported_fence")
+            if not getattr(args, "confirm_old_owner_down", False):
+                raise GrailError("Unplanned takeover requires explicit operator confirmation that the old holder is stopped (--confirm-old-owner-down)",
+                                 exit_code=2, reason="operator_confirmation_required")
+            fhook = None
+            lgroup = args.lease_group or (cfg.get("zfs") or {}).get("lease_group") or "host-group-default"
+            auth = LeaseEpochAuthority(store, pol, lease_group=lgroup, fence_hook=fhook)
+            from backends.zfs_group import LeaseSession, fence_datasets, unplanned_takeover_fenced
+            from backends.zfs import ZfsStorageBackend as _ZSB
+            ZfsStorageBackend = _ZSB
+            lock_dir = os.path.join(cfg.get("registry_dir", "/tmp"), "zfs-writer-locks")
+            if getattr(args, "old_owner_ssh_target", None):
+                raise GrailError("Cooperative SSH fencing of the old owner is not accepted; use --fence-cmd that stops the holder or --confirm-old-owner-down",
+                                 exit_code=2, reason="unsupported_fence")
+            rec, _etag, ls = unplanned_takeover_fenced(
+                authority=auth, scope_hint=dataset_id, host_id=cfg["host_id"],
+                manual_override=bool(args.manual_override),
+                operator_confirmed_old_owner_down=bool(getattr(args, "confirm_old_owner_down", False)),
+                confirmed_owner=getattr(args, "confirm_owner", None),
+                confirmed_epoch=getattr(args, "confirm_epoch", None),
+                confirmed_lease_id=getattr(args, "confirm_lease_id", None),
+            )
+            if getattr(args, "lease_only", False):
+                _emit({"ok": True, "action": "takeover.lease_only", "dataset": dataset_id, "owner_record": rec, "lease_group": lgroup}, cfg)
+                return 0
+            members = sorted(rec.get("datasets") or [])
+            if members and args.group_datasets and sorted(set(args.group_datasets)) != members:
+                raise GrailError(f"Partial takeover refused: --group-datasets {sorted(set(args.group_datasets))} != witness group {members}",
+                                 exit_code=6, reason="partial_group")
+            group_ds = members or sorted(set(args.group_datasets or []) | {dataset_id})
+            if dataset_id not in group_ds:
+                raise GrailError(f"Dataset '{dataset_id}' is not a member of witness group {group_ds}", exit_code=6, reason="not_group_member")
+            heads = rec.get("heads") or {}
+            for gds in group_ds:
+                gp_ = storage.dataset_path(gds)
+                if not storage.dataset_exists(gp_):
+                    raise GrailError(f"Cannot takeover group: replica '{gp_}' missing", exit_code=6, reason="missing_replica")
+                if storage.get_prop(gp_, "receive_resume_token") not in ("", "-"):
+                    raise GrailError(f"Cannot takeover group: replica '{gp_}' has an incomplete receive", exit_code=6, reason="incomplete_replica")
+                sc = storage.runner.run(["zfs", "list", "-Hp", "-t", "snapshot", "-d", "1", "-o", "name,guid", gp_], check=False)
+                rows = [l.split("\t") for l in sc.stdout.splitlines() if "\t" in l]
+                if sc.returncode != 0 or not rows or not rows[-1][0].split("@", 1)[-1].startswith("ks-"):
+                    raise GrailError(f"Cannot takeover group: replica '{gp_}' head is not a managed ks-* snapshot", exit_code=6, reason="unmanaged_head")
+                written = storage.get_prop(gp_, "written")
+                if written not in ("0", "0B"):
+                    raise GrailError(f"Cannot takeover group: replica '{gp_}' diverged from its head snapshot (written={written})",
+                                     exit_code=6, reason="replica_diverged")
+                if gds in heads and rows[-1][1].strip() != str(heads[gds]):
+                    raise GrailError(f"Cannot takeover group: replica '{gp_}' head GUID {rows[-1][1].strip()} != witness head {heads[gds]}",
+                                     exit_code=6, reason="replica_guid_mismatch")
+            session = LeaseSession(authority=auth, storage=storage, record=rec, lease=ls, lock_dir=lock_dir,
+                                   datasets=group_ds, master_key=mk)
+            session.datasets = group_ds
+            session.start()
+            stop_ev = threading.Event()
+            def _on_sig(signum, frame):
+                stop_ev.set()
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGTERM, _on_sig)
+                signal.signal(signal.SIGINT, _on_sig)
+            activated = []
+            try:
+                for gds in group_ds:
+                    gp = storage.dataset_path(gds)
+                    if not storage.dataset_exists(gp):
+                        raise GrailError(f"Cannot takeover group: replica '{gp}' missing", exit_code=6, reason="missing_replica")
+                    session.activate_rw(gds)
+                    activated.append(gds)
+            except Exception:
+                fence_datasets(storage, group_ds)
+                try:
+                    session.release()
+                except Exception:
+                    session.stop_watchdog()
+                raise
+            try:
+                _emit({"ok": True, "action": "takeover", "dataset": dataset_id, "owner_record": rec,
+                       "lease_group": lgroup, "watchdog_active": True, "group_datasets": group_ds, "activated": activated}, cfg)
+                while not session.watchdog.fenced and not stop_ev.is_set():
+                    stop_ev.wait(timeout=0.5)
+            finally:
+                released = False
+                try:
+                    released = session.release()
+                except Exception:
+                    released = False
+            return 0 if released else 6
+
+        if args.cmd == "repl-daemon":
+            from backends.zfs_daemon import ZfsReplicationDaemon
+            from backends.zfs_repl import SshZfsRunner, ZfsReplicator
+            use_sudo = bool((cfg.get("zfs") or {}).get("use_sudo", False))
+            dst_runner = SshZfsRunner(args.ssh_target, use_sudo=use_sudo) if args.ssh_target else storage.runner
+            try:
+                repl = ZfsReplicator(src_runner=storage.runner, dst_runner=dst_runner)
+                _zc = cfg.get("zfs") or {}
+                if _zc.get("distributed_lease") or _zc.get("lease_state_dir") or _zc.get("lease_group"):
+                    from backends.zfs_lease import FileCasRecordStore as _F, LeaseEpochAuthority as _L, S3EpochCasRecordStore as _S
+                    if _zc.get("lease_state_dir"):
+                        _store = _F(_zc["lease_state_dir"])
+                    elif cfg.get("s3_endpoint") and cfg.get("bucket") and cfg.get("access_key") and cfg.get("secret_key"):
+                        _store = _S(_make_epoch_store(cfg, dataset_id))
+                    else:
+                        raise GrailError("Distributed replication requires a shared witness", exit_code=2, reason="missing_shared_witness")
+                    repl.dst_witness = (_L(_store, lease_group=_zc.get("lease_group") or "host-group-default"),
+                                        _zc.get("lease_group") or "host-group-default")
+                daemon = ZfsReplicationDaemon(
+                    dataset=dataset_id, src_storage=storage, dst_ds=args.dst_dataset,
+                    peer_id=args.peer_id, replicator=repl,
+                    interval_secs=float(args.interval_secs), dst_mountpoint=args.dst_mountpoint,
+                )
+                res = daemon.run_forever(max_cycles=args.max_cycles)
+            finally:
+                if isinstance(dst_runner, SshZfsRunner):
+                    dst_runner.close()
+            _emit(res, cfg)
+            return 0 if res.get("ok") else 6
+
+        raise GrailError(
+            f"Command '{args.cmd}' is not supported on backend='zfs'",
+            exit_code=2,
+            reason="unsupported_for_backend",
+        )
+    except BackendError as e:
+        raise GrailError(str(e), exit_code=e.exit_code, reason=e.reason) from e
+
 def _main_dispatch() -> int:
     try:
         args = _fast_parse(sys.argv[1:])
@@ -5392,6 +6066,10 @@ def _main_dispatch() -> int:
             _validate_dataset_id(args.dataset)
         if args.cmd != "preflight" and os.path.lexists(cfg["registry_dir"]):
             lib.ensure_registry_dir(cfg["registry_dir"], create=False)
+        if args.cmd == "zfs-profile":
+            return _dispatch_zfs_profile(args, cfg)
+        if cfg.get("backend") == "zfs":
+            return _dispatch_zfs_backend(args, cfg, ds)
         if args.cmd == "preflight":
             return cmd_preflight(args, cfg, ds)
         if args.cmd == "promote":

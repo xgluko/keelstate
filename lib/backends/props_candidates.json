@@ -1,0 +1,983 @@
+{
+  "schema_version": "4.0",
+  "generated_at": "2027-01-02T17:21+03:00",
+  "target_openzfs_version": "2.4.5-1",
+  "baseline": "stock 2.4.5 defaults: compression=lz4, atime=on, relatime=on, xattr=sa, dnodesize=legacy, redundant_metadata=all, recordsize=128K, sync=standard",
+  "round3": {
+    "workload": "gen_workload.py --profile v3, 1024 MiB, 3 randomized paired blocks, one factor at a time",
+    "raw": "ks_props_r3.jsonl",
+    "corpus_compression": "corpus_compression_r3.json",
+    "note": "3 pairs only. Space, snapshot and send sizes were stable across repeats. CPU was not: several trials had CPU 50-70 s versus stock about 31 s, so CPU and latency are not ranked."
+  },
+  "corpus_block_compression_logical_ratio": {
+    "status": "measured",
+    "sample": "22476 files, 2055.5 MiB, tier-1 filters, read-only aggregate",
+    "all": {
+      "16K": {
+        "lz4": 1.52,
+        "zstd-1": 1.807,
+        "zstd-3": 1.825,
+        "zstd-6": 1.866,
+        "zstd-9": 1.868,
+        "zstd-fast-1": 1.659,
+        "zstd-fast-5": 1.483
+      },
+      "32K": {
+        "lz4": 1.732,
+        "zstd-1": 2.071,
+        "zstd-3": 2.134,
+        "zstd-6": 2.19,
+        "zstd-9": 2.204,
+        "zstd-fast-1": 1.881,
+        "zstd-fast-5": 1.692
+      },
+      "64K": {
+        "lz4": 1.866,
+        "zstd-1": 2.263,
+        "zstd-3": 2.318,
+        "zstd-6": 2.389,
+        "zstd-9": 2.412,
+        "zstd-fast-1": 2.052,
+        "zstd-fast-5": 1.839
+      },
+      "128K": {
+        "lz4": 1.962,
+        "zstd-1": 2.369,
+        "zstd-3": 2.461,
+        "zstd-6": 2.529,
+        "zstd-9": 2.561,
+        "zstd-fast-1": 2.152,
+        "zstd-fast-5": 1.935
+      }
+    },
+    "by_class_128K": {
+      "code": {
+        "lz4": 2.686,
+        "zstd-1": 3.541,
+        "zstd-3": 3.735
+      },
+      "json": {
+        "lz4": 2.549,
+        "zstd-1": 3.438,
+        "zstd-3": 3.622
+      },
+      "text": {
+        "lz4": 1.659,
+        "zstd-1": 2.182,
+        "zstd-3": 2.356
+      },
+      "other": {
+        "lz4": 1.574,
+        "zstd-1": 1.759,
+        "zstd-3": 1.8
+      },
+      "sqlite": {
+        "lz4": 5.095,
+        "zstd-1": 7.222,
+        "zstd-3": 7.267,
+        "note": "only 9.1 MiB in the sample"
+      }
+    }
+  },
+  "isolated_vs_stock_v3_1GiB": {
+    "status": "measured",
+    "stock_means": {
+      "used_mb": 576.92,
+      "compressratio": 2.093,
+      "snap_written_mb": 12.72,
+      "send_plain_mb": 27.07,
+      "send_comp_mb": 13.61,
+      "populate_mb_s": 37.13
+    },
+    "deltas_pct": {
+      "compression_off": {
+        "used": 105.2,
+        "snap_written": 106.4,
+        "send_comp": 99,
+        "send_plain": 0
+      },
+      "compression_zstd1": {
+        "used": -21.5,
+        "snap_written": -25.1,
+        "send_comp": -23.3,
+        "send_plain": 0.2
+      },
+      "compression_zstd3": {
+        "used": -23,
+        "snap_written": -26.6,
+        "send_comp": -24.8,
+        "send_plain": 0
+      },
+      "compression_zstdfast1": {
+        "used": -20.9,
+        "snap_written": -17.2,
+        "send_comp": -16,
+        "send_plain": 0
+      },
+      "atime_off": {
+        "used": 0,
+        "snap_written": -3.7,
+        "send_comp": -10.7,
+        "send_plain": -5.4
+      },
+      "dnodesize_auto": {
+        "used": 0.8,
+        "snap_written": 4.3,
+        "send_comp": -0.2,
+        "send_plain": -0.1
+      },
+      "redundant_metadata_most": {
+        "used": -1.1,
+        "snap_written": -0.4,
+        "send_comp": 0,
+        "send_plain": 0
+      },
+      "recordsize_32k": {
+        "used": 11.6,
+        "snap_written": -32,
+        "send_comp": -30.1,
+        "send_plain": -40.2
+      },
+      "recordsize_64k": {
+        "used": 4.2,
+        "snap_written": -13.2,
+        "send_comp": -12.5,
+        "send_plain": -17.3
+      }
+    }
+  },
+  "snapshot_growth_explanation": {
+    "status": "measured isolation, interpretation",
+    "text": "Round 2 reported about -33% snapshot written for a bundle of zstd-1, atime=off, dnodesize=auto and redundant_metadata=most. Isolated on v3, zstd-1 alone accounts for -25.1% snapshot written and -23.3% compressed incremental send. atime=off accounts for -3.7% snapshot written and -10.7% compressed send, consistent with atime updates being part of the incremental stream. dnodesize=auto increased snapshot written by 4.3%. redundant_metadata=most changed snapshot written by -0.4%. recordsize=32K reduced snapshot written by 32.0% and compressed send by 30.1%, but increased used space by 11.6%, because smaller records limit how much unchanged data is carried with a partial overwrite. The earlier -33% was therefore mostly compression, with a smaller atime contribution, not dnodesize or redundant_metadata."
+  },
+  "pareto_frontier": {
+    "overall_v3": [
+      {
+        "id": "compression_zstd3",
+        "status": "measured",
+        "why": "lowest used space, 444.4 MiB, -23.0% vs stock; compressed incremental send -24.8%. Library compression 3.84 CPU s/GiB vs 3.13 for zstd-1 and 2.22 for lz4. Optional capacity-oriented profile, not the default."
+      },
+      {
+        "id": "compression_zstd1",
+        "status": "measured",
+        "why": "used 453.0 MiB, -21.5%; compressed incremental send -23.3%. Selected default together with atime=off and recordsize=128K."
+      },
+      {
+        "id": "recordsize_32k",
+        "status": "measured",
+        "why": "smallest compressed incremental send, 9.52 MiB, -30.1%, and snapshot written -32.0%, but used space +11.6%. On the frontier only if replication size matters more than capacity."
+      },
+      {
+        "id": "atime_off",
+        "status": "measured",
+        "why": "no space change, compressed incremental send -10.7%. Useful only if access-time updates are unwanted."
+      }
+    ],
+    "dominated_or_not_useful": [
+      {
+        "id": "compression_off",
+        "reason": "used space about double stock"
+      },
+      {
+        "id": "dnodesize_auto",
+        "reason": "used space +0.8%, snapshot written +4.3%"
+      },
+      {
+        "id": "recordsize_64k",
+        "reason": "used space +4.2%; send reduction smaller than 32K and space worse than 128K"
+      },
+      {
+        "id": "compression_zstdfast1",
+        "reason": "less space and send savings than zstd-1"
+      }
+    ],
+    "per_data_class": {
+      "status": "final; SQLite recordsize measured in round 4",
+      "default": "zstd-1 + atime=off + recordsize=128K",
+      "small_text_code": "Same as default. zstd-3 gains little ratio and compresses slower.",
+      "large_files": "zstd-3 ratio 2.861 vs zstd-1 2.706, compression 349 vs 442 MiB/s.",
+      "sqlite": "Separate SQLite child dataset: zstd-1 + atime=off + recordsize=32K for frequent snapshots and replication; 128K for initial capacity and full scans."
+    }
+  },
+  "safety": {
+    "redundant_metadata_most": "Measured space saving is only 1.1%, and snapshot/send size is unchanged. It stores fewer copies of metadata. A damaged metadata block then has fewer redundant copies to recover from. Do not recommend it as a default for that 1.1%."
+  },
+  "previous_round2": {
+    "schema_version": "2.0",
+    "generated_at": "2027-01-02T15:45+03:00",
+    "supersedes": "Round 1 candidates (2 Jan 2027 14:47 MSK)",
+    "target_openzfs_version": "2.4.5-1",
+    "baseline": {
+      "name": "stock_default",
+      "description": "OpenZFS 2.4.5 dataset created with no property overrides",
+      "observed_defaults": {
+        "recordsize": "128K",
+        "compression": "on (lz4)",
+        "atime": "on",
+        "relatime": "on",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "logbias": "latency",
+        "redundant_metadata": "all",
+        "sync": "standard",
+        "special_small_blocks": "0",
+        "encryption": "off"
+      },
+      "note": "xattr=sa is already the 2.4.5 default. dnodesize default is legacy, so dnodesize=auto is a change. Round 1 baseline set xattr=sa and dnodesize=auto, so it was not stock."
+    },
+    "validation": {
+      "workload": "synthetic workload generator --profile v2, 1024 MiB",
+      "storage": "preallocated 8 GiB file vdev on loop with --direct-io=on, ashift=12",
+      "design": "7 randomized blocks, 8 configs, paired against stock_default in the same block",
+      "trials": 56,
+      "raw": "ks_props_r2.jsonl",
+      "stats": "r2_paired_stats.json",
+      "contamination": "Other fronts shared the host. Trials with sqlite_txns_s < 350 or total_sys_cpu_s > 14 are treated as noisy. Space and send-size metrics stayed stable across noisy trials; latency and CPU did not.",
+      "quiet_stock_blocks": [
+        0,
+        1,
+        2,
+        5
+      ],
+      "synthetic_mismatch": "v2 synthetic compressratio was about 3.85x with stock lz4, while the production tier-1 corpus is about 2.15x lz4 and 2.68x zstd-3 at 128K. Absolute compression ratios are not production predictions. Relative space ranking is only indicative."
+    },
+    "downgraded_round1_claims": [
+      {
+        "claim": "logbias=throughput gives +50% writes and -27% CPU",
+        "status": "not reproduced",
+        "round2_all7": "populate +8.6% ± 8.0% (95% CI, barely significant); total CPU -46.6% ± 47.5% (not significant)",
+        "round2_quiet_pairs_n4": "populate +5.4% ± 15.9% (not significant); CPU -12.3% ± 24.1% (not significant); SQLite tx/s -9.2% ± 5.4% (significant, slower)",
+        "recommendation": "keep logbias=latency (stock) unless a later quiet run shows a benefit"
+      },
+      {
+        "claim": "special vdev on the same disk speeds things up",
+        "status": "not supported",
+        "round2_all7": "populate +4.3% ± 9.9% vs stock (not significant); SQLite and fsync differences not significant",
+        "note": "special_16k_same_disk also set compression=zstd-1, so its -3.4% space vs stock matches zstd1_tuned and is not evidence of a special-vdev speedup. Both vdevs were files on the same virtual disk."
+      },
+      {
+        "claim": "1.41x overall compression",
+        "status": "explained, not a production figure",
+        "explanation": "1.41x was the Round 1 v1 synthetic mix. An unfiltered sample corpus with zlib-6 was 1.24x. Production tier-1 corpus at 128K is about 2.15x lz4 / 2.68x zstd-3. Round 2 v2 synthetic measured about 3.85x, which is higher than the corpus."
+      },
+      {
+        "claim": "encryption has near-zero OLTP/fsync penalty",
+        "status": "not confirmed",
+        "round2": "space +5.6% ± 0.1% vs stock (significant). Latency and CPU CIs are wide because several encryption trials were noisy. Do not claim a zero penalty."
+      }
+    ],
+    "pareto_candidates": [
+      {
+        "id": "stock_default",
+        "role": "reference",
+        "props": {},
+        "measured_mean_7": {
+          "populate_mb_s": 175.9,
+          "used_s1_mb": 326.1,
+          "compressratio": 3.85,
+          "snap_written_mb": 8.15,
+          "send_plain_mb": 24.86,
+          "send_comp_mb": 9.05
+        }
+      },
+      {
+        "id": "zstd1",
+        "role": "preferred space and replication candidate, latency not shown different from stock",
+        "props": {
+          "compression": "zstd-1",
+          "atime": "off",
+          "dnodesize": "auto",
+          "redundant_metadata": "most",
+          "sync": "standard"
+        },
+        "caveat": "This is a bundle, not compression alone. Space effect is plausibly from zstd-1, but atime/dnodesize/redundant_metadata were not isolated.",
+        "paired_vs_stock_all7": {
+          "used_s1_mb": "-3.4% ± 0.1%",
+          "snap_written_mb": "-33.1% ± 0.6%",
+          "send_comp_mb": "-41.7% ± 0.7%",
+          "populate_mb_s": "+7.2% ± 5.6%",
+          "sqlite_txns_s": "not significant",
+          "cpu": "not significant"
+        },
+        "quiet_pairs_n4": {
+          "used_s1_mb": "-3.4% ± 0.1%",
+          "send_comp_mb": "-41.5% ± 1.1%",
+          "populate_mb_s": "+7.0% ± 12.4% (not significant)",
+          "sqlite_txns_s": "-2.0% ± 6.2% (not significant)"
+        }
+      },
+      {
+        "id": "zstd3",
+        "role": "similar space to zstd-1 on this synthetic set; no clear extra benefit",
+        "props": {
+          "compression": "zstd-3",
+          "atime": "off",
+          "dnodesize": "auto",
+          "redundant_metadata": "most",
+          "sync": "standard"
+        },
+        "paired_vs_stock_all7": {
+          "used_s1_mb": "-3.6% ± 0.1%",
+          "send_comp_mb": "-43.2% ± 0.7%"
+        }
+      },
+      {
+        "id": "zstd_fast_1",
+        "role": "smaller space saving than zstd-1",
+        "props": {
+          "compression": "zstd-fast-1",
+          "atime": "off",
+          "dnodesize": "auto",
+          "redundant_metadata": "most",
+          "sync": "standard"
+        },
+        "paired_vs_stock_all7": {
+          "used_s1_mb": "-2.0% ± 0.1%",
+          "send_comp_mb": "-34.9% ± 0.7%"
+        }
+      }
+    ],
+    "not_recommended_from_this_round": [
+      {
+        "id": "logbias_throughput",
+        "reason": "Round 1 speed/CPU claim not reproduced; quiet pairs show lower SQLite throughput."
+      },
+      {
+        "id": "special_small_blocks_same_disk",
+        "reason": "No speedup detected when the special vdev is on the same disk."
+      },
+      {
+        "id": "recordsize_16k",
+        "reason": "Used space +47.4% ± 0.6% vs stock on this synthetic set, despite smaller incremental send."
+      },
+      {
+        "id": "sync_disabled",
+        "reason": "Not durable. Reference only."
+      }
+    ],
+    "auto_tuner_guidance": [
+      "Compare candidates against stock 2.4.5 defaults, not the Round 1 baseline.",
+      "Do not set xattr=sa as a tuning change; it is already default.",
+      "Prefer compression=zstd-1 when space and incremental send size matter, and treat latency as unchanged until a quieter host confirms otherwise.",
+      "Leave logbias at latency.",
+      "Do not expect a same-disk special vdev to improve latency.",
+      "Treat synthetic compression ratios as generator-specific."
+    ]
+  },
+  "default_profile": {
+    "id": "lz4_atimeoff",
+    "properties": {
+      "compression": "lz4",
+      "atime": "off",
+      "recordsize": "128K",
+      "sync": "standard",
+      "logbias": "latency",
+      "xattr": "sa",
+      "dnodesize": "legacy",
+      "redundant_metadata": "all"
+    },
+    "why": "Default profile: lz4 with atime=off and recordsize=128K. Measured trade-off (ARC tuner, A/A <1%): zstd-1 vs lz4 saves 17.5% space but loses about 68% cached read throughput (the props study measured writes only). Use the space_saving profile (zstd-1) for space-first or archive data.",
+    "encryption": "Optional AES-256-GCM keeps the ranking: zstd-1+atime=off used -20.99% ± 0.09% vs encrypted stock over 7 pairs. Encryption added +2.56% ± 0.02% used space on stock and +3.26% ± 0.03% on the zstd-1 profile.",
+    "status": "final",
+    "dedup": "off by default; enable dedup=blake3 per dataset only according to dedup_rules.json",
+    "replication": "Set compression, atime and recordsize explicitly on the receiver with zfs recv -o ...; if dedup is enabled also use -o dedup=blake3. See dedup_rules.json.",
+    "applies_to": "New writes only; existing blocks are not rewritten."
+  },
+  "per_class_alternatives": {
+    "small_text_code": {
+      "properties": {
+        "compression": "zstd-1",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      },
+      "corpus_bytes_mib": 1008.7,
+      "ratio_128k": {
+        "lz4": 1.546,
+        "zstd-1": 1.853,
+        "zstd-3": 1.908,
+        "zstd-6": 1.964
+      },
+      "cpu_mib_s": {
+        "lz4_compress": 335,
+        "zstd1_compress": 219,
+        "zstd3_compress": 182,
+        "lz4_decompress": 1028,
+        "zstd1_decompress": 470
+      },
+      "note": "Same as default. zstd-3 gains little ratio and compresses slower."
+    },
+    "large_files": {
+      "definition": "files >= 256 KiB",
+      "properties": {
+        "compression": "zstd-1",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      },
+      "optional": {
+        "compression": "zstd-3",
+        "when": "capacity matters more than write CPU",
+        "properties": {
+          "compression": "zstd-3",
+          "atime": "off",
+          "recordsize": "128K",
+          "sync": "standard",
+          "logbias": "latency",
+          "xattr": "sa",
+          "dnodesize": "legacy",
+          "redundant_metadata": "all"
+        }
+      },
+      "corpus_bytes_mib": 1757.9,
+      "ratio_128k": {
+        "lz4": 2.142,
+        "zstd-1": 2.706,
+        "zstd-3": 2.861,
+        "zstd-6": 2.958
+      },
+      "cpu_mib_s": {
+        "lz4_compress": 579,
+        "zstd1_compress": 442,
+        "zstd3_compress": 349,
+        "zstd6_compress": 116,
+        "lz4_decompress": 3573,
+        "zstd1_decompress": 1309,
+        "zstd3_decompress": 1317
+      },
+      "note": "zstd-3 ratio 2.861 vs zstd-1 2.706, compression 349 vs 442 MiB/s."
+    },
+    "sqlite_child_dataset": {
+      "layout": "separate child dataset under the bot dataset",
+      "properties": {
+        "compression": "zstd-1",
+        "atime": "off",
+        "recordsize": "32K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      },
+      "corpus_bytes_mib": 13.3,
+      "ratio_128k": {
+        "lz4": 6.108,
+        "zstd-1": 8.096,
+        "zstd-3": 8.174
+      },
+      "recordsize_sweep": "Measured 16K/32K/64K/128K on a 32 MiB synthetic WAL SQLite database, synchronous=FULL: 3 unencrypted randomized blocks and 1 AES-256-GCM block, with 128K compression calibrated to 7.40x. Raw: ks_props_r4_sqlite_calibrated.jsonl.",
+      "note": "Use 32K for a separate SQLite child dataset that is frequently snapshotted and replicated. Versus 128K: initial space +17.60%, space after one update cycle including snapshot -4.78%, compressed incremental send -29.71%; no significant transaction throughput difference. Full scans are slower. Set at creation; SQLite left inside the bot dataset inherits 128K.",
+      "alternatives": [
+        {
+          "properties": {
+            "compression": "zstd-1",
+            "atime": "off",
+            "recordsize": "128K",
+            "sync": "standard",
+            "logbias": "latency",
+            "xattr": "sa",
+            "dnodesize": "legacy",
+            "redundant_metadata": "all"
+          },
+          "when": "initial capacity, full-table scans, or SQLite kept inside the bot dataset"
+        },
+        {
+          "properties": {
+            "compression": "zstd-1",
+            "atime": "off",
+            "recordsize": "16K",
+            "sync": "standard",
+            "logbias": "latency",
+            "xattr": "sa",
+            "dnodesize": "legacy",
+            "redundant_metadata": "all"
+          },
+          "when": "minimizing replication bytes outweighs initial space and scan time; initial space +91.12%, compressed send -40.69% vs 128K"
+        }
+      ],
+      "corpus_zstd1_ratio_by_recordsize": {
+        "16K": 3.409,
+        "32K": 5.0836,
+        "64K": 5.9592,
+        "128K": 7.2216
+      },
+      "measured_vs_128k": {
+        "16K": {
+          "used_after_load_mb": {
+            "n": 3,
+            "mean_pct": 91.12,
+            "ci95_pct": 0.14,
+            "median_pct": 91.14,
+            "significant_95": true
+          },
+          "used_after_oltp_mb": {
+            "n": 3,
+            "mean_pct": 29.32,
+            "ci95_pct": 3.15,
+            "median_pct": 29.38,
+            "significant_95": true
+          },
+          "snapshot_written_mb": {
+            "n": 3,
+            "mean_pct": -38.88,
+            "ci95_pct": 4.12,
+            "median_pct": -38.83,
+            "significant_95": true
+          },
+          "send_comp_mb": {
+            "n": 3,
+            "mean_pct": -40.69,
+            "ci95_pct": 4.27,
+            "median_pct": -40.61,
+            "significant_95": true
+          },
+          "sqlite_txns_s": {
+            "n": 3,
+            "mean_pct": 2.05,
+            "ci95_pct": 7.01,
+            "median_pct": 1.97,
+            "significant_95": false
+          },
+          "sqlite_p99_ms": {
+            "n": 3,
+            "mean_pct": -14.49,
+            "ci95_pct": 61.44,
+            "median_pct": -1.14,
+            "significant_95": false
+          },
+          "oltp_cpu_s": {
+            "n": 3,
+            "mean_pct": 5.65,
+            "ci95_pct": 26.63,
+            "median_pct": 10.81,
+            "significant_95": false
+          },
+          "cold_device_read_mb": {
+            "n": 3,
+            "mean_pct": -59.24,
+            "ci95_pct": 4.12,
+            "median_pct": -58.6,
+            "significant_95": true
+          },
+          "scan_s": {
+            "n": 3,
+            "mean_pct": 200.0,
+            "ci95_pct": 75.92,
+            "median_pct": 202.44,
+            "significant_95": true
+          }
+        },
+        "32K": {
+          "used_after_load_mb": {
+            "n": 3,
+            "mean_pct": 17.6,
+            "ci95_pct": 2.26,
+            "median_pct": 17.28,
+            "significant_95": true
+          },
+          "used_after_oltp_mb": {
+            "n": 3,
+            "mean_pct": -4.78,
+            "ci95_pct": 4.71,
+            "median_pct": -4.11,
+            "significant_95": true
+          },
+          "snapshot_written_mb": {
+            "n": 3,
+            "mean_pct": -29.49,
+            "ci95_pct": 7.28,
+            "median_pct": -28.04,
+            "significant_95": true
+          },
+          "send_comp_mb": {
+            "n": 3,
+            "mean_pct": -29.71,
+            "ci95_pct": 7.6,
+            "median_pct": -28.19,
+            "significant_95": true
+          },
+          "sqlite_txns_s": {
+            "n": 3,
+            "mean_pct": 0.62,
+            "ci95_pct": 3.66,
+            "median_pct": 1.37,
+            "significant_95": false
+          },
+          "sqlite_p99_ms": {
+            "n": 3,
+            "mean_pct": 6.27,
+            "ci95_pct": 142.7,
+            "median_pct": -9.2,
+            "significant_95": false
+          },
+          "oltp_cpu_s": {
+            "n": 3,
+            "mean_pct": 3.97,
+            "ci95_pct": 30.31,
+            "median_pct": 5.41,
+            "significant_95": false
+          },
+          "cold_device_read_mb": {
+            "n": 3,
+            "mean_pct": -56.51,
+            "ci95_pct": 3.12,
+            "median_pct": -56.56,
+            "significant_95": true
+          },
+          "scan_s": {
+            "n": 3,
+            "mean_pct": 80.49,
+            "ci95_pct": 0.0,
+            "median_pct": 80.49,
+            "significant_95": true
+          }
+        },
+        "64K": {
+          "used_after_load_mb": {
+            "n": 3,
+            "mean_pct": 12.49,
+            "ci95_pct": 2.57,
+            "median_pct": 12.45,
+            "significant_95": true
+          },
+          "used_after_oltp_mb": {
+            "n": 3,
+            "mean_pct": 2.51,
+            "ci95_pct": 5.38,
+            "median_pct": 2.37,
+            "significant_95": false
+          },
+          "snapshot_written_mb": {
+            "n": 3,
+            "mean_pct": -8.5,
+            "ci95_pct": 8.35,
+            "median_pct": -8.91,
+            "significant_95": true
+          },
+          "send_comp_mb": {
+            "n": 3,
+            "mean_pct": -8.11,
+            "ci95_pct": 8.53,
+            "median_pct": -8.55,
+            "significant_95": false
+          },
+          "sqlite_txns_s": {
+            "n": 3,
+            "mean_pct": 0.69,
+            "ci95_pct": 4.87,
+            "median_pct": -0.38,
+            "significant_95": false
+          },
+          "sqlite_p99_ms": {
+            "n": 3,
+            "mean_pct": 19.02,
+            "ci95_pct": 108.92,
+            "median_pct": -0.63,
+            "significant_95": false
+          },
+          "oltp_cpu_s": {
+            "n": 3,
+            "mean_pct": 7.67,
+            "ci95_pct": 17.06,
+            "median_pct": 5.41,
+            "significant_95": false
+          },
+          "cold_device_read_mb": {
+            "n": 3,
+            "mean_pct": -28.13,
+            "ci95_pct": 7.69,
+            "median_pct": -26.34,
+            "significant_95": true
+          },
+          "scan_s": {
+            "n": 3,
+            "mean_pct": 34.96,
+            "ci95_pct": 21.28,
+            "median_pct": 34.15,
+            "significant_95": true
+          }
+        }
+      }
+    },
+    "small_other": {
+      "properties": {
+        "compression": "zstd-1",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      },
+      "corpus_bytes_mib": 144,
+      "ratio_128k": {
+        "lz4": 1.3627,
+        "zstd-1": 1.5792,
+        "zstd-3": 1.6207
+      },
+      "note": "Same as default."
+    },
+    "cold_archive": {
+      "properties": {
+        "compression": "zstd-3",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      },
+      "note": "Optional capacity-oriented profile for rarely written data. Keeps durable sync and metadata redundancy."
+    },
+    "latency_or_cpu_constrained": {
+      "properties": {
+        "compression": "lz4",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      },
+      "note": "Use when CPU or read decompression speed matters more than capacity. Use atime=on only if access times are required."
+    },
+    "space_saving": {
+      "id": "space_saving_zstd1",
+      "properties": {
+        "compression": "zstd-1",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      },
+      "why": "Space-saving profile: zstd-1, atime=off, 128K. About 17.5% less space than lz4, about 68% lower cached read throughput (measured).",
+      "encryption": "Optional AES-256-GCM keeps the ranking: zstd-1+atime=off used -20.99% ± 0.09% vs encrypted stock over 7 pairs. Encryption added +2.56% ± 0.02% used space on stock and +3.26% ± 0.03% on the zstd-1 profile.",
+      "status": "final",
+      "dedup": "off by default; enable dedup=blake3 per dataset only according to dedup_rules.json",
+      "replication": "Set compression, atime and recordsize explicitly on the receiver with zfs recv -o ...; if dedup is enabled also use -o dedup=blake3. See dedup_rules.json.",
+      "applies_to": "New writes only; existing blocks are not rewritten."
+    }
+  },
+  "round4": {
+    "status": "complete",
+    "cpu_cost": "cpu_cost_r4_classes.json",
+    "lab_raw": "ks_props_r4.jsonl",
+    "lab_pairs_completed": 7,
+    "lab_pairs_requested": 7,
+    "blocker": "",
+    "real_corpus_zstd1_saving_vs_lz4": "about 17% (round 3 sample 17.2%); synthetic v3 about 21.5%",
+    "sqlite_p99_and_zfs_cpu": "Main 7-block run: system-wide CPU and SQLite p99 too noisy to rank. Supplemental quieter 256 MiB check, 2 blocks: zstd-1 CPU 9.43 s vs stock 8.68 s. Library CPU measurements are the primary CPU evidence.",
+    "stats": "r4_paired_stats.json",
+    "sqlite_raw": "ks_props_r4_sqlite_calibrated.jsonl",
+    "sqlite_sensitivity_raw": [
+      "ks_props_r4_sqlite.jsonl",
+      "ks_props_r4_sqlite_high_compression.jsonl"
+    ],
+    "cpu_recheck_raw": "ks_props_r4_cpu_recheck.jsonl",
+    "library_cpu_s_per_gib": {
+      "lz4": {
+        "ratio": 1.901,
+        "compress_mib_s": 462.2,
+        "decompress_mib_s": 1832.3,
+        "compress_s": 2.215,
+        "decompress_s": 0.559
+      },
+      "zstd-fast-1": {
+        "ratio": 2.0847,
+        "compress_mib_s": 342.7,
+        "decompress_mib_s": 975.4,
+        "compress_s": 2.988,
+        "decompress_s": 1.05
+      },
+      "zstd-1": {
+        "ratio": 2.3266,
+        "compress_mib_s": 327.5,
+        "decompress_mib_s": 817.9,
+        "compress_s": 3.127,
+        "decompress_s": 1.252
+      },
+      "zstd-3": {
+        "ratio": 2.4224,
+        "compress_mib_s": 266.8,
+        "decompress_mib_s": 822.2,
+        "compress_s": 3.838,
+        "decompress_s": 1.245
+      },
+      "zstd-6": {
+        "ratio": 2.4953,
+        "compress_mib_s": 95.5,
+        "decompress_mib_s": 798.8,
+        "compress_s": 10.723,
+        "decompress_s": 1.282
+      }
+    }
+  },
+  "universal_defaults": {
+    "compression": "lz4",
+    "atime": "off",
+    "recordsize": "128K",
+    "sync": "standard",
+    "logbias": "latency",
+    "xattr": "sa",
+    "dnodesize": "legacy",
+    "redundant_metadata": "all"
+  },
+  "pareto_candidates": [
+    {
+      "id": "zstd1_atimeoff",
+      "props": {
+        "compression": "zstd-1",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      }
+    },
+    {
+      "id": "stock_default",
+      "props": {
+        "compression": "lz4",
+        "atime": "on",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      }
+    },
+    {
+      "id": "zstd1",
+      "props": {
+        "compression": "zstd-1",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      }
+    },
+    {
+      "id": "zstd3_atimeoff",
+      "props": {
+        "compression": "zstd-3",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      }
+    },
+    {
+      "id": "sqlite_32k",
+      "props": {
+        "compression": "zstd-1",
+        "atime": "off",
+        "recordsize": "32K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      }
+    },
+    {
+      "id": "sqlite_16k",
+      "props": {
+        "compression": "zstd-1",
+        "atime": "off",
+        "recordsize": "16K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      }
+    },
+    {
+      "id": "lz4_atimeoff",
+      "props": {
+        "compression": "lz4",
+        "atime": "off",
+        "recordsize": "128K",
+        "sync": "standard",
+        "logbias": "latency",
+        "xattr": "sa",
+        "dnodesize": "legacy",
+        "redundant_metadata": "all"
+      }
+    }
+  ],
+  "workspace": {
+    "compression": "lz4",
+    "atime": "off",
+    "recordsize": "128K",
+    "sync": "standard",
+    "logbias": "latency",
+    "xattr": "sa",
+    "dnodesize": "legacy",
+    "redundant_metadata": "all"
+  },
+  "sqlite": {
+    "compression": "zstd-1",
+    "atime": "off",
+    "recordsize": "32K",
+    "sync": "standard",
+    "logbias": "latency",
+    "xattr": "sa",
+    "dnodesize": "legacy",
+    "redundant_metadata": "all"
+  },
+  "archive": {
+    "compression": "zstd-3",
+    "atime": "off",
+    "recordsize": "128K",
+    "sync": "standard",
+    "logbias": "latency",
+    "xattr": "sa",
+    "dnodesize": "legacy",
+    "redundant_metadata": "all"
+  },
+  "auto_tuner_rules": [
+    {
+      "condition": "sqlite_heavy_gt_1gb",
+      "set": {
+        "recordsize": "32K",
+        "compression": "zstd-1",
+        "atime": "off"
+      },
+      "reason": "SQLite child dataset with frequent snapshots: 32K trades initial space for smaller incremental sends."
+    },
+    {
+      "condition": "cold_media_archive",
+      "set": {
+        "recordsize": "128K",
+        "compression": "zstd-3",
+        "atime": "off"
+      },
+      "reason": "Optional cold-data compression; zstd-3 saves slightly more space than zstd-1."
+    }
+  ],
+  "integration_note": "universal_defaults, pareto_candidates and top-level workspace/sqlite/archive are compatibility aliases for existing consumers. recommend_new_write_props uses the workspace alias, which matches default_profile (lz4); archive keeps zstd."
+}

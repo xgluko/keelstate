@@ -1,0 +1,337 @@
+{
+  "schema_version": "3.0",
+  "generated_at": "2027-01-02T15:55:00+03:00",
+  "target_openzfs": "2.4.5",
+  "owner_front": "ks-zfs/dedup",
+  "supersedes": "schema 2.0 (round 2). Round 2 kept default-off and separate 1.05-1.10 enable margins, plus a 16 GiB RAM floor. Schema 3.0 replaces that with one decision procedure.",
+  "decision": {
+    "unit": "one dataset",
+    "unmeasured_dataset": "off",
+    "result_values": [
+      "off",
+      "blake3"
+    ],
+    "procedure": [
+      "If the dataset has no measured within-dataset post-compression marginal dedup ratio, the result is off.",
+      "Measure R = within-dataset post-compression marginal dedup ratio, excluding all-zero blocks. For encrypted datasets always use the within-dataset ratio, never a pool-wide ratio across distinct keys.",
+      "threshold = 1.10 if recordsize is 16K, 1.08 if 32K, 1.05 if 128K or larger. Other recordsizes use the next smaller listed threshold's stricter value: below 32K use 1.10, below 128K use 1.08.",
+      "estimated_net_saved_bytes = compressed_bytes_saved_by_dedup - unique_nonzero_blocks * 589. 589 is the measured DDT bytes on disk per entry at 128K.",
+      "estimated_ddt_core_bytes = unique_nonzero_blocks * 320. 320 is above the measured 287 core bytes per entry.",
+      "Result is blake3 only when R >= threshold AND estimated_net_saved_bytes > 0 AND estimated_ddt_core_bytes <= 0.05 * host_ram_bytes AND OpenZFS >= 2.3 with fast dedup.",
+      "Otherwise the result is off."
+    ],
+    "not_gates": [
+      "There is no minimum host RAM of 16 GiB. A 15 GiB host is eligible if the DDT estimate fits in 5% of its RAM.",
+      "Delete, snapshot-destroy and dataset-destroy slowdowns are recorded costs, not vetoes. At 128K on the tier-1-shaped 1 GiB workload they are about 1.9x and 2.4x, and absolute times stay under 0.3 s.",
+      "SQLite p99 is not a veto. Five paired repeats of 1500 synchronous commits did not show dedup slower than off.",
+      "Full send expansion and incremental send are recorded costs, not vetoes. Incremental send size was the same for off, blake3 and reflink.",
+      "Explicit file copies may also be stored with cp --reflink / copy_file_range inside one dataset. That is an alternative writer optimization, not a reason to reject blake3 when the ratio gate passes. Reflink does not find duplicates that were written independently."
+    ]
+  },
+  "defaults_for_new_datasets": {
+    "dedup": "off",
+    "compression": "zstd-3",
+    "meaning": "off is only the value before measurement. After measurement, apply decision.procedure. Do not leave a dataset off merely because the pool default is off, and do not enable a dataset that fails the procedure."
+  },
+  "measured_corpora": {
+    "production_tier1": {
+      "source": "tier1-manifest.json sources with filter_rules applied",
+      "files": 90913,
+      "logical_mib": 2923.9,
+      "datasets": 39,
+      "file_level_ratio": 1.48,
+      "file_level_within_dataset_ratio": 1.3549,
+      "block_ratio_nonzero": {
+        "4K": 1.5891,
+        "16K": 1.5703,
+        "32K": 1.5541,
+        "128K": 1.5159
+      },
+      "within_dataset_block_ratio": {
+        "16K": 1.4215,
+        "32K": 1.4095,
+        "128K": 1.3852
+      },
+      "zstd3_compress_ratio_disk": {
+        "16K": 1.9376,
+        "32K": 2.2988,
+        "128K": 2.6837
+      },
+      "marginal_dedup_after_zstd3_pool": {
+        "16K": 1.5971,
+        "32K": 1.5959,
+        "128K": 1.5975
+      },
+      "marginal_dedup_after_zstd3_within_dataset": {
+        "16K": 1.4669,
+        "32K": 1.4684,
+        "128K": 1.4725
+      },
+      "marginal_saved_after_zstd3_pool_mib": {
+        "16K": 627.1,
+        "32K": 537.6,
+        "128K": 471.7
+      },
+      "marginal_saved_after_zstd3_within_dataset_mib": {
+        "16K": 533.9,
+        "32K": 459.3,
+        "128K": 404.6
+      },
+      "unique_nonzero_blocks": {
+        "16K": 150652,
+        "32K": 93556,
+        "128K": 52393
+      }
+    },
+    "game_projects_full": {
+      "roots": [
+        "bloodcrave",
+        "fattening-career",
+        "lr2src",
+        "baggs",
+        "bmo-tv",
+        "chemical-regression",
+        "lewd_invasion"
+      ],
+      "files": 27622,
+      "logical_mib": 21901,
+      "file_level_ratio": 1.0587,
+      "block_ratio_nonzero": {
+        "16K": 1.1337,
+        "32K": 1.1314,
+        "128K": 1.1256
+      },
+      "zstd3_compress_ratio_disk": {
+        "16K": 1.3068,
+        "32K": 1.3893,
+        "128K": 1.4685
+      },
+      "marginal_dedup_after_zstd3": {
+        "16K": 1.131,
+        "32K": 1.1302,
+        "128K": 1.129
+      },
+      "per_project_block_ratio_16k_uncompressed": [
+        1.8774,
+        1.8132,
+        1.4103,
+        1.1659,
+        1.0486,
+        1.0034,
+        1
+      ],
+      "note": "Dominated by large build/media files; duplication is almost entirely within a project, not across projects."
+    },
+    "game_projects_tier1_filtered": {
+      "files": 16116,
+      "logical_mib": 1016.1,
+      "file_level_ratio": 1.5718,
+      "block_ratio_16k": 1.6616,
+      "marginal_dedup_after_zstd3": {
+        "16K": 1.6663,
+        "32K": 1.6486,
+        "128K": 1.6001
+      }
+    },
+    "round1_unfiltered_agent_data_superseded": {
+      "scope": "agents 128.07 MiB",
+      "marginal_dedup_after_zstd3_128k": 1.0035,
+      "why_superseded": "Not the production corpus. Tier-1 filters exclude media, so the stored corpus is larger and much more duplicated."
+    }
+  },
+  "per_dataset_concentration_tier1_16k_within_after_zstd3": {
+    "datasets": 39,
+    "within_saved_bytes": 559849472,
+    "within_saved_mib": 533.9,
+    "share_top1": 0.4244,
+    "share_top3": 0.773,
+    "share_top5": 0.9168,
+    "share_top10": 0.99,
+    "datasets_marginal_ge_1_10": 9,
+    "saved_mib_in_datasets_marginal_ge_1_10": 523.9,
+    "logical_mib_in_datasets_marginal_ge_1_10": 2552.2,
+    "datasets_marginal_ge_1_25": 5,
+    "datasets_marginal_lt_1_06": 27,
+    "datasets_marginal_lt_1_05": 26,
+    "saved_mib_in_datasets_marginal_lt_1_05": 2.0,
+    "conclusion": "Within-dataset savings are concentrated. The top 5 datasets hold 91.7% of the saving. Apply the decision per dataset, not once for the pool."
+  },
+  "round3_lab_tier1_shaped": {
+    "host": "lab host",
+    "openzfs": "2.4.5",
+    "recordsize": "128K",
+    "compression": "zstd-3",
+    "logical_mib": 999.8,
+    "files": 914,
+    "exact_copy_files": 299,
+    "planned_copy_bytes": 344789680,
+    "unique_file_zstd3_stream_ratio": 2.683,
+    "tier1_128k_zstd3_disk_ratio": 2.6837,
+    "repeats_cmp": 5,
+    "repeats_enc": 3,
+    "sqlite_txns": 1500,
+    "allocated_mib_median": {
+      "off": 396.4,
+      "blake3": 270.0,
+      "reflink": 268.0
+    },
+    "space_saved_vs_off_mib": {
+      "blake3": 126.4,
+      "reflink": 128.4
+    },
+    "space_saved_vs_off_pct": {
+      "blake3": 31.9,
+      "reflink": 32.4
+    },
+    "allocated_ratio_off_over_mode": {
+      "blake3": 1.468,
+      "reflink": 1.479
+    },
+    "dedupratio": {
+      "blake3": 1.48,
+      "off": 1.0,
+      "reflink": 1.0
+    },
+    "bcloneratio_reflink": 2.67,
+    "bclonesaved_reflink_bytes": 134860800,
+    "write_s_median": {
+      "off": 1.729,
+      "blake3": 1.44,
+      "reflink": 1.465
+    },
+    "write_mib_s_median": {
+      "off": 578.3,
+      "blake3": 694.4,
+      "reflink": 682.4
+    },
+    "sqlite_p50_ms_median": {
+      "off": 2.01,
+      "blake3": 1.91,
+      "reflink": 1.905
+    },
+    "sqlite_p99_ms_median": {
+      "off": 11.084,
+      "blake3": 3.476,
+      "reflink": 3.572
+    },
+    "sqlite_p99_note": "p99 fell across repeats for every mode. Paired blake3/off p99 ratios were 0.49, 0.61, 0.31, 0.81, 0.99. No dedup regression. Do not treat the lower median as a speedup.",
+    "snapshot_destroy_s_median": {
+      "off": 0.023,
+      "blake3": 0.043,
+      "reflink": 0.028
+    },
+    "dataset_destroy_s_median": {
+      "off": 0.104,
+      "blake3": 0.246,
+      "reflink": 0.189
+    },
+    "incr_send_mib_median": {
+      "off": 51.6,
+      "blake3": 51.3,
+      "reflink": 51.2
+    },
+    "incr_send_s_median": {
+      "off": 0.049,
+      "blake3": 0.048,
+      "reflink": 0.047
+    },
+    "incr_recv_s_median": {
+      "off": 0.15,
+      "blake3": 0.156,
+      "reflink": 0.143
+    },
+    "ddt": {
+      "entries": 5700,
+      "on_disk_mib": 3.2,
+      "in_core_mib": 1.56,
+      "disk_bytes_per_entry": 589,
+      "core_bytes_per_entry": 287
+    },
+    "encrypted": {
+      "allocated_mib": {
+        "off": 397.1,
+        "blake3": 271.0,
+        "two_distinct_keys_same_content": 543.4
+      },
+      "blake3_saved_vs_off_mib": 126.1,
+      "blake3_saved_vs_off_pct": 31.8,
+      "dedupratio_blake3": 1.48,
+      "distinct_keys": "Two datasets with distinct keys and identical content used about twice one deduplicated encrypted dataset (543.4 vs 2*271.0). Within-dataset saving remains; cross-dataset saving does not."
+    }
+  },
+  "space_break_even_measured": {
+    "definition": "Smallest synthetic block-duplication ratio at which pool allocated with dedup=blake3 + zstd-3 is below dedup=off + zstd-3, DDT included. 2 GiB logical, 3 repeats.",
+    "compressible_16k": {
+      "below": 1.05,
+      "at_or_above": 1.08,
+      "break_even_approx": 1.06,
+      "evidence": "1.02 net -2.92%; 1.05 net -0.13%; 1.08 net +2.44%"
+    },
+    "compressible_128k": {
+      "at_or_above": 1.02,
+      "break_even_approx": "<=1.02",
+      "evidence": "1.02 net +0.86%"
+    },
+    "incompressible_16k": {
+      "at_or_above": 1.02,
+      "break_even_approx": "<=1.02",
+      "evidence": "1.02 net +0.34%"
+    },
+    "incompressible_128k": {
+      "at_or_above": 1.02,
+      "break_even_approx": "<1.02",
+      "evidence": "1.02 net +1.66%"
+    },
+    "note": "The round-1 gate of 2.0x is not the space break-even. It is a conservative heuristic."
+  },
+  "ram_rule": {
+    "status": "measured DDT size, heuristic fraction",
+    "removed_floor_gib": 16,
+    "estimated_ddt_core_bytes": "unique_nonzero_blocks * 320",
+    "max_fraction_of_host_ram": 0.05,
+    "example_tier1_128k": "52393 unique blocks * 320 B = about 16 MiB, far below 5% of 15 GiB (about 768 MiB).",
+    "lab_host_ram_gib": 15
+  },
+  "when_enabled_required_settings": {
+    "dedup_property": "blake3",
+    "dedup_verify": false,
+    "pool_dedup_table_quota": "explicit cap; never none on a pool without a dedup vdev",
+    "recordsize": "Prefer 128K for this corpus: fewer DDT entries, and dataset destroy was 2.4x rather than the 12-15x delete slowdown measured at 16K in round 2."
+  },
+  "recommendation": {
+    "production_tier1": "Decide per dataset with decision.procedure. At 16K, 9 of 39 datasets have within-dataset post-compression ratio >= 1.10 and hold 523.9 of 533.9 MiB of within-dataset savings. Those datasets get blake3 if net saving and the DDT RAM check pass. The other datasets stay off. Do not enable or disable the whole pool from the aggregate 1.47 ratio.",
+    "games_full_projects": "Decide per project with the same procedure. Overall post-zstd ratio about 1.13 hides projects from 1.00 to 1.88.",
+    "games_tier1_filtered": "Same procedure. Post-zstd marginal dedup about 1.60-1.67 is above the thresholds, so enable only where the per-dataset ratio passes."
+  },
+  "replication_survival": {
+    "measured_at": "2027-01-02T16:55:00+03:00",
+    "host": "lab host",
+    "openzfs": "2.4.5",
+    "workload": "synthetic tier-1-shaped, 172 files, 132894897 logical bytes, recordsize 128K, compression zstd-3",
+    "source_blake3_allocated_bytes": 36528128,
+    "independent_destination_pool": true,
+    "blake3_receive": {
+      "full_default_allocated_increase_bytes": 56700928,
+      "full_recv_dedup_blake3_zstd3_allocated_increase_bytes": 36847616,
+      "raw_full_default_allocated_increase_bytes": 53653504,
+      "raw_full_recv_dedup_blake3_allocated_increase_bytes": 36806656,
+      "raw_full_inherited_allocated_increase_bytes": 36798464,
+      "incremental_base_recv_dedup_blake3_allocated_increase_bytes": 36773888,
+      "raw_incremental_base_recv_dedup_allocated_increase_bytes": 36786176,
+      "raw_incremental_base_inherited_allocated_increase_bytes": 36687872,
+      "finding": "Default receive drops dedup and the saving. Receive with dedup=blake3, or receive into a parent with dedup=blake3, keeps the saving for full, incremental and raw sends. Incremental receive keeps the property established on the base."
+    },
+    "reflink": {
+      "apply_shared_files": 54,
+      "bclonesaved_bytes": 16904192,
+      "snapshot_before_apply_used_bytes_after_apply": 17354752,
+      "incremental_send_bytes_after_apply": 46189648,
+      "control_small_change_incremental_send_bytes": 317424,
+      "incremental_receive_ok": true,
+      "replica_content_mismatches": 0,
+      "full_receive_allocated_increase_bytes": 56594432,
+      "finding": "Applying reflink while the previous snapshot exists retains about 16.6 MiB in that snapshot. The incremental stream after apply was 46.2 MB. Incremental receive succeeded and replica content matched, but the replica did not keep clone sharing. A full receive also expanded clones."
+    },
+    "advisor": "For replicated datasets, prefer blake3 when the blake3 gates pass, because reflink savings do not survive send/recv."
+  }
+}
