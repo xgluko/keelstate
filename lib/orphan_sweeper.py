@@ -551,20 +551,22 @@ class Sweeper:
         groups = {}
         listed = self.store.list(self.quarantine_root)
         markers = {k for k in listed if k.endswith(VERIFIED_SUFFIX)}
+        # Validate the whole listing before any cleanup.
         for qkey, qmeta in sorted(listed.items()):
             if qkey in markers:
-                base = qkey[:-len(VERIFIED_SUFFIX)]
-                mrel = base[len(self.quarantine_root):]
+                mrel = qkey[:-len(VERIFIED_SUFFIX)][len(self.quarantine_root):]
                 msuffix, _, mgen = mrel.rpartition("/")
                 require(parse_segment(msuffix) is not None and re.fullmatch(r"[0-9a-f]{16}", mgen)
                         and qmeta["size"] == 0,
                         f"unrecognized object in quarantine: {qkey}")
                 continue
-            rel = qkey[len(self.quarantine_root):]
-            suffix, _, gen = rel.rpartition("/")
-            sid = parse_segment(suffix)
-            require(sid is not None and re.fullmatch(r"[0-9a-f]{16}", gen),
+            suffix, _, gen = qkey[len(self.quarantine_root):].rpartition("/")
+            require(parse_segment(suffix) is not None and re.fullmatch(r"[0-9a-f]{16}", gen),
                     f"unrecognized object in quarantine: {qkey}")
+        for qkey, qmeta in sorted(listed.items()):
+            if qkey in markers:
+                continue
+            suffix = qkey[len(self.quarantine_root):].rpartition("/")[0]
             if qkey + VERIFIED_SUFFIX not in markers:
                 # Never verified (interrupted or failed verification): not a recovery source.
                 if self.clock() - qmeta["mtime"] >= grace:
