@@ -23,7 +23,7 @@ export PYTHONPATH=/tmp/ks-rt-py
 export GRAIL_ALLOW_HTTP=1 ZEROFS_PASSWORD=lab-only-password GRAIL_ZEROFS_BIN=$ZBIN GRAIL_MASTER_KEY=lab-synthetic-master
 cat > $W/cfg-s3.json <<CFG
 {"schema_version":1,"host_id":"host-a","registry_dir":"$W/state-a","runtime_dir":"$W/rt-a","mount_root":"$W/mnt-a","zerofs_bin":"$ZBIN","ks_backend_guard":true,
- "datasets":{"d1":{}},
+ "datasets":{"d1":{"pitr_enabled":true}},
  "r2":{"endpoint":"http://127.0.0.1:$PORT","bucket":"kb","prefix":"p","region":"auto","allow_http":true}}
 CFG
 cat > $W/cfg-zfs.json <<CFG
