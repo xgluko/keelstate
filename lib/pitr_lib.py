@@ -2701,7 +2701,7 @@ class PitrStore:
         sqlite_verified: List[Dict[str, Any]] = []
         reconstructed_entries: List[Dict[str, Any]] = []
         seen_out_paths: set = set()
-        verify_ancestor_dirs: Set[str] = set()
+        verify_tree: Dict[str, Any] = {}
         verify_name_max: Optional[int] = None
         verify_path_max: int = 4096
         syncer: Optional[_RestoreSyncer] = None
@@ -2768,23 +2768,26 @@ class PitrStore:
                             verify_path_max = 4096
                         if verify_path_max <= 0:
                             verify_path_max = 4096
-                    if not fe.get("sqlite") and len(os.fsencode(out_path)) >= verify_path_max:
+                    if len(os.fsencode(out_path)) >= verify_path_max:
                         raise VerificationError(f"Manifest path is too long: {rel!r}")
 
                     # Writing each file used to fail when one manifest path was an
                     # ancestor of another (a file and a directory with the same name).
                     # Entries that are not written must still be rejected.
-                    ancestor = os.path.dirname(out_path)
-                    while len(ancestor) > len(stage_abs):
-                        if ancestor in seen_out_paths:
+                    # A component trie uses memory linear in the total path length.
+                    node = verify_tree
+                    parts = out_path[len(stage_abs) + 1:].split(os.sep)
+                    for part in parts[:-1]:
+                        child = node.get(part)
+                        if child is None:
+                            child = {}
+                            node[part] = child
+                        elif child is False:
                             raise VerificationError(f"Manifest path is inside another file: {rel!r}")
-                        ancestor = os.path.dirname(ancestor)
-                    if out_path in verify_ancestor_dirs:
+                        node = child
+                    if parts[-1] in node:
                         raise VerificationError(f"Manifest path is a directory of another file: {rel!r}")
-                    ancestor = os.path.dirname(out_path)
-                    while len(ancestor) > len(stage_abs):
-                        verify_ancestor_dirs.add(ancestor)
-                        ancestor = os.path.dirname(ancestor)
+                    node[parts[-1]] = False
                 # verify-only publishes nothing, so non-SQLite files are hashed and
                 # size-checked from the decoded chunks without writing a temp copy.
                 # SQLite files are still written because integrity_check reads the file.
