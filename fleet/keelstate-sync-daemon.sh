@@ -143,6 +143,9 @@ else:
     d = st.setdefault("datasets", {}).setdefault(ds, {})
     d.pop("paused_reason", None)
     d["resume_accept_epoch"] = True
+    # A new operator resume supersedes an epoch reconciled by an earlier resume.
+    d.pop("resume_epoch", None)
+    d.pop("resume_reconcile_pending", None)
     d.pop("next_retry_ts", None)
     d["failures"] = 0
     tmp = st_p + ".tmp"

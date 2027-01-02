@@ -254,7 +254,7 @@ class Sim:
         argv = [str(path),"--manifest",str(self.manifest),"--config",str(self.config),
                 "--target-root",str(self.root/"mnt"),"--state-file",str(self.statep),
                 "--grailctl","fake-grailctl","--migrate-script",str(self.migrate),
-                "--mode","watch","--debounce-secs","0","--max-dirty-age-secs","300",
+                "--mode",getattr(self,"daemon_mode","watch"),"--debounce-secs","0","--max-dirty-age-secs","300",
                 "--min-sync-interval-secs","300","--idle-unmount-secs",str(getattr(self,"idle_override",600)),
                 "--max-hot-mounts","2","--poll-secs","20","--scrub-interval-secs","0",
                 "--cheap-flags","--promote-profile","mirror"]
