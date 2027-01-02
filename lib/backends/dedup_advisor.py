@@ -20,6 +20,8 @@ from collections import Counter, deque
 PROFILE_SCHEMA = "keelstate.zfs.profile.v1"
 RESULT_SCHEMA = "keelstate.zfs.dedup-advisor.v1"
 SECTOR = 4096
+# OpenZFS stores compressed blocks of at most 112 bytes inside the block pointer.
+EMBEDDED_MAX = 112
 DDT_DISK = 589
 DDT_CORE = 320
 RAM_FRACTION = 0.05
@@ -95,6 +97,10 @@ class Compressor:
             raw = len(self.native.compress(block))
         else:
             raise AdvisorError("zstd compression is unavailable")
+        # Embedded compressed data allocates no separate block and is neither
+        # deduplicated nor shared by block cloning.
+        if raw > 0 and raw < n and raw <= EMBEDDED_MAX:
+            return 0
         du = rup(n)
         d = rup(min(raw, n))
         if d >= du or min(raw, n) > int(n * 0.875):
@@ -590,6 +596,8 @@ class Scanner:
             singleton_var = 0.0
             dup_total = dup_unique = 0.0
             for h, (n, cd) in ds.blocks.items():
+                if cd == 0:
+                    continue
                 count += 1
                 if n > 1:
                     dup_total += n * cd
@@ -610,7 +618,8 @@ class Scanner:
             for n, cd in ds.blocks.values():
                 raw_total += n * cd
                 raw_unique += cd
-                k += 1
+                if cd != 0:
+                    k += 1
             count = k / ds.p
             total = raw_total * scale
             unique = raw_unique * scale

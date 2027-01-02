@@ -448,6 +448,7 @@ def unplanned_takeover_fenced(
             "owner": host_id,
             "prev_owner": old_owner,
             "epoch": old_epoch + 1,
+            "generation": int(cur.get("generation", 0)) + 1,
             "promote_id": promote_id or uuid.uuid4().hex,
             "lease_id": uuid.uuid4().hex[:16],
             "lease_seq": 1,
@@ -459,7 +460,6 @@ def unplanned_takeover_fenced(
         })
         cur, etag = authority.store.put_if_match(scope, fencing_rec, etag)
 
-    t_start = authority._mono()
     info = cur.get("fencing") or {}
     old_owner = str(info.get("old_owner") or cur.get("prev_owner") or "")
     members = list(cur.get("datasets") or [])
@@ -482,11 +482,17 @@ def unplanned_takeover_fenced(
         f"hook:{authority.fence_hook.name}" if authority.fence_hook is not None and old_owner != host_id
         else "operator_attested"
     )
+    t_start = authority._mono()
     saved, new_etag = authority.store.put_if_match(scope, upd, etag)
+    mono_deadline = t_start + (authority.policy.lease_ttl_secs - authority.policy.safety_margin_secs)
+    if authority._mono() >= mono_deadline:
+        raise BackendEpochConflictError(
+            f"CAS takeover for '{scope}' completed after local monotonic deadline; refusing to mount RW"
+        )
     ls = LeaseState(
         lease_id=str(saved["lease_id"]), owner=host_id, epoch=int(saved["epoch"]),
         promote_id=str(saved["promote_id"]), expires_at_utc="", ttl_secs=authority.policy.lease_ttl_secs,
-        monotonic_deadline=t_start + (authority.policy.lease_ttl_secs - authority.policy.safety_margin_secs),
+        monotonic_deadline=mono_deadline,
     )
     return saved, new_etag, ls
 

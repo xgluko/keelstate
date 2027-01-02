@@ -29,6 +29,7 @@ RETAINED_SUFFIX = ".retained"
 DEFAULT_GRACE = 3600.0
 SEGMENT_RE = re.compile(r"([0-9a-f]{2})/([0-9a-f]{16})/([0-9a-f]{16})")
 MANIFEST_RE = re.compile(r"([0-9]{20})\.manifest")
+SIDECAR_RE = re.compile(r"[A-Za-z0-9_.-]+[.]tar")
 WAL_RE = re.compile(r"([0-9]{20})\.sst")
 
 RING_FIELDS = {
@@ -418,6 +419,7 @@ class Sweeper:
         ring_key = self.pitr_root + "ring.json"
         packs_prefix = self.pitr_root + "packs/"
         pending_prefix = self.pitr_root + "pending/"
+        sidecar_prefix = self.pitr_root + "migration-sidecar/"
         baseline_key = self.pitr_root + "handover-baseline.json"
         entries = []
 
@@ -427,6 +429,8 @@ class Sweeper:
             if key.startswith(pending_prefix):
                 raise SweepError("PITR snapshot publication is pending; retry after it completes",
                                  "pitr_pending")
+            if key.startswith(sidecar_prefix) and SIDECAR_RE.fullmatch(key[len(sidecar_prefix):]):
+                continue  # zfs-migrate backup of old-volume entries PITR does not store; never swept
             raise SweepError(f"unsupported PITR metadata object: {key}", "pitr_unsupported")
 
         history_objects = [k for k in pitr if k != baseline_key]
