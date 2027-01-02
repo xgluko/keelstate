@@ -279,7 +279,9 @@ def check_standby_epoch_guard(
     known_epoch = ds_state.get("known_epoch")
     if (ds_state.get("resume_accept_epoch") and "resume_epoch" in ds_state
             and ds_state.get("resume_prev_known") is not None
-            and st.get("mounted") is False):
+            and st.get("mounted") is False
+            and st.get("local_epoch") is not None and r2_epoch is not None
+            and int(st["local_epoch"]) < int(r2_epoch)):
         # While a reconciled operator resume is pending and the volume is not mounted
         # here, compare against the epoch the daemon knew before the resume. The guard
         # then reports epoch_moved_externally as it did before resume reconciliation

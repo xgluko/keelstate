@@ -395,5 +395,29 @@ class ResumeIdleEpochTests(unittest.TestCase):
         self.assertIn("promote", s.ops())
 
 
+    def test_unmounted_genuine_fence_with_current_local_epoch_is_not_accepted(self):
+        # known 9, local epoch 10 == remote epoch 10, explicit lease_expired fence.
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        orig = s.command
+
+        def command(cmd, env, timeout=120):
+            rc, out = orig(cmd, env, timeout)
+            c = [str(x) for x in cmd]
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0:
+                out = dict(out, fenced=True, fenced_reason="lease_expired")
+            return rc, out
+        s.command = command
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "x"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("promote", s.ops())
+        self.assertNotIn("export", s.ops())
+        self.assertIn("paused_reason", s.ds(), s.ds())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
