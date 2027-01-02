@@ -4224,6 +4224,34 @@ def _mixed_rw_workload(inv, root: Path, seed: int, passes: int = 4) -> Dict[str,
             "write_p95_us": round(percentile(lat, 95), 1) if lat else None}
 
 
+def _ensure_props_arm_space(scratch, info) -> bool:
+    """Reclaim freed scratch blocks when backing space is low; refuse an arm that cannot fit."""
+    img = scratch.get("img")
+    if not img:
+        return True
+    backing = Path(img).parent
+    if not backing.exists():
+        return True
+
+    def free_bytes():
+        st = os.statvfs(backing)
+        return st.f_bavail * st.f_frsize
+
+    size = max(0, int(info.get("total_bytes", 0) or 0))
+    # The arm copies the dataset, then rewrites up to 200 small files per pass.
+    # Mixed workload writes a temporary file before replacing the original.
+    rewrite_bound = min(size, 200 * 256 * 1024) * 2
+    required = 64 * MIB + size + size // 8 + rewrite_bound
+    if free_bytes() >= required:
+        return True
+    _require_scratch(scratch)
+    try:
+        run_cmd(["zpool", "trim", "-w", scratch["pool"]], check=False, timeout=60)
+    except subprocess.TimeoutExpired:
+        run_cmd(["zpool", "trim", "-c", scratch["pool"]], check=False, timeout=15)
+    return free_bytes() >= required
+
+
 def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_props, shared_dir, deadline, aa_result, pairs=4,
                             throughput_tradeoff_pct=3.0, arc_for_measurement=None, read_passes=24):
     """Measure recordsize/compression candidates with one arm resident at a time.
@@ -4284,7 +4312,10 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
             errors = []
             done_pairs = 0
             sequences = []
+            low_disk = False
             for pi in range(1, pairs + 1):
+                if low_disk:
+                    break
                 if time.monotonic() >= deadline:
                     break
                 rot = (pi - 1) % len(names)
@@ -4300,6 +4331,10 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
                     ds = "%s/ksprops_arm" % pool
                     run_cmd(["zfs", "destroy", "-r", ds], check=False)
                     _wait_pool_idle(pool)
+                    if not _ensure_props_arm_space(scratch, dataset_roles.get(user_ds) or {}):
+                        errors.append("insufficient backing free space during pair %d" % pi)
+                        low_disk = True
+                        break
                     cmd = ["zfs", "create", "-o", "mountpoint=/%s" % ds, "-o", "atime=off"]
                     for k, v in props_of[name].items():
                         cmd += ["-o", "%s=%s" % (k, v)]
@@ -4380,8 +4415,8 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
                                         "order_sequences": sequences, "pairs_done": done_pairs,
                                         "aa_control": aa_info, "candidates": results,
                                         "pareto_front": [r["props"] for r in pareto],
-                                        "accepted_front": [r["props"] for r in accepted_front], "choice": choice["props"] if choice else None,
-                                        "errors": errors, "verdict": verdict}
+                                        "accepted_front": [r["props"] for r in accepted_front], "choice": choice["props"] if choice and not low_disk else None,
+                                        "errors": errors, "verdict": "INSUFFICIENT_DISK_SPACE" if low_disk else verdict}
             out["measured"] = True
     finally:
         HOT_FIXED_PASSES = saved_passes

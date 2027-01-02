@@ -130,6 +130,34 @@ class TestLowDiskPreflight(unittest.TestCase):
         self.assertGreater(tuning, normal + 512 * t.MIB)
         self.assertLessEqual(t.estimate_scratch_free_bytes({"p": {"total_bytes": 10 * t.GIB}}, 2 * t.GIB), 2 * t.GIB + 128 * t.MIB)
 
+    def test_property_arm_trims_only_when_backing_space_is_low(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            scratch = {"pool": "ks_scratch", "img": str(Path(td) / "scratch.img")}
+            info = {"total_bytes": 64 * t.MIB}
+            free = [1024 * t.MIB]
+
+            def fake_statvfs(_):
+                return mock.Mock(f_bavail=free[0] // 4096, f_frsize=4096)
+
+            def trim(cmd, **kwargs):
+                self.assertEqual(cmd, ["zpool", "trim", "-w", "ks_scratch"])
+                free[0] = 1024 * t.MIB
+                return 0, "", ""
+
+            with mock.patch.object(os, "statvfs", side_effect=fake_statvfs), \
+                 mock.patch.object(t, "_require_scratch") as owned, \
+                 mock.patch.object(t, "run_cmd", side_effect=trim) as run:
+                self.assertTrue(t._ensure_props_arm_space(scratch, info))
+                run.assert_not_called()
+                free[0] = 100 * t.MIB
+                self.assertTrue(t._ensure_props_arm_space(scratch, info))
+                owned.assert_called_once_with(scratch)
+                self.assertEqual(run.call_count, 1)
+                free[0] = 100 * t.MIB
+                run.side_effect = None
+                self.assertFalse(t._ensure_props_arm_space(scratch, info))
+
+
 class TestMonotonicVdevBytesRead(unittest.TestCase):
     def test_reads_cumulative_arc_and_direct_bytes_from_iostats(self) -> None:
         with tempfile.TemporaryDirectory() as td:
