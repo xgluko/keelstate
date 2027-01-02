@@ -8,6 +8,7 @@ This page lists known issues of the v0.1.2 release, including experimental featu
 |---|---|
 | Point-in-time history (PITR), `keelstate history` | Off (`pitr_enabled=false`) |
 | SQLite WAL lane, `keelstate sqlite-lane` | Off (needs `--enable-sqlite-lane` or `sqlite_lane.enabled=true`) |
+| Orphan segment sweeper, `keelstate sweep-orphans` (unreleased, on `main`) | Off (needs `--enable-orphan-sweep`; deletes only with `--apply`) |
 | Lease polling for shorter stale reads | Off (`fencing_poll_secs=0`) |
 | Priority-lane cadence, `keelstate cadence --priority` | 30 s, lengthened by the budget guard |
 
@@ -49,3 +50,7 @@ postponed.
 - The fleet sync daemon (`fleet/keelstate-watch-sync.py`) takes the priority-dataset interval from `keelstate cadence --priority`. It uses the fixed 90 s interval only when cadence is unavailable, or when `--priority-interval-secs` or `--no-priority-cadence` is set.
 - The SQLite lane is a prototype and is off by default. With continuous writes to three databases for 8 hours a day at a 5 s interval, it uses about half of the monthly R2 free Class A allowance on its own, before the ZeroFS priority lane. Use a longer interval or stop it outside working hours.
 - The SQLite lane assumes one writer of the lane within an epoch that uses a shared local state file. A write by another writer of the same epoch that does not change that file is not noticed until the next reconciliation.
+
+## Orphan segment sweeper (unreleased, on main)
+
+`keelstate sweep-orphans` supports only standard, independent datasets on stock ZeroFS 2.3.7. Its final checks and DELETE are not atomic, so apply deletions only during a maintenance window. See [Orphan segment sweeper](orphan-sweeper.md).

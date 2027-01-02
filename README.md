@@ -69,7 +69,7 @@ Components:
 
 | Component | Role |
 |---|---|
-| `bin/keelstate` | Coordinator CLI (front end; `bin/grailctl` is kept as a compatibility alias): `preflight`, `promote`, `status`, `flush`, `unmount`, `reconcile`, `usage`, `cadence`, `history` (experimental PITR) and `sqlite-lane` (opt-in). Owns the S3 epoch protocol. |
+| `bin/keelstate` | Coordinator CLI (front end; `bin/grailctl` is kept as a compatibility alias): `preflight`, `promote`, `status`, `flush`, `unmount`, `reconcile`, `sweep-orphans` (opt-in), `usage`, `cadence`, `history` (experimental PITR) and `sqlite-lane` (opt-in). Owns the S3 epoch protocol. |
 | `bin/bot-ws` | Workspace manager around ZeroFS: mounts, watchdogs, stale-mount cleanup. |
 | `lib/s3_epoch.py` | Standard-library SigV4 client for the conditional-write (CAS) ownership record. |
 | `lib/r2_usage.py` | Per-host monthly Class A/B ledger and Class A budget evaluator. |
@@ -196,8 +196,17 @@ More detail: [docs/known-issues.md](docs/known-issues.md) and [Limitations](#lim
 - **Orphan segment deletion** was verified in milestone 8 with a real sealed orphan segment: it was deleted on both stock and patched ZeroFS, locally and on live R2, while live segments were kept (one segment per case).
 - **Platform.** Linux x86-64. The official ZeroFS 2.3.7 binary is statically linked. The optional patched ZeroFS build is dynamically linked and needs glibc ≥ 2.39 (Debian 13, Ubuntu 24.04 or newer).
 
+## Changes on main for 0.1.3
+
+- `keelstate reconcile --autostart` restarts independent datasets concurrently; see [After a host restart or replacement](docs/failover-runbook.md#after-a-host-restart-or-replacement).
+- `keelstate sweep-orphans` is a manual, opt-in command for removing unreferenced storage segments; see [Orphan segment sweeper](docs/orphan-sweeper.md).
+- Experimental PITR restores and pruning retain the `v0.1.2` storage format; see [PITR behavior on main](docs/examples.md#pitr-behavior-for-013).
+
+An experimental Rust port is available at [xgluko/keelstate-rs](https://github.com/xgluko/keelstate-rs). The commands in this documentation refer to the Python implementation.
+
 ## Documentation
 
+- [docs/orphan-sweeper.md](docs/orphan-sweeper.md): opt-in removal of orphan segments and its safety checks
 - [docs/quickstart.md](docs/quickstart.md): tested local demo and real S3 setup
 - [docs/troubleshooting.md](docs/troubleshooting.md): exit codes, install, FUSE, S3 and mount issues
 - [docs/fleet-mode.md](docs/fleet-mode.md): fleet replication daemon, standby takeover, pull-back and merge-back

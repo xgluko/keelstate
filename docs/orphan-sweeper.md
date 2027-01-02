@@ -1,5 +1,7 @@
 # Optional orphan segment sweeper
 
+This command is available on `main` and planned for 0.1.3. It is not available in `v0.1.2`.
+
 A fenced writer can upload a ZeroFS segment after a takeover, even though that
 writer can no longer commit the segment to the database. These unreferenced
 segments consume storage. Keelstate provides a manual, opt-in command to remove
@@ -46,6 +48,20 @@ that lands after a sweep is left for a later sweep.
 | `--grace SECONDS` | 3600 | Minimum segment age; cannot be less than 600 |
 | `--max-delete N` | 100 | Maximum segments deleted in one invocation, up to 10000 |
 | `--max-class-a N` | unset | Positive cap on Class A requests in this invocation, in addition to monthly limits |
+
+The command always writes JSON. `--config`, `--r2-config` and `--registry-dir`
+select the configuration file, storage configuration and local registry.
+`--dataset` is required when the sweeper is enabled. `--apply` and `--dry-run`
+cannot be combined.
+
+```bash
+keelstate sweep-orphans --config /path/to/keelstate.json --dataset my-dataset \
+  --enable-orphan-sweep --dry-run --grace 3600 --max-delete 100 --max-class-a 100 --json
+```
+
+`kept` maps each retained segment to a reason, such as `referenced`,
+`current_or_future_epoch`, `within_grace`, `unrecognized_segment_key`,
+`unverified_segment` or `delete_limit`.
 
 The command uses the same configuration and environment credentials as
 `keelstate`: `GRAIL_BUNDLE`, or S3 credentials plus `GRAIL_MASTER_KEY` or
@@ -131,6 +147,15 @@ deletions are listed in `deleted`.
 
 | Reason | Exit | Meaning |
 |---|---|---|
+| `sweeper_disabled`, `invalid_args`, `invalid_config`, `invalid_dataset_id` | 2 | Invalid option combination, missing dataset, or invalid configuration |
+| `missing_credentials`, `missing_master_key` | 3 | S3 credentials, dataset password, or the master key needed for PITR history are missing |
+| `delete_failed` | 5 | DELETE returned an error; the deletion may or may not have happened |
+| `pitr_pending` | 6 | A PITR snapshot publication or handover is pending |
+| `pitr_unsupported` | 6 | PITR history uses unsupported metadata |
+| `unsupported_storage_layout` | 6 | The dataset is a branch or replica, or uses an unsupported storage layout |
+| `metadata_unreadable` | 6 | ZeroFS metadata could not be decoded or verified |
+| `sweep_aborted` | 6 | A storage read or listing, or another check, failed |
+| `owner_invalid` | 8 | `owner.json` is missing or invalid at the start of the sweep |
 | `pitr_corrupt` | 6 | PITR metadata is corrupt or the initial ring epochs are missing or invalid |
 | `epoch_mismatch` | 8 | The PITR ring starts ahead of the owner |
 | `epoch_moved` | 4 | The owner or ring epoch changed during the sweep |
@@ -139,6 +164,8 @@ deletions are listed in `deleted`.
 | `class_a_budget_exhausted` | 7 | Another Class A request would exceed `--max-class-a` |
 | `r2_usage_unavailable` | 7 | The sweeper could not check or record usage |
 | `sweeper_unavailable` | 3 | A required dependency is missing or too old |
+
+See [Troubleshooting the 0.1.3 commands](troubleshooting.md#troubleshooting-the-013-commands) for recovery steps.
 
 ## Tests
 

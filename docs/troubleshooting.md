@@ -12,7 +12,7 @@
 | `5` | S3/network error, timeout, or unknown remote outcome. | Check endpoint reachability, conditional-write support, bucket/prefix and provider response. A timeout can leave the result unknown: check `status` before retrying promotion or flush. |
 | `6` | Local mount, daemon, restore destination, or storage-binding failure. | Check `status`, the mount path, `backend_changed` storage binding, and daemon logs. Resolve the local state before retrying. |
 | `7` | Admission refused: mount limit, available-memory floor, or R2 Class A hard limit. | Check current mounts and available memory; inspect `keelstate usage` and the configured admission/budget limits before changing them. |
-| `8` | PITR ring epoch is ahead of `owner.json`. | Run `keelstate promote` to catch up `owner.json` to the fenced ring epoch; PITR snapshots and pruning stay blocked until ownership catches up. |
+| `8` | PITR ring epoch is ahead of `owner.json`, or `sweep-orphans` found `owner.json` missing or invalid. | For `ring_epoch_ahead`, run `keelstate promote` to catch up `owner.json` to the fenced ring epoch; PITR snapshots and pruning stay blocked until ownership catches up. For the sweeper, first check `reason`; see below. |
 | `9` | `pitr-check` timed out. | Check S3 reachability or raise `--timeout` / adjust `--confirm` and `--interval`. |
 | `10` | `pitr-check`: the PITR dataset is not initialized (it has never been promoted, so neither `owner.json` nor `ring.json` exists). | Run `keelstate promote` to initialize it. `history list` on such a dataset returns an empty list with exit code 0, and `history restore` fails with exit code 2 (`No PITR ring found`). |
 
@@ -49,10 +49,60 @@ The coordinator records the mount ID and checks it during cleanup, so a path alo
 - **`dataset_unknown` / `dataset_missing` (`rc=2`):** `pitr-check` returns the same configuration-error code as the nested dataset result. If a fleet check also finds other PITR failures, their existing exit-code priority is retained (`8` for `ring_epoch_ahead`, otherwise normally `6`).
 - **`AES-256-GCM authentication failed` (`rc=6`):** The master key in `GRAIL_MASTER_KEY` may not be the key used to create the snapshot, or the encrypted data is corrupted or belongs to another object. Retry with the original master key or restore a different snapshot.
 
-- **`pitr_unavailable` / missing `cryptography`:** Encrypted PITR operations (`"pitr_enabled": true`, `history snapshot`, `history restore`) require the Python package `cryptography>=51.0.1` and `GRAIL_MASTER_KEY`. If an automatic post-sync snapshot during `flush` cannot import this package, the data flush still succeeds (`rc=0`), while stderr warns and the JSON contains `pitr.ok: false` and `pitr.reason: "pitr_unavailable"` because no snapshot was created. Install or repair `cryptography`, then run `history snapshot`. Taking over a dataset with PITR **disabled** on a host without `cryptography` still succeeds and safely fences any existing `ring.json`.
+- **`pitr_unavailable` / missing `cryptography` (`rc=3`):** Encrypted PITR operations (`"pitr_enabled": true`, `history snapshot`, `history restore`) require the Python package `cryptography>=51.0.1` and `GRAIL_MASTER_KEY`. If an automatic post-sync snapshot during `flush` cannot import this package, the data flush still succeeds (`rc=0`), while stderr warns and the JSON contains `pitr.ok: false` and `pitr.reason: "pitr_unavailable"` because no snapshot was created. Install or repair `cryptography`, then run `history snapshot`. Taking over a dataset with PITR **disabled** on a host without `cryptography` still succeeds and safely fences any existing `ring.json`.
 - **`backend_changed` (`rc=6`):** Local state records the S3 endpoint, bucket, and prefix bound to a dataset so a host cannot silently promote against a different backend. If you intentionally moved a dataset to a new bucket/endpoint (or reused a `host_id` in a test harness), unmount first and run `keelstate pitr-reset-storage --config <config> --dataset <dataset> --json` (or use a fresh `--registry-dir`).
 - **`Destination ... already exists; refusing to overwrite without --promote` (`rc=6`):** `history restore --to <dir>` is restore-to-path only by default and requires `<dir>` not to exist yet so it never overwrites live data. Pass a new target directory path.
 - **`ring_epoch_ahead` (`rc=8`):** A previous handover fenced `ring.json` to a higher epoch than `owner.json`. Run `keelstate promote` on the intended owner to reconcile `owner.json`.
+
+## Troubleshooting the 0.1.3 commands
+
+The following cases apply to `main` and the upcoming 0.1.3. Read the `reason` field in the JSON output together with the exit code. `sweep-orphans` reports its scan and deletion results in JSON, including failures; argument-parsing errors are written only to stderr.
+
+### `sweep-orphans`
+
+A sweep that stops can already have deleted some verified orphans. Check `deleted` for confirmed deletions. On an aborted sweep, `would_delete` is empty; do not read that as proof that the dataset has no orphans. After fixing the cause, run a new dry run:
+
+```bash
+keelstate sweep-orphans --config /path/to/keelstate.json --dataset my-dataset \
+  --enable-orphan-sweep --dry-run --json
+```
+
+| Exit | Reason | What to do |
+|---|---|---|
+| `2` | `sweeper_disabled` | `--apply` was given without enabling the sweeper. Review a dry run with `--enable-orphan-sweep` first, then add `--apply` in a maintenance window. |
+| `2` | `invalid_args`, `invalid_config`, `invalid_dataset_id`, argument error | Pass `--dataset`, check the configuration, and use `--grace` of at least 600, `--max-delete` from 1 to 10000, and a positive `--max-class-a`. Do not combine `--apply` and `--dry-run`. |
+| `3` | `sweeper_unavailable` | Install `cryptography>=51.0.1` in the Python environment used by Keelstate, or install `keelstate[history]`. If the message names a missing decoder, install `zstandard` or the system `libzstd`. |
+| `3` | `missing_credentials` | Set the S3 access key and secret, and provide the dataset password with `ZEROFS_PASSWORD` or `GRAIL_MASTER_KEY`, or use `GRAIL_BUNDLE`. |
+| `3` | `missing_master_key` | Provide the original master key through `GRAIL_MASTER_KEY` or `GRAIL_BUNDLE`. `ZEROFS_PASSWORD` alone cannot verify retained PITR snapshots. |
+| `4` | `epoch_moved`, `concurrent_change` | Ownership, the PITR ring, or storage metadata changed during the sweep. Check `keelstate status --config <config> --dataset <dataset> --json`, stop all writers and snapshot jobs, unmount the dataset everywhere, and start a new dry run. |
+| `5` | `delete_failed` | The key in `delete_outcome_unknown` may or may not have been deleted. The command does not retry DELETE. Check storage connectivity and delete permissions, then run a dry run to see the current state. |
+| `6` | `pitr_pending` | Wait for the snapshot publication or handover to finish. If the pending state remains, inspect `keelstate pitr-check`. Do not delete pending markers by hand to force a sweep. |
+| `6` | `pitr_corrupt` | Restore the missing or damaged PITR object from a backup, or investigate the retained history. Leave the sweeper stopped until the history verifies successfully. |
+| `6` | `pitr_unsupported` | Use a Keelstate version that supports this history format. Do not delete the unsupported metadata. |
+| `6` | `unsupported_storage_layout` | Do not sweep this dataset. Use the sweeper only on standard, independent datasets stored by stock ZeroFS 2.3.7. |
+| `6` | `metadata_unreadable` | Check the dataset password and the integrity of the ZeroFS metadata named in `error`. |
+| `6` | `sweep_aborted` | Read `error`. The sweeper also returns `6` when a listing or read is denied or fails, unlike the general mapping for `3` and `5`. Check the endpoint, bucket, read permissions and storage availability, then rerun a dry run. |
+| `7` | `class_a_budget_exhausted` | The invocation reached `--max-class-a`. Choose a larger cap for a new dry run, or use a smaller `--max-delete` when applying. |
+| `7` | `r2_class_a_hard_limit` | Check `keelstate usage --config <config> --json` and the `budget.class_a_hard_limit` and `budget.per_volume_class_a_hard_limit` settings. Wait for the next UTC month or deliberately change the limit. |
+| `7` | `r2_usage_unavailable` | Check permissions and integrity of `r2_usage.json` and the usage journals in `registry_dir`. The sweeper stops when it cannot check or record usage. |
+| `8` | `epoch_mismatch` | Run `keelstate pitr-check --config <config> --dataset <dataset> --confirm 1 --interval 0 --json`. If the ring is ahead, promote the dataset on the intended owner after confirming that the previous writer is stopped, then unmount it and run a new dry run. |
+| `8` | `owner_invalid` | Check `--dataset`, the endpoint, `r2.bucket` and `r2.prefix`. The sweeper may be pointing at the wrong dataset. Do not promote an unexpected dataset just to clear this error. |
+
+### `reconcile`, `status` and PITR
+
+| Exit | Case | What to do |
+|---|---|---|
+| `2` | `reconcile`: `invalid_args` or invalid choice for `--parallel` | Use an integer from 1 to 8. For a value above 1, also pass `--autostart`. |
+| `2` | `pitr-check`: `dataset_unknown` or `dataset_missing` | See [PITR diagnostics](#pitr-diagnostics). Add the dataset to `datasets` or correct its ID. |
+| `3` | `history snapshot`, `history restore`: `pitr_unavailable` | Install `cryptography>=51.0.1` for the Python interpreter that runs Keelstate and retry. This error does not mean that the snapshot failed authentication. |
+| `3`, `5` | `status --fail-on-remote-error`: `r2_ok: false` | The JSON still contains local status. Check `r2_error`, then fix credentials or access policy for `3`, or restore endpoint connectivity for `5`. Remove `--fail-on-remote-error` only if scripts should handle `r2_ok` themselves. |
+| `4` | `reconcile`: `refused_autostart`, `owned_by_other_host` | Another host owns the dataset. Use `status` on that dataset and stop writers on the old host before planning any takeover. |
+| `4` | `history prune`: `epoch_fenced` | Run `status` and prune on the current owner. If you passed `--expected-epoch`, check that it matches the current writer epoch. |
+| `5` | `promote`: `bucket_missing` | See [Status and configuration diagnostics](#status-and-configuration-diagnostics). |
+| `6` | `reconcile`: one or more entries with `action: "error"` | Inspect each entry in `actions`. Other datasets may have restarted successfully. For a nested `exit_code` of `7`, unmount an idle dataset, free memory, or check usage, then rerun `reconcile --autostart`. |
+| `6` | `history snapshot`: `pitr_error`, snapshot aborted while inspecting or reading a source file | Fix read permissions or close open files, raise the open-file limit (`ulimit -n`) if descriptors ran out, or free memory. Retry the snapshot; the aborted run did not publish one. |
+| `6` | `history prune`: `Fail-closed GC abort` | Check the retained snapshots with `keelstate history list --config <config> --dataset <dataset> --verify --json`. Recover missing or corrupt history from backup before pruning again. |
+| `6` | `history prune`: grace period below 600 seconds | Use the default grace period or a value of at least 600. Use `--unsafe-grace` only when no writer can be running. |
 
 ## Upgrade and rollback caveats (`v0.1.1 ↔ v0.1.2`)
 

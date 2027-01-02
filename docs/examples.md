@@ -1,6 +1,6 @@
 # Examples & Upgrade Guide
 
-All commands below match Keelstate `v0.1.2` (`keelstate` / `grailctl`) and were verified on a clean Linux x86-64 install against stock ZeroFS 2.3.7.
+The commands below use `keelstate` (also available as `grailctl`) with stock ZeroFS 2.3.7. They were verified on Linux x86-64. The sections marked for 0.1.3 describe unreleased changes on `main`.
 
 ## 1. Two-host takeover and failback
 
@@ -88,13 +88,70 @@ cat /tmp/my-agent-restored/state.txt
 # v1-agent-memory
 ```
 
-You can also pass an ISO-8601 UTC timestamp to `--at` (for example `--at 2027-01-01T17:15:45Z`) or add `--verify-only` / `--dry-run` to validate a snapshot before restoring. To enforce retention and reclaim unreferenced packs, run:
+You can also pass an ISO-8601 UTC timestamp to `--at` (for example `--at 2027-01-01T17:15:45Z`) or add `--verify-only` / `--dry-run` to validate a snapshot before restoring. Preview retention with `--dry-run`, then run the prune command again without it to remove expired snapshots and reclaim unreferenced packs:
 
 ```bash
+keelstate history prune --config keelstate-pitr.json --dataset my-agent --dry-run --json
 keelstate history prune --config keelstate-pitr.json --dataset my-agent --json
 ```
 
+### PITR behavior for 0.1.3
+
+These changes are available on `main` and planned for 0.1.3. They are automatic and add no PITR configuration keys. The storage format and encryption are unchanged: both versions can read snapshots written by the other. PITR remains experimental and off by default.
+
+**Snapshots.** `keelstate history snapshot --source <dir>` compresses new chunks concurrently (up to four workers) when there are at least 2 MiB of new chunks, and reads small files concurrently from Linux FUSE sources with many files. Add `--full` to start a new generation base pack.
+
+If Keelstate cannot inspect or read a source file, the snapshot exits with code `6` and does not publish a new snapshot. Resource errors during SQLite detection (`EMFILE`, `ENFILE`, `ENOMEM`) cause a serial retry; if detection still fails, the snapshot stops instead of storing a SQLite database as a plain file. Databases recognized by their contents are stored as consistent SQLite backups, without their `-wal` and `-shm` sidecars.
+
+**Restore and verification.**
+
+```bash
+keelstate history list --config keelstate-pitr.json --dataset my-agent --verify --json
+keelstate history restore --config keelstate-pitr.json --dataset my-agent --at txg:1 --verify-only --json
+keelstate history restore --config keelstate-pitr.json --dataset my-agent --at txg:1 --to /tmp/my-agent-restored-2 --json
+```
+
+`--verify-only` checks the snapshot without creating a destination. Verification and restore reuse the downloaded pack that contains the manifest and reuse authenticated duplicate chunks within the same operation. Large data is decoded with up to four workers. On a local destination, restored files can be synchronized concurrently; every file is synchronized before the new directory is published. FUSE destinations synchronize sequentially. If the destination already exists, the default restore leaves it unchanged and exits with code `6`.
+
+**Retention and pruning.**
+
+```bash
+keelstate history prune --config keelstate-pitr.json --dataset my-agent \
+  --keep-hot 24h --keep-daily 14 --keep-weekly 4 --at txg:1 --dry-run --json
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--keep-hot DURATION` | `24h` | Keep every snapshot newer than this duration |
+| `--keep-daily N` | `14` | Keep the newest snapshot of each of this many UTC days that contain snapshots |
+| `--keep-weekly N` | `4` | Keep the newest snapshot of each of this many ISO weeks that contain snapshots |
+| `--at SELECTOR` | unset | Also keep this pinned snapshot |
+| `--grace SECONDS` | `3600` | Minimum age before an unreferenced pack can be deleted; at least 600 by default |
+| `--unsafe-grace` | off | Allow a grace period below 600 seconds; use only when no writer can be running |
+| `--dry-run` | off | Report `retained_txgs` and `pruned_txgs` without changing history |
+| `--expected-epoch N` | current epoch | Require the specified writer epoch; a mismatch exits with code `4` |
+
+The newest snapshot is always kept. Unlike `sweep-orphans`, `history prune` **changes history unless `--dry-run` is given**. A prune dry run previews retention only; it does not list the packs that garbage collection would delete.
+
+During an actual prune, Keelstate verifies the retained snapshots before removing expired entries from the history. It later reuses those verified manifests only if a fresh listing shows the same pack with the same strong ETag. If a pack is missing or its ETag is missing, weak or changed, Keelstate reads it again and stops if it cannot verify the retained snapshot. Packs referenced by retained snapshots, packs within the grace period and pending packs are not deleted. Run `history prune` again later to delete packs reported in `skipped_grace_packs`.
+
+Run snapshots and pruning on the host that currently owns the dataset. See [Troubleshooting](troubleshooting.md) for errors. To delete unreferenced ZeroFS segments, which is separate from PITR pruning, see [Orphan segment sweeper](orphan-sweeper.md).
+
+## Compatibility between 0.1.3 development builds and `v0.1.2`
+
+Stop workloads, then flush and unmount all volumes on every host before switching versions:
+
+```bash
+keelstate flush   --config keelstate.json --dataset <DATASET> --json
+keelstate unmount --config keelstate.json --dataset <DATASET> --json
+```
+
+After switching, run `keelstate preflight` and `keelstate promote` on the host that should own each dataset. Both versions use stock ZeroFS 2.3.7 and the same storage format, with or without PITR.
+
+The defaults change on upgrade: `reconcile --autostart` starts independent datasets concurrently. Pass `--parallel 1` to keep the sequential behavior of `v0.1.2`, which does not support `--parallel`. Remove `--parallel` and any `status --fail-on-remote-error` option from scripts before rolling back to `v0.1.2`, and do not run `sweep-orphans` there. For an upgrade from `v0.1.1`, first review the notes below.
+
 ## 3. Upgrading from `v0.1.1` to `v0.1.2`
+
 
 1. **Flush and unmount all volumes on every host before upgrading** (mandatory, especially in experimental lease mode `fencing_poll_secs > 0`, so no `v0.1.1` writer or watchdog remains active):
    ```bash

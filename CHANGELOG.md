@@ -4,26 +4,33 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
-### Fixed
-- PITR snapshots no longer treat a database as a plain file when the SQLite header probe fails (for example EMFILE during parallel detection on FUSE). Resource errors retry detection serially and abort the snapshot if they persist; other read errors abort it. A database detected from its contents in the single-pass path now also excludes its `-wal`/`-shm` sidecars.
-- Parallel PITR compression and chunk decoding fall back to `os.cpu_count()` when `sched_getaffinity` fails.
-- `reconcile --p PATH` again means `--pp-bin PATH`, as before `--parallel` was added.
-- Parallel `reconcile --autostart` re-checks Class A headroom (host and per-volume limits) before admitting each concurrent restart.
+### Upgrade & Rollback Notes
+- `reconcile --autostart` now restarts independent datasets concurrently. Use `--parallel 1` for sequential restarts.
+- The storage format is unchanged from `v0.1.2`. Before upgrading or rolling back, flush and unmount all volumes. `v0.1.2` does not support `reconcile --parallel`, `status --fail-on-remote-error` or `sweep-orphans`; remove these from scripts before rolling back.
 
 ### Added
-- Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history.
+- Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history (#35).
+- Documentation for concurrent reconciliation, orphan sweeping, PITR restore and pruning, and a troubleshooting section for their errors.
+- Upgrade and rollback integration tests against pinned `v0.1.2`, with and without PITR (#38).
 
 ### Changed
-- Hardened `sweep-orphans` with owner and PITR epoch checks, compacted SST change detection, fresh reference checks before each deletion, continuous monthly Class A limits and an optional `--max-class-a` cap. The sweeper checks for `cryptography>=44` before contacting storage.
-- Faster PITR restore and verification through concurrent file synchronization and chunk decoding, single-pass snapshot reads, and faster history listing and pruning. Prune reuses verified manifests only when the current listing confirms the same pack ETag. Storage format, encryption and restore durability are unchanged.
-- Faster PITR snapshots, verification and restore on stock ZeroFS 2.3.7: large snapshots compress chunks in parallel, small files on FUSE are read concurrently, and verification and restore reuse the downloaded pack containing the manifest. The PITR storage format and existing integrity checks are unchanged.
-- `keelstate reconcile --autostart` restarts independent datasets concurrently (up to three by default) on stock ZeroFS 2.3.7, preserving per-dataset locks, ownership checks and output order. Use `--parallel N` to set the limit or `--parallel 1` for sequential restarts.
-- `promote` gives a clear message when the read-only ZeroFS check finds that the S3 bucket does not exist, without printing the raw log XML. Exit code `5` and reason `ro_password_check_failed` are unchanged.
-- `pitr-check` returns exit code `2` when unknown or missing datasets are the only errors (apart from uninitialized datasets), matching the nested result.
-- `status` warns on stderr when S3/R2 state is unavailable and adds `--fail-on-remote-error` for a nonzero exit code. Default exit codes are unchanged.
-- The CLI warns on stderr about ignored `pitr` configuration and misplaced top-level `pitr_enabled` settings.
-- Restoring with an incorrect master key, and automatic snapshots that fail because `cryptography` is missing, now produce actionable diagnostics.
-- PITR documentation and CLI messages now specify `cryptography>=51.0.1`, matching `requirements.txt` and `pyproject.toml`.
+- Hardened `sweep-orphans` with owner and PITR epoch checks, compacted SST change detection, fresh reference checks before each deletion, continuous monthly Class A limits and an optional `--max-class-a` cap. The sweeper checks for `cryptography>=44` before contacting storage (#40).
+- PITR restore synchronizes files concurrently on local destinations and decodes large data with up to four workers. Snapshots of workspaces without known SQLite databases detect them while reading each file. History listing and pruning reuse ring verification. Prune reuses verified manifests only when the current listing confirms the same pack ETag. Storage format, encryption and restore durability are unchanged (#39).
+- PITR snapshots compress large amounts of new data in parallel and read small files on FUSE concurrently. Verification and restore reuse the downloaded pack containing the manifest (#37).
+- `keelstate reconcile --autostart` restarts independent datasets concurrently (up to three by default) on stock ZeroFS 2.3.7, preserving per-dataset locks, ownership checks and output order. Use `--parallel N` (1–8) to set the limit or `--parallel 1` for sequential restarts (#36).
+- `promote` gives a clear message when the read-only ZeroFS check finds that the S3 bucket does not exist, without printing the raw log XML. Exit code `5` and reason `ro_password_check_failed` are unchanged (#34).
+- `pitr-check` returns exit code `2` when unknown or missing datasets are the only errors (apart from uninitialized datasets), matching the nested result (#34).
+- `status` warns on stderr when S3/R2 state is unavailable and adds `--fail-on-remote-error` for a nonzero exit code. Default exit codes are unchanged (#34).
+- The CLI warns on stderr about ignored `pitr` configuration and misplaced top-level `pitr_enabled` settings (#34).
+- Restoring with an incorrect master key, and automatic snapshots that fail because `cryptography` is missing, now produce actionable diagnostics (#34).
+- PITR documentation and CLI messages now specify `cryptography>=51.0.1`, matching `requirements.txt` and `pyproject.toml` (#34).
+
+### Fixed
+- PITR snapshots and restores without the optional `cryptography` package now report `pitr_unavailable` and exit with code `3`, instead of reporting an internal error or an authentication failure (#33).
+- PITR snapshots no longer treat a database as a plain file when the SQLite header probe fails (for example EMFILE during parallel detection on FUSE). Resource errors retry detection serially and abort the snapshot if they persist; other read errors abort it. A database detected from its contents in the single-pass path now also excludes its `-wal`/`-shm` sidecars (#41).
+- Parallel PITR compression and chunk decoding, and `reconcile` worker sizing, fall back to `os.cpu_count()` when `sched_getaffinity` fails (#41).
+- `reconcile --p PATH` again means `--pp-bin PATH`, as before `--parallel` was added (#41).
+- Parallel `reconcile --autostart` re-checks Class A headroom (host and per-volume limits) before admitting each concurrent restart (#41).
 
 ## [0.1.2] - 2027-01-01
 
