@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Dict
 
@@ -42,11 +43,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="allow migrating an encrypted source into an unencrypted ZFS dataset")
     p.add_argument("--json", action="store_true", help="JSON output")
     p.add_argument("--experimental", action="store_true",
-                   help="required with --execute: zfs-migrate is experimental (ZFS->S3 does not load the migrated "
-                        "live view into the ZeroFS volume)")
+                   help="required with --execute: zfs-migrate is experimental")
     p.add_argument("--target-s3-prefix", default=None,
-                   help="ZFS->S3: prefix for the target PITR copy (default: the dataset prefix; must be empty). "
-                        "The owner record stays under the dataset prefix.")
+                   help="ZFS->S3 dry-run only: inspect another PITR prefix. --execute always returns to the "
+                        "dataset prefix (the ZeroFS volume URL the next promote opens); earlier ring entries are kept.")
+    p.add_argument("--zerofs-owner", default=None,
+                   help="ZFS->S3: uid[:gid] for files loaded into the ZeroFS volume (default: SUDO_UID/SUDO_GID under "
+                        "sudo, else unchanged)")
     return p
 
 
@@ -107,9 +110,9 @@ def run(argv, ctl) -> int:
                              reason="experimental_opt_in_required")
     if o.to is None:
         raise ctl.GrailError("zfs-migrate needs --to (or --abort)", exit_code=2, reason="invalid_args")
-    if o.to == "s3_zerofs" and o.execute:
-        raise ctl.GrailError("ZFS->S3 execution is disabled: the migrated live view is not loaded into the ZeroFS volume; "
-                             "dry-run is available", exit_code=2, reason="zfs_to_s3_disabled")
+    if o.to == "s3_zerofs" and o.execute and o.target_s3_prefix:
+        raise ctl.GrailError("--target-s3-prefix is dry-run only: ZFS->S3 --execute returns to the dataset prefix so the "
+                             "next promote serves the migrated volume", exit_code=2, reason="invalid_args")
     cfg, _ds = ctl._resolve_config(ns)
     zfs_cfg = cfg.get("zfs") or {}
     pool = o.pool or zfs_cfg.get("pool")
@@ -162,7 +165,7 @@ def run(argv, ctl) -> int:
         raise ctl.GrailError("zfs-migrate --execute requires --source-quiesced: stop the source writer first",
                              exit_code=2, reason="source_not_quiesced")
     if o.to == "zfs":
-        _lib = lib
+        import bot_ws_lib as _lib
         _st = _lib.read_json_safe(ctl._state_path(cfg, o.dataset)) if hasattr(ctl, "_state_path") else None
         if _st and _st.get("status") not in ("unmounted", "idle_unmounted", "budget_stopped"):
             raise ctl.GrailError(f"S3/ZeroFS source '{o.dataset}' is still mounted on this host (status {_st.get('status')}); "
@@ -170,10 +173,11 @@ def run(argv, ctl) -> int:
     if not o.live_src:
         raise ctl.GrailError("zfs-migrate --execute needs --live-src (quiesced live view of the source)",
                              exit_code=2, reason="invalid_args")
-    if o.to == "s3_zerofs" and not o.target_live:
-        raise ctl.GrailError("zfs-migrate --to s3_zerofs --execute needs --target-live (staging directory)",
+    if not os.path.isdir(o.live_src):
+        raise ctl.GrailError(f"--live-src does not exist or is not a directory: {o.live_src}",
                              exit_code=2, reason="invalid_args")
-    target_live = o.target_live or zfs_mnt
+    # ZFS->S3: target_live is a local staging copy; the live head is loaded into the ZeroFS volume.
+    target_live = o.target_live or (os.path.join(work, "staging-live") if o.to == "s3_zerofs" else zfs_mnt)
     from backends.zfs import default_profile_properties
     from backends.base import derive_zfs_raw_key
     enc_cfg = zfs_cfg.get("encryption") if isinstance(zfs_cfg.get("encryption"), dict) else {}
@@ -209,20 +213,55 @@ def run(argv, ctl) -> int:
                 runner.run(["zfs", "load-key", zfs_ds], raw_key)
             runner.run(["zfs", "mount", zfs_ds])
     else:
-        # ZFS source must not be mounted writable while it is copied.
-        rc, val, _ = runner.run(["zfs", "get", "-Hp", "-o", "value", "mounted,readonly", zfs_ds])
-        vals = val.split()
-        if rc == 0 and len(vals) >= 2 and vals[0] == "yes" and vals[1] == "off":
+        # ZFS source must exist, be mounted read-only (if copying from its mountpoint), and not writable.
+        rc, val, err = runner.run(["zfs", "get", "-Hp", "-o", "value", "mounted,readonly,mountpoint", zfs_ds])
+        vals = val.splitlines()
+        if rc != 0 or len(vals) < 3:
+            out.update(ok=False, reason="zfs_source_unreadable",
+                       error=f"cannot inspect ZFS source {zfs_ds}: {err.strip()}")
+            print(json.dumps(out, indent=2))
+            return 4
+        if vals[0] == "yes" and vals[1] == "off":
             out.update(ok=False, reason="source_not_quiesced",
                        error=f"ZFS source {zfs_ds} is mounted writable; unmount it or set readonly=on first")
             print(json.dumps(out, indent=2))
             return 4
+        if os.path.abspath(o.live_src) == os.path.abspath(vals[2]) and vals[0] != "yes":
+            out.update(ok=False, reason="source_not_mounted",
+                       error=f"ZFS source {zfs_ds} is not mounted at {vals[2]}; refusing to copy an unmounted mountpoint")
+            print(json.dumps(out, indent=2))
+            return 4
     live_src = o.live_src if o.to == "zfs" else (o.live_src or zfs_mnt)
+    loader = None
+    if o.to == "s3_zerofs":
+        import bot_ws_lib
+        from zerofs_loader import ZeroFsLiveLoader
+        if not cfg.get("password"):
+            raise ctl.GrailError("ZFS->S3 needs the ZeroFS volume password (master key or ZEROFS_PASSWORD)",
+                                 exit_code=3, reason="missing_credentials")
+        zowner = None
+        if o.zerofs_owner:
+            u, _, g = o.zerofs_owner.partition(":")
+            zowner = (int(u), int(g or u))
+        elif os.geteuid() == 0 and os.environ.get("SUDO_UID"):
+            zowner = (int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID") or os.environ["SUDO_UID"]))
+        loader = ZeroFsLiveLoader(bot_ws_lib, cfg, o.dataset, os.path.join(work, "zerofs"), owner=zowner, s3_client=ctl._dataset_client(cfg, o.dataset))
+        out["zerofs_volume"] = loader.describe()
+    jpath = os.path.join(work, "journal.json")
+    mid = f"cli-{uuid.uuid4().hex[:12]}"
+    if os.path.exists(jpath):
+        with open(jpath) as _jf:
+            _jst = json.load(_jf)
+        if _jst.get("dataset") != o.dataset or _jst.get("direction") != f"{src.name}->{dst.name}":
+            raise ctl.GrailError(f"work-dir journal belongs to {_jst.get('dataset')} ({_jst.get('direction')}), not {o.dataset}",
+                                 exit_code=2, reason="journal_mismatch")
+        mid = str(_jst["migration_id"])
     m = mv.Migrator(o.dataset, src, dst, bind, live_src, target_live, os.path.join(work, "w"),
-                    os.path.join(work, "journal.json"), pitr_lib, migration_id="cli")
+                    jpath, pitr_lib, migration_id=mid, live_loader=loader)
     st = m.run(o.target_owner)
     rec2 = bind.read()
     out.update(phase=st["phase"], points=len(st.get("snapshot_map") or []), verification=st.get("verification"),
+               retained_points=len(st.get("retained_history") or []), zerofs_live=st.get("zerofs_live"),
                warnings=st.get("warnings"), owner_after={k: rec2.get(k) for k in ("owner", "epoch", mv.BINDING_FIELD)},
                work_dir=work)
     out["ok"] = st["phase"] == mv.CUTOVER
