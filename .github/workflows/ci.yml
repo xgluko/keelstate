@@ -203,7 +203,7 @@ jobs:
             export PATH="$RUNNER_TEMP/go/bin:$PATH"
           fi
           go version
-          GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local go build -p 2 -C tools/wan-s3-proxy -o "$GITHUB_WORKSPACE/bin/wan-s3-proxy" .
+          (cd tools/wan-s3-proxy && GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local go build -p 2 -o "$GITHUB_WORKSPACE/bin/wan-s3-proxy" .)
 
       - name: Experimental regression tests on stock ZeroFS
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
