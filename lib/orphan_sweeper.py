@@ -24,6 +24,7 @@ import s3_epoch
 
 MIN_GRACE = 600.0
 VERIFIED_SUFFIX = ".verified"
+RESTORE_MAX_BYTES = 256 << 20
 DEFAULT_GRACE = 3600.0
 SEGMENT_RE = re.compile(r"([0-9a-f]{2})/([0-9a-f]{16})/([0-9a-f]{16})")
 MANIFEST_RE = re.compile(r"([0-9]{20})\.manifest")
@@ -167,6 +168,14 @@ class Store:
         st, _, _ = self._request("DELETE", key)
         require(st in (200, 202, 204), f"DELETE failed or outcome unknown for {key} (HTTP {st})",
                 "delete_failed", 5)
+
+    def put_if_absent(self, key, data):
+        """PUT with If-None-Match: * (the conditional PUT Keelstate already relies on)."""
+        st, _, _ = self._request("PUT", key, body=data, extra_headers={"If-None-Match": "*"})
+        if st == 412:
+            return False
+        require(st in (200, 201, 204), f"conditional PUT failed for {key} (HTTP {st})")
+        return True
 
     def put_empty(self, key):
         """Create an empty marker object unless it exists."""
@@ -537,7 +546,13 @@ class Sweeper:
                     and self.store.same_content(qkey, key, meta["size"]),
                     f"{key} exists again but differs from {qkey}; inspect both")
             return "present"
-        created = self.store.copy(qkey, key, self.store.list(qkey)[qkey]["etag"], dst_absent=True)
+        # Restore with a conditional PUT, not a conditional copy: destination
+        # preconditions on CopyObject are not relied on. The copy is bounded.
+        require(meta["size"] <= RESTORE_MAX_BYTES,
+                f"{key} is too large to restore automatically; recover it from {qkey}")
+        data, _ = self.store.get(qkey)
+        require(len(data) == meta["size"], f"quarantine copy {qkey} changed while reading")
+        created = self.store.put_if_absent(key, data)
         back = self.store.list(key).get(key)
         good = (back is not None and back["size"] == meta["size"]
                 and self.store.same_content(qkey, key, meta["size"]))

@@ -43,8 +43,10 @@ server-side copy to `<prefix>_grail_meta/<dataset>/orphan-quarantine/<segment>/<
 the dataset and PITR roots, and verifies the copy byte for byte. It repeats the
 final checks, then deletes the segment. After the DELETE it lists the key and
 checks ownership, metadata and references again. If anything changed, or the
-check itself fails, the segment is copied back from quarantine (only if the key
-is still absent) and the run stops with `concurrent_change` or the original
+check itself fails, the segment is written back from quarantine with a conditional
+PUT (`If-None-Match: *`), so an object that reappeared is never overwritten.
+Segments larger than 256 MiB are not restored automatically; the run stops with
+`restore_failed` and names the copy and the run stops with `concurrent_change` or the original
 error. The report lists these segments in `restored` and keeps them out of
 `deleted`. If the restore fails, the run stops with `restore_failed` and
 `restore_failed.quarantine` names the copy to recover from.
