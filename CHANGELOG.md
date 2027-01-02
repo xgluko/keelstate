@@ -5,6 +5,7 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 ## [Unreleased]
 
 ### Changed
+- `restore --verify-only` no longer writes a temporary copy of non-SQLite files: each file is hashed and size-checked straight from the decoded, authenticated chunks. SQLite files are still written so `PRAGMA integrity_check` runs on them, and chunk authentication, per-file SHA-256/size, path safety and Merkle checks are unchanged. Restore itself is unchanged.
 - `grailctl flush` reuses the pre-flush owner.json read for the flush ack: one owner GET fewer per flush (3 -> 2 requests, measured locally). The If-Match PUT now proves the owner record did not change during the whole flush; a benign ETag change falls back to a fresh read-and-PUT, and a takeover is still reported as fenced.
 
 ### Added
