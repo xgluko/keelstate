@@ -687,6 +687,10 @@ class EpochStore:
         self.last_replaced_rec = None
         cur, etag = initial_owner if initial_owner is not None else self.get_owner(dataset)
         if cur is not None and cur.get("promote_id") == pid:
+            if cur.get("owner") != host_id:
+                raise EpochConflictError(
+                    f"Cannot replay promote_id={pid} for '{dataset}': owner mismatch ({cur.get('owner')} != {host_id})"
+                )
             return cur, etag
         epoch = int(cur.get("epoch", 0)) if cur is not None else 0
         if expect_epoch is not None and expect_epoch != epoch:
@@ -743,6 +747,10 @@ class EpochStore:
 
             fresh, etag = self._read_back_after_ambiguous_put(dataset)
             if fresh is not None and fresh.get("promote_id") == pid:
+                if fresh.get("owner") != host_id:
+                    raise EpochConflictError(
+                        f"Cannot replay promote_id={pid} for '{dataset}': owner mismatch ({fresh.get('owner')} != {host_id})"
+                    )
                 self.last_replaced_rec = cur
                 return fresh, etag
             if ((fresh is None) != (cur is None)
