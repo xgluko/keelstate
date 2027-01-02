@@ -488,7 +488,34 @@ def _mount_id(fd):
     raise OSError("cannot determine mount identity for test cleanup")
 
 
-def _restore_directory_access(path):
+def _restore_permissions(path, changed):
+    # Restore deepest directories first, opening each component without links.
+    for parts, identity, mode in reversed(changed):
+        parent, name = os.path.split(os.path.abspath(path))
+        fd = -1
+        try:
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            components = [name, *parts]
+            for i, component in enumerate(components):
+                nxt = os.open(component, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+                if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError("test directory was replaced")
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != identity:
+                raise OSError("test directory was replaced")
+            os.chmod(f"/proc/self/fd/{fd}", mode)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            print(f"[_proc] could not restore directory permissions under {path}: {error}", file=sys.stderr)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+
+def _restore_directory_access(path, changed):
     # shutil.rmtree error callbacks can receive bare names relative to directory
     # descriptors. Walk the actual test tree instead, without following links.
     # Only directories need owner access to remove their contents; do not chmod
@@ -499,44 +526,46 @@ def _restore_directory_access(path):
     try:
         mount_id = _mount_id(parent_fd)
 
-        def repair(directory_fd, entry, check_file=False):
+        def repair(directory_fd, entry, parts, directory_entry=True):
             fd = os.open(entry, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
             try:
                 st = os.fstat(fd)
-                if not stat.S_ISDIR(st.st_mode):
-                    if check_file and _mount_id(fd) != mount_id:
-                        raise _MountedDirectory(f"mount still present under {path}")
-                    return False
+                is_dir = stat.S_ISDIR(st.st_mode)
                 # Mount IDs also distinguish bind mounts of the same filesystem.
-                if _mount_id(fd) != mount_id:
+                if (is_dir or not directory_entry) and _mount_id(fd) != mount_id:
                     raise _MountedDirectory(f"mount still present under {path}")
+                if not is_dir:
+                    return False
                 mode = stat.S_IMODE(st.st_mode)
                 if mode & 0o700 != 0o700:
                     os.chmod(f"/proc/self/fd/{fd}", mode | 0o700)
+                    changed.append((parts, (st.st_dev, st.st_ino), mode))
                 return True
             finally:
                 os.close(fd)
 
-        if not repair(parent_fd, name):
+        if not repair(parent_fd, name, ()):
             return
 
         def onerror(error):
             if not isinstance(error, FileNotFoundError):
                 raise error
 
-        for _current, dirs, files, dir_fd in os.fwalk(root, topdown=True, onerror=onerror, follow_symlinks=False):
+        for current, dirs, files, dir_fd in os.fwalk(root, topdown=True, onerror=onerror, follow_symlinks=False):
             if _mount_id(dir_fd) != mount_id:
                 raise _MountedDirectory(f"mount still present under {path}")
+            relative = os.path.relpath(current, root)
+            parts = () if relative == "." else tuple(relative.split(os.sep))
             keep = []
             for entry in dirs:
                 try:
-                    if repair(dir_fd, entry):
+                    if repair(dir_fd, entry, (*parts, entry)):
                         keep.append(entry)
                 except FileNotFoundError:
                     continue
             for entry in files:
                 try:
-                    repair(dir_fd, entry, check_file=True)
+                    repair(dir_fd, entry, (*parts, entry), directory_entry=False)
                 except FileNotFoundError:
                     continue
             dirs[:] = keep
@@ -549,24 +578,32 @@ def _remove_dir(path):
         return
     absolute = os.path.abspath(path)
     canonical = os.path.join(os.path.realpath(os.path.dirname(absolute)), os.path.basename(absolute))
-    # Never recurse through a mount that could not be detached.
-    if any(_within(m["mnt"], candidate) for m in mounts() for candidate in (path, canonical)):
-        print(f"[_proc] keeping {path}: mount still present", file=sys.stderr)
-        return
-    try:
-        # Verify mount identities throughout the tree before deleting anything.
-        # Restore access to restricted directories so hidden mounts are visible.
-        _restore_directory_access(path)
+    changed = []
+    removed = False
+    mounted = False
+
+    def check_mounts():
         if any(_within(m["mnt"], candidate) for m in mounts() for candidate in (path, canonical)):
             raise _MountedDirectory(f"mount still present under {path}")
+
+    # Never recurse through a mount that could not be detached.
+    try:
+        check_mounts()
+        # Verify mount identities throughout the tree before deleting anything.
+        # Restore access to restricted directories so hidden mounts are visible.
+        _restore_directory_access(path, changed)
+        check_mounts()
         _orig_rmtree(path)
-        return
+        removed = True
     except _MountedDirectory:
+        mounted = True
         print(f"[_proc] keeping {path}: mount still present", file=sys.stderr)
-        return
     except OSError:
         pass
-    if os.path.lexists(path):
+    finally:
+        if not removed and changed and os.path.lexists(path):
+            _restore_permissions(path, changed)
+    if not removed and not mounted and os.path.lexists(path):
         print(f"[_proc] could not remove {path}", file=sys.stderr)
 
 

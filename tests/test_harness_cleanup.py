@@ -97,6 +97,7 @@ class HarnessCleanupTests(unittest.TestCase):
         mounted.mkdir(parents=True)
         mounted.chmod(0o500)
         work.chmod(0o000)
+        self.root.chmod(0o000)
         original = _proc._mount_id
         mounted_identity = None
 
@@ -114,6 +115,12 @@ class HarnessCleanupTests(unittest.TestCase):
                 _proc._remove_dir(str(self.root))
         self.assertIsNotNone(mounted_identity)
         remove.assert_not_called()
+        root_mode = self.mode(self.root)
+        self.root.chmod(0o700)
+        work_mode = self.mode(work)
+        work.chmod(0o700)
+        self.assertEqual(root_mode, 0o000)
+        self.assertEqual(work_mode, 0o000)
         self.assertEqual(self.mode(mounted), 0o500)
         self.assertTrue(mounted.is_dir())
         self.assertIn("mount still present", err.getvalue())
