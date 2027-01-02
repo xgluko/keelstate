@@ -66,6 +66,25 @@ fleet/keelstate-healthcheck.sh
 
 The mount root must exist and be writable, or be creatable by your user. `mount_root` in the examples is `/mnt/keelstate`.
 
+## Onboarding with roster sync
+
+Run `fleet/keelstate-roster-sync.py --agents-dir DIR` to preview changes. Add
+`--apply` to back up and update the primary config, promote each uninitialized PITR
+dataset with `--expect-epoch 0`, and verify local ownership and mount health
+before publishing the manifest. Each new dataset is unmounted after its seed so that batches larger than the mount limit can finish. Add `--seed-new` to copy data before publication. A failed seed
+or promotion leaves the live manifest unchanged. Fix the reported issue and
+rerun with the same options to resume from the adjacent `.pending.json` file.
+Backups go in a `backups` directory beside each file unless you set `--backup-dir`.
+
+For a custom manifest, pass `--config` and, if roster sync should manage the
+daemon, `--daemon-ctl`. To include a work folder, set `--workspace-root DIR`
+and repeat `--work-dir BOT_UUID=ABSOLUTE_PATH` for folders below it. Each
+folder maps to `work/<folder-name>` and must avoid global exclusions.
+
+`--sync-standbys --standby HOST:REMOTE_PATH` copies only the published
+manifest. If a standby config lists datasets, add an id-only entry
+`"<dataset_id>": {"id": "<dataset_id>"}` under `datasets` for each new one.
+
 ## Quick start: standby
 
 Use the same bucket and prefix, with a different `host_id` (see `examples/fleet-standby-config.json`), and the same manifest.
