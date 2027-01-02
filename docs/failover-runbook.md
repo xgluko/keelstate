@@ -70,7 +70,52 @@ keelstate reconcile --config keelstate.json --autostart --json
 
 `reconcile` remounts only datasets where the bucket still names this host as owner and the epoch matches. Datasets taken over by another host are reported, not stolen.
 
-When several datasets need to restart, `reconcile --autostart` opens up to three at a time, limited by the CPUs available to the process. Each dataset keeps its own lock and ownership checks. Results are reported in dataset order. Add `--parallel N` (1–8) to change the concurrency, or `--parallel 1` to restart sequentially. The command also runs sequentially when the selected datasets overlap or may exceed mount, memory or request-budget limits. If a replication daemon reports `epoch_moved_externally` for a dataset whose owner is still this host, check `status`; if the owner is this host, resume the dataset.
+Without `--autostart`, `reconcile` only checks and repairs local state; it does not
+restart stopped datasets. `--dataset <dataset>` limits the command to one dataset.
+
+The following concurrency behavior is available on `main` and planned for 0.1.3.
+When several datasets need to restart, `reconcile --autostart` opens up to three
+at a time, limited by the CPUs available to the process. Each dataset
+keeps its own lock and ownership checks, and a failure in one dataset does
+not stop the others from being processed.
+
+```bash
+# Restart up to two datasets at a time
+keelstate reconcile --config keelstate.json --autostart --parallel 2 --json
+
+# Restart one dataset at a time
+keelstate reconcile --config keelstate.json --autostart --parallel 1 --json
+```
+
+`--parallel N` accepts 1–8. An explicit value above 1 requires `--autostart` and
+is not limited by the CPU count, only by the number of datasets. Invalid values,
+or values above 1 without `--autostart`, cause exit code `2`.
+If the process cannot read its CPU affinity, Keelstate uses the system's CPU
+count. Legacy scripts can still use `--p PATH` as an abbreviation for
+`--pp-bin PATH`; use the full option names in new scripts.
+
+`reconcile --autostart` falls back to sequential restarts, even when `--parallel`
+is greater than 1, if:
+
+- datasets use different registries, or their local or remote storage paths overlap, or a path uses an unexpected symlink;
+- starting all candidates would exceed `admission.max_mounts` when added to the other active mounts;
+- available memory is below `admission.mem_floor_mib` plus `admission.safety_reserve_mib` and the estimated `admission.per_mount_peak_mib` for every candidate;
+- the monthly Class A usage plus an estimate of 300 requests per candidate reaches `budget.class_a_hard_limit`, or any candidate is within 300 requests of `budget.per_volume_class_a_hard_limit` (a limit of 0 disables that limit);
+- planning cannot read the configuration or local state. The sequential path then reports the error.
+
+Before admitting each concurrent restart, Keelstate checks the mount, memory and
+Class A limits again. If the capacity or budget headroom is short while other
+restarts are running, it waits for them to finish. A restart that runs alone uses
+the normal sequential admission rules.
+
+Results appear in the `actions` array in dataset order. Check every entry,
+including `action`, `reason` and any nested `exit_code`. A dataset taken over by
+another host is reported as `refused_autostart` with `owned_by_other_host`
+(normally exit code `4`). If a dataset fails during restart, the command normally
+exits with `6`, even when that entry's own `exit_code` is different, for example
+`7` for a mount, memory or budget limit. PITR health alerts can take precedence.
+
+If a replication daemon reports `epoch_moved_externally` for a dataset whose owner is still this host, check `status`; if the owner is this host, resume the dataset.
 
 A replaced machine may lose background services. Check that the replication daemon and any watcher are running after a restart; in the reference deployment the daemon stayed down for about 10 minutes after a platform replacement until it was restarted by hand.
 

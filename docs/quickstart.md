@@ -53,4 +53,5 @@ The encryption password must be at least 8 characters and must not contain `$`. 
 ## Next steps
 
 - See [Examples & Upgrade Guide](examples.md) for two-host takeover/failback, experimental PITR (`history snapshot`, `list`, `restore`, `pitr-check`), and `v0.1.1 → v0.1.2` upgrade/rollback procedures.
+- See [Failover Runbook](failover-runbook.md#after-a-host-restart-or-replacement) for restarting datasets after a host restart, and [Orphan segment sweeper](orphan-sweeper.md) for the optional cleanup command on `main` (planned for 0.1.3).
 - See [Troubleshooting](troubleshooting.md) for exit codes (`2–10`), FUSE guard modes, PITR diagnostics, and common setup failures.
