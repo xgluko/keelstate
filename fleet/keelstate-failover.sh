@@ -33,6 +33,15 @@ if [[ -z "$ACTION" || -z "$CONFIG" || -z "$DATASET" ]]; then
   exit 2
 fi
 
+# Require a single path component, as the storage engine does.
+case "$DATASET" in
+  .|..|*/*|*\\*)
+    echo "ERROR: invalid dataset name: $DATASET" >&2; exit 2 ;;
+esac
+if [[ "$DATASET" == *[[:cntrl:]]* ]]; then
+  echo "ERROR: invalid dataset name: $DATASET" >&2; exit 2
+fi
+
 run_grailctl() { "$GRAILCTL" "$@"; }
 
 run_grailctl_retry() {

@@ -1916,6 +1916,24 @@ def restore_overlay_upper(src_delta_dir: str, upper_dir: str, use_sudo: bool = T
     with open(mpath) as f:
         manifest = json.load(f)
 
+    # Validate the stored manifest before copying anything. Whiteouts and opaque
+    # directories are created by privileged commands during branch restore.
+    upper_abs = os.path.abspath(upper_dir)
+    checked = {}
+    for field in ("whiteouts", "opaque_dirs"):
+        entries = manifest.get(field, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"Branch delta manifest {field} must be a list")
+        checked[field] = []
+        for rel in entries:
+            if not isinstance(rel, str) or not rel or chr(0) in rel or os.path.isabs(rel):
+                raise ValueError(f"Unsafe {field} path in branch delta manifest: {rel!r}")
+            norm = os.path.normpath(rel)
+            parts = norm.split(os.sep)
+            if norm == "." or ".." in rel.split("/") or ".." in parts or os.path.isabs(norm):
+                raise ValueError(f"Unsafe {field} path in branch delta manifest: {rel!r}")
+            checked[field].append((os.path.join(upper_dir, norm), parts))
+
     files_dir = os.path.join(src_delta_dir, "files")
     if os.path.exists(files_dir):
         for dirpath, filenames in _walk_overlay(files_dir):
@@ -1940,8 +1958,18 @@ def restore_overlay_upper(src_delta_dir: str, upper_dir: str, use_sudo: bool = T
                         except OSError:
                             pass
 
-    for rel_w in manifest.get("whiteouts", []):
-        wpath = os.path.join(upper_dir, rel_w)
+    # Preserved symlinks are leaf entries. Never use one as a parent directory
+    # or as an opaque directory, because that would redirect privileged writes.
+    for field in ("whiteouts", "opaque_dirs"):
+        for target, parts in checked[field]:
+            check = parts if field == "opaque_dirs" else parts[:-1]
+            current = upper_abs
+            for part in check:
+                current = os.path.join(current, part)
+                if os.path.islink(current):
+                    raise ValueError(f"Unsafe {field} path through symlink in branch delta manifest: {target!r}")
+
+    for wpath, _ in checked["whiteouts"]:
         os.makedirs(os.path.dirname(wpath), exist_ok=True)
         if os.path.lexists(wpath):
             os.unlink(wpath)
@@ -1950,8 +1978,7 @@ def restore_overlay_upper(src_delta_dir: str, upper_dir: str, use_sudo: bool = T
         else:
             os.mknod(wpath, stat.S_IFCHR | 0o600, os.makedev(0, 0))
 
-    for rel_o in manifest.get("opaque_dirs", []):
-        opath = os.path.join(upper_dir, rel_o)
+    for opath, _ in checked["opaque_dirs"]:
         os.makedirs(opath, exist_ok=True)
         if use_sudo:
             subprocess.run(["sudo", "-n", "setfattr", "-n", "trusted.overlay.opaque", "-v", "y", opath], check=False, env=sanitized_child_env())
