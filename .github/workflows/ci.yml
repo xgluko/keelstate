@@ -104,6 +104,7 @@ jobs:
           python3 tests/test_pitr_core_port.py
           python3 tests/test_pitr_performance.py
           python3 tests/test_pitr_restore_history_perf.py
+          python3 tests/test_pitr_restore_014.py
           python3 tests/test_pitr_controller_port.py
           python3 tests/test_audit_legacy_ring.py
           python3 tests/test_upgrade_followup.py
