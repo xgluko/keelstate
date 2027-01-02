@@ -459,7 +459,7 @@ def check_standby_epoch_guard(
     r2_epoch = st.get("r2_epoch")
     known_epoch = ds_state.get("known_epoch")
     if (ds_state.get("resume_accept_epoch") and "resume_epoch" in ds_state
-            and ds_state.get("resume_prev_known") is not None
+            and "resume_prev_known" in ds_state
             and st.get("mounted") is False
             and st.get("local_epoch") is not None and r2_epoch is not None
             and int(st["local_epoch"]) < int(r2_epoch)):
@@ -470,6 +470,12 @@ def check_standby_epoch_guard(
         # above the unmounted local registry epoch) is judged the same way. A mounted
         # volume keeps the reconciled known_epoch, so a fenced mounted writer is reported.
         known_epoch = ds_state.get("resume_prev_known")
+        if known_epoch is None:
+            # No known_epoch was recorded before the resume, so there is no earlier
+            # epoch to compare with. Compare against the local registry epoch instead:
+            # it is below the remote epoch here, so the guard reports
+            # epoch_moved_externally and the resume accepts only its reconciled epoch.
+            known_epoch = int(st["local_epoch"])
 
     if r2_owner and r2_owner != host_id:
         return False, f"standby_took_over:owner={r2_owner},epoch={r2_epoch}", st
@@ -669,6 +675,8 @@ def main() -> int:
     ap.add_argument("--no-priority-cadence", action="store_true", help="Do not ask `keelstate cadence --priority`; use the fixed priority interval (90 s unless --priority-interval-secs is set)")
     ap.add_argument("--aggregate-interval-secs", type=int, default=3600, help="How often to publish/aggregate fleet usage via S3")
     ap.add_argument("--promote-profile", choices=["default", "mirror"], default="default", help="mirror = cheap-sync copy profile (engine >= 6676b30)")
+    ap.add_argument("--live-manifest", help="Published manifest when seeding from a staged copy")
+    ap.add_argument("--require-mounted", action="store_true", help="Fail if a roster seed loses its local mount")
     ap.add_argument("--cheap-flags", action="store_true", help="Use --reuse-if-owner and flush --skip-owner-update (engine >= 6676b30)")
     ap.add_argument("--log-file", default=None, help="JSONL event log (default: <state-file dir>/watch-sync-events.jsonl)")
     ap.add_argument("--lock-file", default=None, help="Singleton lock (default: <state-file>.lock)")
@@ -687,6 +695,17 @@ def main() -> int:
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     host_id = os.environ.get("GRAIL_HOST_ID") or cfg.get("host_id") or os.uname().nodename
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    # A failed onboarding can leave mounted datasets outside the published roster.
+    live_path = Path(args.live_manifest or args.manifest)
+    protected = set()
+    try:
+        pending = json.loads(Path(str(live_path) + ".pending.json").read_text())
+    except FileNotFoundError:
+        pass
+    else:
+        live = json.loads(live_path.read_text()) if args.live_manifest else manifest
+        protected = {e["dataset_id"] for e in pending.get("entries", [])}
+        protected.difference_update(d["dataset_id"] for d in live["datasets"])
     filter_rules = manifest.get("filter_rules", {})
     datasets = [d for d in manifest["datasets"] if not d.get("retired")]
     if args.dataset:
@@ -1288,6 +1307,13 @@ def main() -> int:
         state["datasets"].setdefault(ds_id, {})["mounted"] = False
         return True
 
+    def local_mount_ready(status):
+        epoch = status.get("r2_epoch")
+        return (status.get("mounted") is True and status.get("r2_owner") == host_id
+                and type(epoch) is int and epoch > 0 and status.get("local_epoch", epoch) == epoch
+                and status.get("healthy", True) is True and not status.get("degraded")
+                and not status.get("remount_required") and not status.get("fenced"))
+
     def sync_one(ds: Dict[str, Any], now: float) -> Dict[str, Any]:
         ds_id = ds["dataset_id"]
         ds_st = state["datasets"].setdefault(ds_id, {})
@@ -1343,12 +1369,15 @@ def main() -> int:
             and bool(ds_st.get("pitr_pending") or pitr_pending(ds_id) is not None)
         )
 
+        if args.require_mounted and not local_mount_ready(st_json):
+            return {"dataset_id": ds_id, "action": "local_mount_required"}
+
         # Promote only if not currently mounted locally
         if not st_json.get("mounted"):
             if ds_st.get("mounted") and (ds_st.get("pitr_export_inconsistent") or export_journal_open(ds_id)):
                 ds_st["mounted"] = False
             hot = active_mounts_map()
-            blocked_lru = set()
+            blocked_lru = protected.intersection(hot)
             while len(hot) >= args.max_hot_mounts:
                 candidates = {k: v for k, v in hot.items() if k not in blocked_lru}
                 if not candidates:
@@ -1372,8 +1401,8 @@ def main() -> int:
             if args.cheap_flags:
                 exp_args += ["--reuse-if-owner"]
             prc, pjson = run_json_cmd([args.grailctl, "promote", "--config", args.config, "--dataset", ds_id, *exp_args, "--json"], env=env, timeout=120)
-            if prc == 7 and hot:
-                lru = min(hot, key=lambda k: _evict_key(k, now))
+            if prc == 7 and (candidates := [k for k in hot if k not in protected]):
+                lru = min(candidates, key=lambda k: _evict_key(k, now))
                 unmount_ds(lru)
                 prc, pjson = run_json_cmd([args.grailctl, "promote", "--config", args.config, "--dataset", ds_id, *exp_args, "--json"], env=env, timeout=120)
             if prc == 4:
@@ -1621,12 +1650,17 @@ def main() -> int:
                     ds_st["mounted"] = False
                     save_state(state_path, state)
                     results.append({"dataset_id": ds_id, "action": "paused_epoch_guard", "reason": reason})
+                elif args.require_mounted and not local_mount_ready(pre_json):
+                    results.append({"dataset_id": ds_id, "action": "local_mount_required"})
                 else:
                     results.append({"dataset_id": ds_id, "action": "unchanged_precheck_skip"})
                 continue
             results.append(sync_one(ds, now))
         save_state(state_path, state)
-        once_ok = all(r.get("action") in ("synced", "unchanged_precheck_skip", "skipped_paused", "backoff", "skipped_priority_cadence_paused") for r in results)
+        success = {"synced", "unchanged_precheck_skip"}
+        if not args.require_mounted:
+            success.update(("skipped_paused", "skipped_priority_cadence_paused"))
+        once_ok = all(r.get("action") in success for r in results)
         print(json.dumps({"ok": once_ok, "mode": "once", "host_id": host_id, "fleet_class_a": used_a, "results": results}, ensure_ascii=False, indent=2))
         return 0 if once_ok else 1
 
@@ -1652,8 +1686,7 @@ def main() -> int:
                                 live_mounts.add(name)
         except OSError:
             pass
-        for ds in datasets:
-            ds_id = ds["dataset_id"]
+        for ds_id in [d["dataset_id"] for d in datasets] + sorted(protected):
             ds_st = state["datasets"].setdefault(ds_id, {})
             # S3 datasets keep the previous rule (FUSE/ZeroFS only); ZFS mounts count only for ZFS datasets.
             ds_st["mounted"] = ds_id in live_mounts or (
@@ -1816,13 +1849,16 @@ def main() -> int:
         now = time.time()
         state["heartbeat_ts"] = now
         for ds_id, last_ts in list(active_mounts_map().items()):
-            if (now - last_ts) >= idle_limit:
+            if ds_id not in protected and (now - last_ts) >= idle_limit:
                 if unmount_ds(ds_id):
                     log_event(log_path, {"event": "idle_unmount", "dataset": ds_id})
         # Hard cap on warm mounts (covers mounts left over from an earlier run with a larger cap).
         hot = active_mounts_map()
         while len(hot) > args.max_hot_mounts:
-            lru = min(hot, key=lambda k: _evict_key(k, now))
+            candidates = [k for k in hot if k not in protected]
+            if not candidates:
+                break
+            lru = min(candidates, key=lambda k: _evict_key(k, now))
             ok_u = unmount_ds(lru)
             hot.pop(lru, None)
             if ok_u:
