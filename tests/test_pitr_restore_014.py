@@ -2,6 +2,7 @@
 """Restore/verify follow-ups: syncfs-based staging sync and pipelined chunk decoding."""
 import errno
 import hashlib
+import io
 import os
 from pathlib import Path
 import stat
@@ -202,21 +203,31 @@ class RestoreFollowupTests(unittest.TestCase):
         self.small_files()
         self.store.snapshot(str(self.src))
         for i, (fstype, expect_syncfs) in enumerate(
-            (("ext4", True), ("xfs", True), ("overlay", False), ("nfs4", False), (None, False))
+            (("ext4", True), ("btrfs", True), ("xfs", False), ("overlay", False), ("nfs4", False), (None, False))
         ):
             calls = []
             real = p._syncfs_fd
+            parallel = []
+            real_finish = p._RestoreSyncer.finish
 
             def counting(fd):
                 calls.append(fd)
                 return real(fd)
 
+            def finish(syncer):
+                parallel.append(True)
+                return real_finish(syncer)
+
             dest = self.root / f"fs-{i}"
             with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
                     mock.patch.object(p, "_mount_fs_type", return_value=fstype), \
-                    mock.patch.object(p, "_syncfs_fd", side_effect=counting):
+                    mock.patch.object(p, "_syncfs_fd", side_effect=counting), \
+                    mock.patch.object(p, "_source_is_fuse", return_value=False), \
+                    mock.patch.object(p._RestoreSyncer, "finish", finish):
                 self.store.restore("latest", to_dir=str(dest))
             self.assertEqual(bool(calls), expect_syncfs, fstype)
+            # Unsupported filesystems keep the previous parallel per-file synchronizer.
+            self.assertEqual(bool(parallel), not expect_syncfs, fstype)
             self.assert_same_tree(dest)
         self.assertFalse(self.leftovers())
 
@@ -228,8 +239,36 @@ class RestoreFollowupTests(unittest.TestCase):
                 self.store.restore("latest", to_dir=str(self.root / "out"))
         self.assertFalse(self.leftovers())
 
-    def test_kernel_gate_requires_linux_5_8(self):
-        cases = {"5.7.19": False, "5.8.0": True, "6.12.115+": True, "4.19.0-1": False}
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.path.isdir("/proc/self/fdinfo"), "Linux fdinfo required")
+    def test_mount_detection_uses_descriptor_mount_id(self):
+        stage = str(self.src)
+        real_open = open
+
+        def detect(mountinfo=None, fdinfo=None):
+            def fake(path, *a, **k):
+                name = str(path)
+                if name == "/proc/self/mountinfo" and mountinfo is not None:
+                    return io.BytesIO(mountinfo)
+                if name.startswith("/proc/self/fdinfo/") and fdinfo is not None:
+                    return io.BytesIO(fdinfo)
+                return real_open(path, *a, **k)
+            with mock.patch("builtins.open", side_effect=fake):
+                return p._mount_fs_type(stage)
+
+        # The hidden longer mount is ext4; the descriptor actually belongs to NFS (id 42).
+        enc = os.fsencode(os.path.realpath(stage))
+        table = (b"30 1 8:1 / " + enc + b" rw - ext4 /dev/sda1 rw\n"
+                 b"42 1 0:5 / / rw shared:2 - nfs4 server:/export rw\n")
+        self.assertEqual(detect(table, b"pos:\t0\nmnt_id:\t42\n"), "nfs4")
+        self.assertEqual(detect(table, b"mnt_id:\t30\n"), "ext4")
+        self.assertIsNone(detect(table, b"pos:\t0\n"))
+        self.assertIsNone(detect(table, b"mnt_id:\t99\n"))
+        self.assertIsNone(detect(table + table, b"mnt_id:\t42\n"))
+        self.assertIsInstance(p._mount_fs_type(stage), str)
+        self.assertIsNone(p._mount_fs_type(os.path.join(stage, "missing")))
+
+    def test_kernel_gate_requires_linux_5_17(self):
+        cases = {"5.7.19": False, "5.8.0": False, "5.16.20": False, "5.17.0": True, "6.12.115+": True, "4.19.0-1": False}
         for release, expected in cases.items():
             uname = os.uname_result(("Linux", "h", release, "v", "x86_64"))
             with mock.patch.object(p.os, "uname", return_value=uname), \

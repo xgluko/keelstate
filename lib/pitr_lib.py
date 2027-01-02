@@ -485,7 +485,11 @@ def fsync_tree(root: str) -> None:
 
 
 def _syncfs_reports_errors() -> bool:
-    """Linux 5.8+ reports writeback errors from syncfs(); older kernels only report EBADF."""
+    """Linux 5.17+ reports both writeback errors and sync_fs() errors from syncfs().
+
+    Linux 5.8 added writeback error reporting; before 5.17, errors returned by the
+    filesystem's sync_fs() callback (for example a failed device-cache flush) were ignored.
+    """
     if os.name != "posix" or not sys.platform.startswith("linux"):
         return False
     try:
@@ -493,7 +497,7 @@ def _syncfs_reports_errors() -> bool:
         version = (int(parts[0]), int("".join(ch for ch in parts[1] if ch.isdigit()) or 0))
     except (AttributeError, IndexError, ValueError):
         return False
-    return version >= (5, 8)
+    return version >= (5, 17)
 
 
 def _syncfs_fd(fd: int) -> None:
@@ -529,57 +533,57 @@ def _open_syncfs_fd(stage_dir: str) -> Optional[int]:
     return fd
 
 
-# Local filesystems whose syncfs() reports writeback errors like fsync() on each file.
-# Overlay, network and unknown filesystems keep per-file fsync.
+# Local filesystems on which restore may replace per-file fsync with syncfs().
+# Overlay, network and unknown filesystems keep per-file fsync. XFS is excluded too:
+# syncfs() does not flush a separate XFS realtime device, whereas file fsync() does.
 _SYNCFS_FILESYSTEMS = frozenset({
-    "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "tmpfs", "ramfs", "zfs", "bcachefs", "jfs", "reiserfs",
+    "ext2", "ext3", "ext4", "btrfs", "f2fs", "tmpfs", "ramfs", "zfs", "bcachefs", "jfs", "reiserfs",
 })
 
 
 def _mount_fs_type(path):
-    """Filesystem type of the mount holding path, or None if it cannot be determined."""
+    """Filesystem type of the mount actually holding path, or None if it cannot be determined.
+
+    The mount ID comes from the descriptor itself, so mounts hidden by later mounts
+    at a parent path are not mistaken for the visible one.
+    """
     if os.name != "posix" or not sys.platform.startswith("linux"):
         return None
-    target = os.path.realpath(path)
-    best = -1
-    fstype = None
     try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+                mount_id = None
+                for line in info:
+                    if line.startswith(b"mnt_id:"):
+                        mount_id = line.split(b":", 1)[1].strip()
+                        break
+        finally:
+            os.close(fd)
+        if not mount_id or not mount_id.isdigit():
+            return None
+        found = []
         with open("/proc/self/mountinfo", "rb") as fb:
             for raw_line in fb:
                 # Fields are separated by literal spaces; names may contain other Unicode spaces.
                 left, sep, right = raw_line.rstrip(b"\n").partition(b" - ")
                 if not sep:
                     continue
-                fields = [os.fsdecode(x) for x in left.split(b" ")]
-                other = [os.fsdecode(x) for x in right.split(b" ")]
-                pass  # fields are separated by literal spaces only
-                if len(fields) < 5 or not other:
+                fields = left.split(b" ")
+                other = right.split(b" ")
+                if len(fields) < 5 or not other or not other[0]:
                     continue
-                mount = fields[4]
-                if "\\" in mount:
-                    # mountinfo escapes space, tab, newline and backslash as octal.
-                    decoded = bytearray()
-                    raw = os.fsencode(mount)
-                    i = 0
-                    while i < len(raw):
-                        if raw[i] == 0x5C and raw[i + 1:i + 4].isdigit() and len(raw[i + 1:i + 4]) == 3:
-                            decoded.append(int(raw[i + 1:i + 4], 8))
-                            i += 4
-                        else:
-                            decoded.append(raw[i])
-                            i += 1
-                    mount = os.fsdecode(bytes(decoded))
-                if target == mount or target.startswith(mount if mount.endswith("/") else mount + "/"):
-                    if len(mount) >= best:
-                        best = len(mount)
-                        fstype = other[0].lower()
+                if fields[0] == mount_id:
+                    found.append(os.fsdecode(other[0]).lower())
+        if len(found) != 1:
+            return None
+        return found[0]
     except OSError:
         return None
-    return fstype
 
 
 def _syncfs_supported_fs(path: str) -> bool:
-    """True only when the filesystem holding path is a known local filesystem."""
+    """True only when the filesystem holding path is a known supported local filesystem."""
     return _mount_fs_type(path) in _SYNCFS_FILESYSTEMS
 
 
@@ -2698,10 +2702,12 @@ class PitrStore:
             syncfs_deferred = False
             if (not verify_only and os.name == "posix"
                     and len(manifest["files"]) >= PARALLEL_RESTORE_MIN_FILES
-                    and _syncfs_supported_fs(stage_dir)):
-                # One syncfs() flushes the whole staging filesystem and, since Linux 5.8,
-                # reports writeback errors, so it replaces the per-file fsync calls.
-                if _syncfs_reports_errors():
+                    and not _source_is_fuse(stage_dir)):
+                # One syncfs() flushes the whole staging filesystem and, since Linux 5.17,
+                # reports writeback and filesystem sync errors, so it replaces the per-file
+                # fsync calls on supported local filesystems. Other non-FUSE filesystems
+                # keep the parallel per-file synchronizer.
+                if _syncfs_reports_errors() and _syncfs_supported_fs(stage_dir):
                     # Open before any restored file is written (see _syncfs_fd).
                     syncfs_fd = _open_syncfs_fd(stage_dir)
                     syncfs_deferred = syncfs_fd is not None
