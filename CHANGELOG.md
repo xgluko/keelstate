@@ -3,6 +3,7 @@
 All notable changes to Keelstate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+- Fixed: reverse ZFS-to-S3 migration sidecar verification no longer fails when the old volume contains absolute or outward symlinks (e.g. venv, node_modules); sidecar extraction still rejects traversal names and writes through symlinked parents.
 - Security: ZFS backend hardening — validate gate helper pool/scope/commands/recv argv, use private mktemp dir for remote SSH gate helper, block nested destination symlinks in restore while preserving snapshot symlinks, restrict zfs-tune apply/rollback properties and paths with scratch ownership checks, use mkstemp/O_NOFOLLOW for tuner temp and lock files, and sanitize secret environment variables across ZFS subprocesses.
 
 ### Fixed
