@@ -2540,7 +2540,7 @@ def cmd_flush(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
 
         # Verify authoritative S3 ownership BEFORE flushing
         try:
-            cur, _ = store.get_owner(dataset_id)
+            cur, cur_etag = store.get_owner(dataset_id)
         except s3_epoch.S3EpochError as e:
             raise GrailError(str(e), exit_code=e.exit_code, reason="s3_error") from e
         if not cur or int(cur.get("epoch", 0)) != target_epoch or cur.get("owner") != cfg["host_id"]:
@@ -2605,7 +2605,10 @@ def cmd_flush(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
             owner_updated = False
         else:
             try:
-                updated = store.record_flush(dataset_id, cfg["host_id"], target_epoch)
+                # Reuse the pre-flush owner read: If-Match on its ETag proves the owner did not
+                # change during the flush, and saves one owner.json GET per flush.
+                updated = store.record_flush(dataset_id, cfg["host_id"], target_epoch,
+                                             initial_owner=(cur, cur_etag))
             except s3_epoch.S3EpochError as e:
                 raise GrailError(str(e), exit_code=e.exit_code, reason="fenced_after_flush") from e
             conf_epoch = int(updated["epoch"])
