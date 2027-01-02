@@ -1,7 +1,7 @@
 #!/bin/bash
 # CLI round trip as a user: keelstate zfs-migrate --to zfs --execute, then back to s3_zerofs; then PITR ops and orphan sweeper with a sidecar present.
 set -u
-R=/tmp/ks-rt
+R=/tmp/ks-rt95
 W=$(mktemp -d /tmp/ks-rtw-XXXX)
 POOL="ks_rt_$$"
 ZBIN=$HOME/rel012/bin/zerofs
@@ -36,12 +36,29 @@ mig(){ timeout 900 sudo -n $PE env GRAIL_CONFIG=$GRAIL_CONFIG GRAIL_MASTER_KEY=$
 owner(){ sudo -n cat $(find $W/s3 -name owner.json | head -1) | python3 -c 'import json,sys; r=json.load(sys.stdin); print("owner=%s epoch=%s backend=%s" % (r.get("owner"), r.get("epoch"), r.get("ks_backend")))'; }
 digest_root(){ sudo -n python3 -c "import sys; sys.path.insert(0,'$R/tools/ks_migrate'); from adapters import tree_digest; print(tree_digest(sys.argv[1]))" "$1"; }
 digest_user(){ python3 -c "import sys; sys.path.insert(0,'$R/tools/ks_migrate'); from adapters import tree_digest; print(tree_digest(sys.argv[1]))" "$1"; }
+
+special(){ python3 - "$1" <<'PY'
+import os, sys, stat
+r = sys.argv[1]
+def l(p):
+    p = os.path.join(r, p)
+    return os.readlink(p) if os.path.islink(p) else "MISSING"
+hl = os.stat(os.path.join(r, "hard-a")).st_nlink if os.path.exists(os.path.join(r, "hard-a")) else 0
+same = os.path.exists(os.path.join(r, "hard-b")) and os.stat(os.path.join(r, "hard-a")).st_ino == os.stat(os.path.join(r, "hard-b")).st_ino
+ed = os.path.isdir(os.path.join(r, "empty-dir")) and not os.path.islink(os.path.join(r, "empty-dir"))
+ro = oct(stat.S_IMODE(os.stat(os.path.join(r, "ro-dir")).st_mode)) if os.path.isdir(os.path.join(r, "ro-dir")) else "MISSING"
+print("link=%s abs=%s out=%s dirlink=%s hard_nlink=%s same_inode=%s empty_dir=%s ro_dir_mode=%s ro_file=%s" % (
+    l("link"), l("abs-link"), l("out-link"), l("dir-link"), hl, same, ed, ro, os.path.exists(os.path.join(r, "ro-dir/f.txt"))))
+PY
+}
 ZM_BEFORE=$(pgrep -fc "zerofs mount" || true)
 echo "zerofs mount procs before: $ZM_BEFORE"
 echo "== S3 promote, data, 2 snapshots, late write + scratch.tmp, flush, unmount"
 timeout 180 $K promote --config $W/cfg-s3.json --r2-config none --dataset d1 --guard-mode rootless --json >/dev/null 2>$W/p1.err; echo promote_rc=$?
 M=$W/mnt-a/d1
 echo v1 > $M/marker.txt; mkdir -p $M/sub; echo keep > $M/sub/keep.txt; ln -s marker.txt $M/link
+ln -s /etc/hostname $M/abs-link; ln -s ../../outside-target $M/out-link; ln -s sub $M/dir-link
+echo hard > $M/hard-a; ln $M/hard-a $M/hard-b; mkdir -p $M/empty-dir $M/ro-dir; echo ro > $M/ro-dir/f.txt; chmod 555 $M/ro-dir
 python3 -c "import sqlite3; c=sqlite3.connect('$M/app.db'); c.execute('create table t(x)'); c.executemany('insert into t values(?)',[(i,) for i in range(300)]); c.commit()"
 timeout 120 $K history snapshot --config $W/cfg-s3.json --r2-config none --dataset d1 --source $M --tier hot --json >/dev/null 2>&1; echo snap1_rc=$?
 sleep 1.2; echo v2 > $M/marker.txt
@@ -50,6 +67,7 @@ echo late > $M/late-write.txt; echo tmpdata > $M/scratch.tmp
 timeout 120 $K flush --config $W/cfg-s3.json --r2-config none --dataset d1 --json >/dev/null 2>&1; echo flush_rc=$?
 mkdir -p $W/live; cp -a $M/. $W/live/
 S3DIG=$(digest_user $M)
+echo "S3 special: $(special $M)"
 timeout 120 $K unmount --config $W/cfg-s3.json --r2-config none --dataset d1 --json >/dev/null 2>&1; echo unmount_rc=$?
 owner
 echo "== keelstate zfs-migrate --to zfs --execute"
@@ -58,6 +76,7 @@ python3 -c "import json; d=json.load(open('$W/m1.json')); print({k:d.get(k) for 
 owner
 ZDS=$POOL/bots/d1; ZM=$(sudo -n zfs get -H -o value mountpoint $ZDS)
 echo "ZFS digest == saved S3 live view: $([ "$(digest_root $ZM)" = "$S3DIG" ] && echo yes || echo no)"
+echo "ZFS special: $(special $ZM | sed s/^//)"
 echo "== writes on ZFS"
 echo zfs-new | sudo -n tee $ZM/from-zfs.txt >/dev/null; sudo -n chown $(id -u) $ZM/from-zfs.txt
 sudo -n zfs set readonly=on $ZDS
@@ -74,6 +93,7 @@ pgrep -fa "zerofs mount" | grep -v pgrep | cut -c1-150
 echo "== normal promote"
 timeout 180 $K promote --config $W/cfg-s3.json --r2-config none --dataset d1 --guard-mode rootless --json >/dev/null 2>$W/p2.err; echo promote_rc=$?
 [ "$(digest_user $M)" = "$ZDIG" ] && echo DIGEST_MATCH=yes || echo DIGEST_MATCH=no
+echo "S3 special after: $(special $M)"
 echo "scratch.tmp=$(cat $M/scratch.tmp 2>&1) from-zfs=$(cat $M/from-zfs.txt 2>&1) late=$(cat $M/late-write.txt 2>&1)"
 SC0=$(cd $W/s3 && sudo -n find . -path '*migration-sidecar*' -type f -exec sha256sum {} \; | sort)
 echo "== PITR list/verify, pitr-check, prune, sweeper"

@@ -292,6 +292,15 @@ def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchan
     os.makedirs(dst, exist_ok=True)
     want: Dict[str, Tuple[str, os.stat_result]] = {rel: (kind, st) for rel, kind, st in walk_tree(src)}
     have: Dict[str, Tuple[str, os.stat_result]] = {rel: (kind, st) for rel, kind, st in walk_tree(dst)}
+    # Existing read-only destination dirs must allow deletions and writes below them.
+    for rel, (kind, st) in have.items():
+        if kind == "dir":
+            p_ = os.path.join(dst, rel)
+            if not stat.S_IMODE(st.st_mode) & stat.S_IWUSR:
+                os.chmod(p_, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+    dst_root_mode = stat.S_IMODE(os.stat(dst).st_mode)
+    if not dst_root_mode & stat.S_IWUSR:
+        os.chmod(dst, dst_root_mode | stat.S_IRWXU)
     # delete extras (deepest first)
     for rel in sorted(set(have) - set(want), key=lambda r: r.count("/"), reverse=True):
         p = os.path.join(dst, rel)
@@ -301,51 +310,81 @@ def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchan
         elif os.path.lexists(p):
             os.unlink(p)
         stats.deleted += 1
-    for rel in sorted(want, key=lambda r: r.count("/")):
-        kind, st = want[rel]
-        sp, dp = os.path.join(src, rel), os.path.join(dst, rel)
-        cur = have.get(rel)
-        if cur and cur[0] != kind:
-            if cur[0] == "dir":
-                shutil.rmtree(dp)
-            else:
-                os.unlink(dp)
-            cur = None
-        if kind == "dir":
-            if os.path.islink(dp):
-                os.unlink(dp)
-            os.makedirs(dp, exist_ok=True)
-            if preserve_owner:
-                _try_lchown(dp, st.st_uid, st.st_gid)
-            os.chmod(dp, stat.S_IMODE(st.st_mode))
-        elif kind == "symlink":
-            tgt = os.readlink(sp)
-            if cur and os.readlink(dp) == tgt:
-                if preserve_owner and (cur[1].st_uid != st.st_uid or cur[1].st_gid != st.st_gid):
+    hardlinked: Dict[Tuple[int, int], str] = {}
+    deferred_dirs: List[Tuple[str, os.stat_result]] = []
+    try:
+        for rel in sorted(want, key=lambda r: r.count("/")):
+            kind, st = want[rel]
+            sp, dp = os.path.join(src, rel), os.path.join(dst, rel)
+            cur = have.get(rel)
+            if cur and cur[0] != kind:
+                if cur[0] == "dir":
+                    shutil.rmtree(dp)
+                else:
+                    os.unlink(dp)
+                cur = None
+            if kind == "dir":
+                if os.path.islink(dp):
+                    os.unlink(dp)
+                os.makedirs(dp, exist_ok=True)
+                if preserve_owner:
                     _try_lchown(dp, st.st_uid, st.st_gid)
-                stats.files_unchanged += 1
-                continue
-            if os.path.lexists(dp):
-                os.unlink(dp)
-            os.symlink(tgt, dp)
-            if preserve_owner:
-                _try_lchown(dp, st.st_uid, st.st_gid)
-            stats.files_copied += 1
-        elif kind == "file":
-            if cur and cur[1].st_size == st.st_size and sha256_file(dp) == sha256_file(sp):
-                if preserve_owner and (cur[1].st_uid != st.st_uid or cur[1].st_gid != st.st_gid):
+                # Apply the final mode after children are written (a read-only source dir must stay fillable).
+                os.chmod(dp, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+                deferred_dirs.append((dp, st))
+            elif kind == "symlink":
+                tgt = os.readlink(sp)
+                if cur and os.readlink(dp) == tgt:
+                    if preserve_owner and (cur[1].st_uid != st.st_uid or cur[1].st_gid != st.st_gid):
+                        _try_lchown(dp, st.st_uid, st.st_gid)
+                    stats.files_unchanged += 1
+                    continue
+                if os.path.lexists(dp):
+                    os.unlink(dp)
+                os.symlink(tgt, dp)
+                if preserve_owner:
                     _try_lchown(dp, st.st_uid, st.st_gid)
-                if stat.S_IMODE(cur[1].st_mode) != stat.S_IMODE(st.st_mode):
+                stats.files_copied += 1
+            elif kind == "file":
+                if st.st_nlink > 1:
+                    first = hardlinked.get((st.st_dev, st.st_ino))
+                    if first is not None and os.path.isfile(first):
+                        if os.path.lexists(dp):
+                            if os.path.isfile(dp) and os.stat(dp).st_ino == os.stat(first).st_ino and os.stat(dp).st_dev == os.stat(first).st_dev:
+                                stats.files_unchanged += 1
+                                continue
+                            os.unlink(dp)
+                        os.link(first, dp)
+                        stats.files_copied += 1
+                        continue
+                    hardlinked[(st.st_dev, st.st_ino)] = dp
+                if st.st_nlink <= 1 and cur and cur[0] == "file" and cur[1].st_nlink > 1 and os.path.lexists(dp):
+                    os.unlink(dp)  # source copy is independent; do not keep a stale hard link in dst
+                    cur = None
+                if cur and cur[1].st_size == st.st_size and sha256_file(dp) == sha256_file(sp):
+                    if preserve_owner and (cur[1].st_uid != st.st_uid or cur[1].st_gid != st.st_gid):
+                        _try_lchown(dp, st.st_uid, st.st_gid)
+                    if stat.S_IMODE(cur[1].st_mode) != stat.S_IMODE(st.st_mode):
+                        os.chmod(dp, stat.S_IMODE(st.st_mode))
+                    stats.files_unchanged += 1
+                    continue
+                if os.path.lexists(dp):
+                    os.unlink(dp)
+                stats.bytes_copied += copy_stream(sp, dp)
+                if preserve_owner:
+                    _try_lchown(dp, st.st_uid, st.st_gid)
                     os.chmod(dp, stat.S_IMODE(st.st_mode))
-                stats.files_unchanged += 1
-                continue
-            if os.path.lexists(dp):
-                os.unlink(dp)
-            stats.bytes_copied += copy_stream(sp, dp)
-            if preserve_owner:
-                _try_lchown(dp, st.st_uid, st.st_gid)
-                os.chmod(dp, stat.S_IMODE(st.st_mode))
-            stats.files_copied += 1
+                stats.files_copied += 1
+    finally:
+        if stat.S_IMODE(os.stat(dst).st_mode) != dst_root_mode:
+            os.chmod(dst, dst_root_mode)
+        for dp, st in sorted(deferred_dirs, key=lambda x: x[0].count(os.sep), reverse=True):
+            os.chmod(dp, stat.S_IMODE(st.st_mode))
+        for rel, (kind, st) in have.items():
+            if kind == "dir" and rel not in want:
+                p_ = os.path.join(dst, rel)
+                if os.path.isdir(p_) and not os.path.islink(p_):
+                    os.chmod(p_, stat.S_IMODE(st.st_mode))
     return stats
 
 
