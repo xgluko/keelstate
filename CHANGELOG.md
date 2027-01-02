@@ -4,6 +4,12 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Fixed
+- PITR snapshots no longer treat a database as a plain file when the SQLite header probe fails (for example EMFILE during parallel detection on FUSE). Resource errors retry detection serially and abort the snapshot if they persist; other read errors abort it. A database detected from its contents in the single-pass path now also excludes its `-wal`/`-shm` sidecars.
+- Parallel PITR compression and chunk decoding fall back to `os.cpu_count()` when `sched_getaffinity` fails.
+- `reconcile --p PATH` again means `--pp-bin PATH`, as before `--parallel` was added.
+- Parallel `reconcile --autostart` re-checks Class A headroom (host and per-volume limits) before admitting each concurrent restart.
+
 ### Added
 - Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history.
 

@@ -609,7 +609,23 @@ class _RestoreSyncer:
 
 # ---------------- SQLite Detection & Safe Backup ----------------
 
-def is_sqlite_file(path: str) -> bool:
+# Only a file that vanished between the scan and the probe may be treated as
+# "not SQLite" (the later read reports it). Any other OSError (EMFILE, EIO,
+# EAGAIN, EACCES, ...) says nothing about the contents: reporting "not SQLite"
+# could snapshot a database as a plain file and keep its -wal/-shm sidecars.
+# Resource errors first trigger a serial retry of a parallel detection.
+_SQLITE_PROBE_TRANSIENT_ERRNOS = frozenset(
+    getattr(errno, name) for name in ("EMFILE", "ENFILE", "ENOMEM") if hasattr(errno, name)
+)
+
+
+class SnapshotReadError(PitrError):
+    """A snapshot source file could not be inspected or read; the snapshot is aborted."""
+
+    exit_code = 6
+
+
+def is_sqlite_file(path: str, vanished: Optional[Set[str]] = None) -> bool:
     try:
         if os.name == "posix":
             # Avoid constructing a buffered file object just to inspect a header.
@@ -626,8 +642,16 @@ def is_sqlite_file(path: str) -> bool:
                 os.close(fd)
         with open(path, "rb") as f:
             return f.read(16) == SQLITE_MAGIC
-    except OSError:
+    except FileNotFoundError:
+        if vanished is not None:
+            vanished.add(path)
         return False
+    except OSError as exc:
+        if exc.errno in _SQLITE_PROBE_TRANSIENT_ERRNOS:
+            raise
+        raise SnapshotReadError(
+            f"Cannot inspect {path} to detect a SQLite database: {exc}; snapshot aborted"
+        ) from exc
 
 
 def _source_is_fuse(source_dir: str) -> bool:
@@ -737,8 +761,20 @@ def _compression_workers(new_chunks: List[Tuple[str, bytes]]) -> int:
             break
     else:
         return 1
-    cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    cpu = _available_cpus()
     return max(1, min(4, cpu))
+
+
+def _available_cpus() -> int:
+    cpu = None
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            cpu = len(os.sched_getaffinity(0))
+        except OSError:
+            cpu = None  # e.g. blocked by a container syscall policy
+    if not cpu:
+        cpu = os.cpu_count() or 1
+    return cpu
 
 
 PARALLEL_DECOMPRESSION_MIN_BYTES = 2 * 1024 * 1024
@@ -761,7 +797,7 @@ class _ChunkReader:
     def enable_parallel(self, manifest: Dict[str, Any], pack_cache: Dict[str, bytes]) -> None:
         try:
             from collections import deque
-            cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+            cpu = _available_cpus()
             workers = min(4, cpu)
             if workers <= 1:
                 return
@@ -1933,6 +1969,8 @@ class PitrStore:
             def parallel_read(fn, paths):
                 nonlocal read_pool
                 if read_pool is not None:
+                    futures = []
+                    submit_error = None
                     try:
                         size = (len(paths) + 3) // 4
                         size = max(1, size)
@@ -1940,13 +1978,32 @@ class PitrStore:
                         def batch(items):
                             return [fn(path) for path in items]
 
-                        futures = [read_pool.submit(batch, paths[i:i + size])
-                                   for i in range(0, len(paths), size)]
-                    except RuntimeError:
+                        for i in range(0, len(paths), size):
+                            futures.append(read_pool.submit(batch, paths[i:i + size]))
+                    except RuntimeError as exc:
+                        submit_error = exc
+                    values: List[Any] = []
+                    errors: List[Exception] = []
+                    for future in futures:
+                        try:
+                            values.extend(future.result())
+                        except Exception as exc:  # collected; re-raised below
+                            errors.append(exc)
+                    if errors:
+                        # Inspect every submitted batch first: a non-retryable
+                        # failure must not be hidden by a transient error (e.g.
+                        # EMFILE) raised by another batch, nor by a failed
+                        # submission that falls back to serial reads.
+                        for exc in errors:
+                            if not (isinstance(exc, OSError) and exc.errno in _SQLITE_PROBE_TRANSIENT_ERRNOS):
+                                raise exc
+                    if submit_error is not None:
                         read_pool.shutdown(wait=True, cancel_futures=True)
                         read_pool = None
+                    elif errors:
+                        raise errors[0]
                     else:
-                        return [value for future in futures for value in future.result()]
+                        return values
                 return [fn(path) for path in paths]
 
             # Workspaces whose previous snapshot contained SQLite keep the original
@@ -1955,18 +2012,42 @@ class PitrStore:
             # detection pass; other files are classified while reading their contents.
             sqlite_rels: Set[str] = set()
             single_pass_detection = not (prev_ub is not None and prev_ub.get("sqlite_checks"))
+            vanished_files: Set[str] = set()
+
+            def detect_sqlite(path: str) -> bool:
+                return is_sqlite_file(path, vanished_files)
+
             if not single_pass_detection:
+                detected_ok = False
                 if read_pool is not None:
-                    for start in range(0, len(raw_files), 128):
-                        window = raw_files[start:start + 128]
-                        detected = parallel_read(is_sqlite_file, [item[1] for item in window])
-                        for item, is_db in zip(window, detected):
-                            if is_db:
-                                sqlite_rels.add(item[0])
-                else:
-                    for rel, ap, _, _, _ in raw_files:
-                        if is_sqlite_file(ap):
-                            sqlite_rels.add(rel)
+                    try:
+                        for start in range(0, len(raw_files), 128):
+                            window = raw_files[start:start + 128]
+                            detected = parallel_read(detect_sqlite, [item[1] for item in window])
+                            for item, is_db in zip(window, detected):
+                                if is_db:
+                                    sqlite_rels.add(item[0])
+                        detected_ok = True
+                    except OSError as exc:
+                        if exc.errno not in _SQLITE_PROBE_TRANSIENT_ERRNOS:
+                            raise
+                        # Descriptor pressure from concurrent probes: drop the pool
+                        # and repeat the detection serially. If it still fails the
+                        # error propagates and the snapshot is aborted.
+                        if read_pool is not None:
+                            read_pool.shutdown(wait=True, cancel_futures=True)
+                            read_pool = None
+                        sqlite_rels.clear()
+                        vanished_files.clear()
+                if not detected_ok:
+                    try:
+                        for rel, ap, _, _, _ in raw_files:
+                            if detect_sqlite(ap):
+                                sqlite_rels.add(rel)
+                    except OSError as exc:
+                        raise SnapshotReadError(
+                            f"Cannot inspect snapshot sources to detect SQLite databases: {exc}; snapshot aborted"
+                        ) from exc
             else:
                 sidecar_bases: Set[str] = set()
                 for item in raw_files:
@@ -1974,9 +2055,30 @@ class PitrStore:
                     if name.endswith(("-wal", "-shm")):
                         sidecar_bases.add(name[:-4])
                 if sidecar_bases:
+                    try:
+                        for rel, ap, _, _, _ in raw_files:
+                            if rel in sidecar_bases and detect_sqlite(ap):
+                                sqlite_rels.add(rel)
+                    except OSError as exc:
+                        raise SnapshotReadError(
+                            f"Cannot inspect snapshot sources to detect SQLite databases: {exc}; snapshot aborted"
+                        ) from exc
+
+            # Files that vanished during detection are probed again before their
+            # sidecars are classified. A file that reappeared must not be stored
+            # as a plain file if it is a database.
+            vanished_rels: Set[str] = set()
+            if vanished_files:
+                try:
                     for rel, ap, _, _, _ in raw_files:
-                        if rel in sidecar_bases and is_sqlite_file(ap):
-                            sqlite_rels.add(rel)
+                        if ap in vanished_files:
+                            vanished_rels.add(rel)
+                            if is_sqlite_file(ap):
+                                sqlite_rels.add(rel)
+                except OSError as exc:
+                    raise SnapshotReadError(
+                        f"Cannot inspect snapshot sources to detect SQLite databases: {exc}; snapshot aborted"
+                    ) from exc
 
             sidecar_skip: Set[str] = set()
             for sr in sqlite_rels:
@@ -2018,6 +2120,17 @@ class PitrStore:
                 if rel in sidecar_skip:
                     continue
                 is_db = rel in sqlite_rels
+                if rel in vanished_rels and not is_db:
+                    try:
+                        is_db = is_sqlite_file(ap)
+                    except OSError as exc:
+                        raise SnapshotReadError(
+                            f"Cannot inspect {ap} to detect a SQLite database: {exc}; snapshot aborted"
+                        ) from exc
+                    if is_db:
+                        sqlite_rels.add(rel)
+                        sidecar_skip.add(rel + "-wal")
+                        sidecar_skip.add(rel + "-shm")
                 if is_db:
                     read_path, chk = backup_and_check_sqlite(ap, tmp_dir, rel)
                     chunk_sz = int(chk["page_size"]) or 4096
@@ -2033,11 +2146,15 @@ class PitrStore:
                 pages_changed = 0
 
                 prefetched_data = prefetched.pop(ap, None) if read_pool is not None and not is_db else None
+                if rel in vanished_rels and not is_db and isinstance(prefetched_data, bytes) and prefetched_data.startswith(SQLITE_MAGIC):
+                    raise SnapshotReadError(f"{ap} reappeared as a SQLite database after detection; snapshot aborted")
                 if isinstance(prefetched_data, OSError):
                     raise prefetched_data
                 input_file = io.BytesIO(prefetched_data) if prefetched_data is not None else open(read_path, "rb")
                 pending_block: Optional[bytes] = None
-                if single_pass_detection and not is_db:
+                # Also in the two-pass path: a file classified as plain earlier may
+                # have been replaced by a SQLite database before it is read.
+                if not is_db:
                     try:
                         initial_block = input_file.read(DEFAULT_CHUNK_SIZE)
                     except BaseException:
@@ -2046,6 +2163,12 @@ class PitrStore:
                     if initial_block.startswith(SQLITE_MAGIC):
                         input_file.close()
                         is_db = True
+                        # The sidecar probe may have failed to classify this
+                        # database (for example it was missing then); its
+                        # sidecars sort after it and must still be skipped.
+                        sqlite_rels.add(rel)
+                        sidecar_skip.add(rel + "-wal")
+                        sidecar_skip.add(rel + "-shm")
                         read_path, chk = backup_and_check_sqlite(ap, tmp_dir, rel)
                         chunk_sz = int(chk["page_size"]) or 4096
                         input_file = open(read_path, "rb")
@@ -2061,6 +2184,8 @@ class PitrStore:
                             blk = f.read(chunk_sz)
                         if not blk:
                             break
+                        if rel in vanished_rels and not is_db and not f_chunks and blk.startswith(SQLITE_MAGIC):
+                            raise SnapshotReadError(f"{ap} reappeared as a SQLite database after detection; snapshot aborted")
                         f_size += len(blk)
                         ch_sha = hashlib.sha256(blk).hexdigest()
                         if not f_chunks:
