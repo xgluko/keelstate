@@ -1957,11 +1957,20 @@ class PitrStore:
                 name = item[0]
                 if name.endswith(("-wal", "-shm")):
                     sidecar_bases.add(name[:-4])
-            prechecked_sqlite: Set[str] = set()
-            if sidecar_bases:
+            # Previously observed databases are only a hint: verify their actual
+            # header before opening them directly through SQLite's backup API.
+            previous_sqlite: Set[str] = set()
+            if prev_ub is not None:
+                for check in prev_ub.get("sqlite_checks") or []:
+                    if isinstance(check, dict) and isinstance(check.get("path_sha256"), str):
+                        previous_sqlite.add(check["path_sha256"])
+            if sidecar_bases or previous_sqlite:
                 for rel, ap, _, _, _ in raw_files:
-                    if rel in sidecar_bases:
-                        prechecked_sqlite.add(rel)
+                    known_db = (
+                        bool(previous_sqlite)
+                        and hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16] in previous_sqlite
+                    )
+                    if rel in sidecar_bases or known_db:
                         if is_sqlite_file(ap):
                             sqlite_rels.add(rel)
 
