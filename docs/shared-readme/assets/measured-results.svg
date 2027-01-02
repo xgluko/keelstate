@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="774" viewBox="0 0 1100 774" role="img" aria-label="Keelstate v0.1.3 measured results: takeover by another host 451 ms and failback 362 ms (medians, local S3); crash recovery 5/5 after SIGKILL (local S3); 38 production datasets, 3.16 GB. Live R2, 31 Dec 2026: takeover drill 7.18 s median, planned takeover 18.6 s with full verification, failback 3.9 s + 11.3 s pull-back.">
+<rect x="0.0" y="0.0" width="1100.0" height="774.0" rx="0" fill="#FFFFFF"/>
+<rect x="0.0" y="0.0" width="1100.0" height="104.0" rx="0" fill="#083B35"/>
+<g transform="translate(22,17) scale(0.06836)">
+  <rect width="1024" height="1024" fill="#083B35"/>
+  <path fill="#DDF6A4" d="M481 222A292 292 0 0 0 481 802V696A187 187 0 0 1 481 328Z M543 222A292 292 0 0 1 802 481H696A187 187 0 0 0 543 328Z"/>
+  <path fill="#DDF6A4" d="M356 474H668L579 557L544 666H480L445 557Z"/>
+  <path fill="#64DDB7" d="M802 543A292 292 0 0 1 543 802V696A187 187 0 0 0 696 543Z"/>
+</g>
+<text x="104.0" y="46.0" font-size="32.0" fill="#DDF6A4" font-weight="750" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Measured results</text>
+<text x="104.0" y="75.0" font-size="17.0" fill="#FFFFFF" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Keelstate v0.1.3 on stock ZeroFS 2.3.7 · speed, reliability and cost</text>
+<text x="1072.0" y="45.0" font-size="14.0" fill="#64DDB7" font-weight="500" text-anchor="end" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">2 Jan 2027</text>
+<rect x="28.0" y="128.0" width="252.0" height="132.0" rx="12" fill="#F2F8F3" stroke="#CDE0D6" stroke-width="1"/>
+<rect x="28.0" y="128.0" width="6.0" height="132.0" rx="3" fill="#0D6B5C"/>
+<text x="48.0" y="182.0" font-size="40.0" fill="#0D6B5C" font-weight="800" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">451 ms</text>
+<text x="48.0" y="212.0" font-size="16.0" fill="#0B302B" font-weight="700" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Takeover by another host</text>
+<text x="48.0" y="232.0" font-size="13.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">median, local S3, v0.1.3</text>
+<rect x="292.0" y="128.0" width="252.0" height="132.0" rx="12" fill="#F2F8F3" stroke="#CDE0D6" stroke-width="1"/>
+<rect x="292.0" y="128.0" width="6.0" height="132.0" rx="3" fill="#0D6B5C"/>
+<text x="312.0" y="182.0" font-size="40.0" fill="#0D6B5C" font-weight="800" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">362 ms</text>
+<text x="312.0" y="212.0" font-size="16.0" fill="#0B302B" font-weight="700" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Failback to the first host</text>
+<text x="312.0" y="232.0" font-size="13.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">median, local S3, v0.1.3</text>
+<rect x="556.0" y="128.0" width="252.0" height="132.0" rx="12" fill="#F2F8F3" stroke="#CDE0D6" stroke-width="1"/>
+<rect x="556.0" y="128.0" width="6.0" height="132.0" rx="3" fill="#0D6B5C"/>
+<text x="576.0" y="182.0" font-size="40.0" fill="#0D6B5C" font-weight="800" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">5 / 5</text>
+<text x="576.0" y="212.0" font-size="16.0" fill="#0B302B" font-weight="700" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Crash recovery</text>
+<text x="576.0" y="232.0" font-size="13.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">SIGKILL after flush, local S3</text>
+<rect x="820.0" y="128.0" width="252.0" height="132.0" rx="12" fill="#F2F8F3" stroke="#CDE0D6" stroke-width="1"/>
+<rect x="820.0" y="128.0" width="6.0" height="132.0" rx="3" fill="#0D6B5C"/>
+<text x="840.0" y="182.0" font-size="40.0" fill="#0D6B5C" font-weight="800" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">38</text>
+<text x="840.0" y="212.0" font-size="16.0" fill="#0B302B" font-weight="700" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Datasets in production</text>
+<text x="840.0" y="232.0" font-size="13.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">3.16 GB replicated to R2</text>
+<rect x="28.0" y="282.0" width="1044.0" height="34.0" rx="8" fill="#124C43"/>
+<text x="44.0" y="305.0" font-size="14.5" fill="#FFFFFF" font-weight="700" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">RELIABILITY</text>
+<rect x="28.0" y="316.0" width="1044.0" height="40.0" rx="0" fill="#F2F8F3"/>
+<text x="44.0" y="342.0" font-size="16.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Live R2 takeover drill, 31 Dec 2026</text>
+<text x="1056.0" y="342.0" font-size="16.5" fill="#0B302B" font-weight="700" text-anchor="end" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">7.18 s median to first read (n=12), data identical 12/12</text>
+<rect x="28.0" y="356.0" width="1044.0" height="40.0" rx="0" fill="#FFFFFF"/>
+<text x="44.0" y="382.0" font-size="16.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Planned production takeover, 31 Dec 2026</text>
+<text x="1056.0" y="382.0" font-size="16.5" fill="#0B302B" font-weight="700" text-anchor="end" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">18.6 s with full verification; volume ready in 6.3 s</text>
+<rect x="28.0" y="396.0" width="1044.0" height="40.0" rx="0" fill="#F2F8F3"/>
+<text x="44.0" y="422.0" font-size="16.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Production failback, 31 Dec 2026</text>
+<text x="1056.0" y="422.0" font-size="16.5" fill="#0B302B" font-weight="700" text-anchor="end" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">3.9 s on standby + 11.3 s pull-back on primary</text>
+<line x1="28" y1="436" x2="1072" y2="436" stroke="#CDE0D6"/>
+<rect x="28.0" y="450.0" width="1044.0" height="34.0" rx="8" fill="#124C43"/>
+<text x="44.0" y="473.0" font-size="14.5" fill="#FFFFFF" font-weight="700" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">SPEED</text>
+<rect x="28.0" y="484.0" width="1044.0" height="40.0" rx="0" fill="#F2F8F3"/>
+<text x="44.0" y="510.0" font-size="16.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">CLI startup, keelstate --help, warm cache</text>
+<text x="1056.0" y="510.0" font-size="16.5" fill="#0B302B" font-weight="700" text-anchor="end" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">45.9 ms (Python) · Rust edition 1.70 ms</text>
+<rect x="28.0" y="524.0" width="1044.0" height="40.0" rx="0" fill="#FFFFFF"/>
+<text x="44.0" y="550.0" font-size="16.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Cold promote / flush / unmount, local S3</text>
+<text x="1056.0" y="550.0" font-size="16.5" fill="#0B302B" font-weight="700" text-anchor="end" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">396 ms · 108 ms · 308 ms medians, v0.1.3</text>
+<line x1="28" y1="564" x2="1072" y2="564" stroke="#CDE0D6"/>
+<rect x="28.0" y="578.0" width="1044.0" height="34.0" rx="8" fill="#124C43"/>
+<text x="44.0" y="601.0" font-size="14.5" fill="#FFFFFF" font-weight="700" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">COST ON STOCK ZEROFS 2.3.7</text>
+<rect x="28.0" y="612.0" width="1044.0" height="40.0" rx="0" fill="#F2F8F3"/>
+<text x="44.0" y="638.0" font-size="16.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Warm / cold sync cycle, Class A, 30–31 Dec</text>
+<text x="1056.0" y="638.0" font-size="16.5" fill="#0B302B" font-weight="700" text-anchor="end" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">5.5 / 27.5 median (n=10), live R2</text>
+<rect x="28.0" y="652.0" width="1044.0" height="40.0" rx="0" fill="#FFFFFF"/>
+<text x="44.0" y="678.0" font-size="16.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">First startup sweep, Class A, 30–31 Dec</text>
+<text x="1056.0" y="678.0" font-size="16.5" fill="#0B302B" font-weight="700" text-anchor="end" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">282 (281 on local S3, v0.1.3)</text>
+<rect x="28.0" y="692.0" width="1044.0" height="40.0" rx="0" fill="#F2F8F3"/>
+<text x="44.0" y="718.0" font-size="16.0" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Production R2 use, January to 2 Jan 09:24</text>
+<text x="1056.0" y="718.0" font-size="16.5" fill="#0B302B" font-weight="700" text-anchor="end" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">11,607 Class A · 29,588 Class B</text>
+<line x1="28" y1="732" x2="1072" y2="732" stroke="#CDE0D6"/>
+<text x="28.0" y="754.0" font-size="13.5" fill="#42655D" font-weight="400" text-anchor="start" font-family="Inter,'Segoe UI',Helvetica,Arial,sans-serif">Local S3 = local S3-compatible test server, not live R2. Sources and dates for every figure: details below.</text>
+</svg>

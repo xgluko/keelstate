@@ -1,0 +1,207 @@
+# Keelstate reference details
+
+Detailed sections moved from the README so the shared README stays short. The README is generated from `docs/shared-readme/`.
+
+## 30-second quickstart
+
+Keelstate gives each AI agent a normal directory whose contents are stored, encrypted, in an S3-compatible bucket (Cloudflare R2, AWS S3, MinIO). Exactly one host writes a dataset at a time. Another host can take it over in seconds, and the previous writer is fenced so it cannot publish stale writes.
+
+Watch a takeover and failback on your own machine, with a local S3 server and no cloud account:
+
+```bash
+git clone https://github.com/xgluko/keelstate.git && cd keelstate
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+export TMPDIR=/tmp
+scripts/install-keelstate.sh
+demo/takeover-failback-demo.sh --fast
+```
+
+Needs Linux x86-64, `/dev/fuse`, `fusermount3`, Python 3.11+ and `rclone` (on `PATH`, in `$HOME/bin`, or set `RCLONE_BIN`). The short `TMPDIR` avoids overlong Unix-socket paths on hosts that set a deeply nested temporary directory. The demo mounts a dataset, writes to it, lets a second host take over, shows the old writer rejected with `rc=4`, then fails back, and ends with `DEMO PASS`. In the recording above the takeover took under a second. To connect a real bucket, see [Quick start](#quick-start).
+
+Keelstate (development codename *Grail*) gives each agent a normal POSIX directory whose contents live in an object store such as Cloudflare R2, AWS S3 or MinIO. Any host that holds the credentials can take that directory over in seconds. A monotonically increasing *epoch* stored in the bucket makes sure that a host that lost ownership cannot publish stale writes.
+
+It was built to keep a fleet of long-running agents working when the machine, or the account, that runs them fails: the agent's files, SQLite databases and memory notes are replicated to object storage, and a standby host (another agent box, a WSL machine, a small server) can pick them up.
+
+> Scope: this repository contains the core coordinator and storage engine (`keelstate`, `grailctl`, `bot-ws`) and the fleet tools in [`fleet/`](../fleet/): the sync daemon, the standby takeover and failback kit, pull-back and merge-back, roster sync, health check, budget reconciliation and the primary liveness watcher. See [Fleet mode](#fleet-mode).
+
+> Status: **v0.1.3**. This is a working system that runs a 38-dataset fleet, not a finished product. Read [Limitations](#limitations) before relying on it.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph A["Host A (primary)"]
+    BA["Agent / sync daemon"] --> MA["FUSE mount<br/>dataset dir"]
+    MA --> ZA["ZeroFS 2.3.7"]
+    CA["keelstate<br/>epoch + flush + budget"]
+  end
+  subgraph B["Host B (standby)"]
+    BB["Agent on standby"] --> MB["FUSE mount<br/>dataset dir"]
+    MB --> ZB["ZeroFS 2.3.7"]
+    CB["keelstate"]
+  end
+  ZA -- "encrypted segments,<br/>manifests" --> S3[("S3-compatible bucket<br/>Cloudflare R2 / S3 / MinIO")]
+  ZB -- "encrypted segments,<br/>manifests" --> S3
+  CA -- "CAS owner.json<br/>epoch, owner, generation" --> S3
+  CB -- "CAS owner.json<br/>epoch, owner, generation" --> S3
+  W["External watcher<br/>(optional, read-only)"] -. "checks primary liveness" .-> A
+```
+
+Components:
+
+| Component | Role |
+|---|---|
+| `bin/keelstate` | Coordinator CLI (front end; `bin/grailctl` is kept as a compatibility alias): `preflight`, `promote`, `status`, `flush`, `unmount`, `reconcile`, `sweep-orphans` (opt-in), `usage`, `cadence`, `history` (experimental PITR) and `sqlite-lane` (opt-in). Owns the S3 epoch protocol. |
+| `bin/bot-ws` | Workspace manager around ZeroFS: mounts, watchdogs, stale-mount cleanup. |
+| `lib/s3_epoch.py` | Standard-library SigV4 client for the conditional-write (CAS) ownership record. |
+| `lib/r2_usage.py` | Per-host monthly Class A/B ledger and Class A budget evaluator. |
+| `bin/keelstate-history`, `lib/pitr_lib.py` | Experimental point-in-time history: encrypted snapshots and restore into a new directory. Off by default (`pitr_enabled=false`). Needs `cryptography>=51.0.1`. |
+| `lib/rpo_policy.py` | Priority-lane sync cadence (30 s by default) with a graduated budget guard. |
+| `lib/sqlite_lane.py` | Opt-in SQLite WAL-shipping lane. Off by default. |
+| ZeroFS 2.3.7 | Third-party filesystem that stores POSIX files as encrypted, compressed objects in S3 (AGPL-3.0, used as a separate process). |
+| `patches/zerofs-v2.3.7-keelstate-cost-knobs.patch` | Optional cost-tuning patch for ZeroFS (opt-in via `--cost-tuning`). |
+
+Details: [docs/architecture.md](architecture.md).
+
+## Quick start
+
+Requirements: Linux x86-64 (the official ZeroFS 2.3.7 binary is statically linked; only the optional patched build needs glibc ≥ 2.39), `/dev/fuse` and `fusermount3`, Python 3.11+, and an S3-compatible bucket that supports conditional writes (`If-Match` / `If-None-Match`). Cloudflare R2 does.
+
+```bash
+git clone https://github.com/xgluko/keelstate.git && cd keelstate
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+export TMPDIR=/tmp
+scripts/install-keelstate.sh            # installs keelstate and pinned ZeroFS 2.3.7 (SHA-256 verified)
+
+export GRAIL_R2_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+export GRAIL_R2_BUCKET="<BUCKET>"
+export AWS_ACCESS_KEY_ID="<ACCESS_KEY_ID>"
+export AWS_SECRET_ACCESS_KEY="<SECRET_ACCESS_KEY>"
+export ZEROFS_PASSWORD="<DATASET_ENCRYPTION_PASSWORD>"   # high-entropy random password, at least 8 characters, no '$'
+
+cat > keelstate.json <<'JSON'
+{"schema_version": 1, "host_id": "host-a", "r2": {"prefix": "keelstate/v1", "region": "auto"}}
+JSON
+
+keelstate preflight --config keelstate.json --dataset my-agent --json
+keelstate promote   --config keelstate.json --dataset my-agent --json   # mounts the dataset read-write
+# ... the agent reads and writes files under the reported data_path ...
+keelstate flush     --config keelstate.json --dataset my-agent --json   # durability barrier
+keelstate unmount   --config keelstate.json --dataset my-agent --json
+```
+
+Secrets are read from the environment. Configuration environment variables keep the `GRAIL_` prefix from the development codename. `keelstate` can also resolve `pass://` references through a Proton Pass wrapper (`--env-file`), but that is optional.
+
+### Try the demo
+
+```bash
+demo/takeover-failback-demo.sh
+```
+
+It starts a local S3 server with `rclone serve s3` (or uses `DEMO_S3_ENDPOINT`, for example MinIO or an R2 canary bucket), runs two simulated hosts through promote, takeover, stale-writer fencing and failback, and prints `DEMO PASS`. See [demo/README.md](../demo/README.md).
+
+## Fleet mode
+
+Fleet mode replicates agents' local folders to object storage and handles standby takeover and failback. It is the mode used in production.
+
+```bash
+mkdir -p ~/.config/keelstate
+cp examples/fleet-primary-config.json ~/.config/keelstate/config.json   # edit endpoint, bucket and mount_root
+cp examples/fleet-manifest.json ~/.config/keelstate/manifest.json       # list each dataset's source folders
+
+python3 fleet/keelstate-watch-sync.py --mode once   # one sync pass
+fleet/keelstate-sync-daemon.sh start                # supervised sync daemon
+fleet/keelstate-healthcheck.sh                      # exit 0 when healthy
+```
+
+On a standby host, `fleet/keelstate-standby.sh takeover <dataset> --planned --full-verify` takes a dataset over and verifies it. After `fleet/keelstate-standby.sh failback <dataset>`, the primary runs `fleet/keelstate-failover.sh pull-back`, reviews `fleet/keelstate-merge-back.py` (dry-run by default), and resumes the dataset with `fleet/keelstate-sync-daemon.sh resume <dataset> --confirm-merged`. Full guide: [docs/fleet-mode.md](fleet-mode.md).
+
+## Status / Known issues
+
+- **Experimental ZFS over kernel NBD is unsafe and unsupported.** Disconnect tests suspended pools and left permanent ZFS data/metadata errors, including with a plain local-file NBD backend. `sync_writes=true` does not make kernel-NBD disconnect/reconnect safe; see [the replication findings](experimental/zfs-replication.md).
+
+PITR handover races R-01 through R-04 are fixed in v0.1.2, with regression
+coverage in the PITR race and lock-invariant test suites. PITR remains
+experimental, off by default, and restore-to-path only; don't rely on it as the
+only backup.
+
+- **Experimental history (`keelstate history`).** Off by default for every dataset (`pitr_enabled=false`). When enabled, it stores encrypted snapshots and can list, show, restore and prune them. Restore writes into a new directory (`keelstate history restore --dataset <dataset> --at txg:<N> --to <new-dir>`, or `bin/keelstate-history restore <dataset> ...` from a checkout; the installer does not put `keelstate-history` on `PATH`); to put a snapshot back in place, unmount the dataset and swap the directories manually. In-place `restore --promote` is refused with exit code 2. History needs `cryptography>=51.0.1`, and pruning old snapshots should run daily (`scripts/keelstate-pitr-maintenance.py`).
+- **30 s priority lane.** `keelstate cadence --priority` returns a 30 s sync interval for priority datasets, down from 90 s, with a budget guard that lengthens the interval as monthly Class A/B usage approaches the target (half of the R2 free tier by default). The 30 s interval assumes the patched ZeroFS build; on stock ZeroFS with the daily sweep the safe minimum is about 73–87 s. The fleet sync daemon (`fleet/keelstate-watch-sync.py`) takes the priority-dataset interval, debounce and max dirty age from `keelstate cadence --priority` (30 s by default, stretched by the budget guard). If cadence exits 7 (hard budget limit), priority datasets are not synced until it admits them again. If cadence is unavailable or returns no usable answer, the daemon falls back to 90 s. `--priority-interval-secs` sets a fixed interval instead, and `--no-priority-cadence` keeps the fixed 90 s.
+- **Experimental stale-read shortening.** By default (`fencing_poll_secs=0`) a writer that lost ownership is stopped through ZeroFS log fencing; in single live runs on R2 the old writer's read failed 16.4–20.0 s after takeover. Setting `fencing_poll_secs` above 0 turns on experimental lease polling that shortens stale reads to about 7 s. It is off by default and has known issues listed in [docs/known-issues.md](known-issues.md).
+- **Opt-in SQLite WAL lane.** `keelstate sqlite-lane` ships SQLite WAL changes to object storage and is off unless `--enable-sqlite-lane` or `sqlite_lane.enabled=true` is set. In a live R2 run after the fail-closed fixes (1 transaction/s, 5 s interval) it used 700 Class A and 660 Class B per hour (660 Class A in steady state); across 5 `SIGKILL` trials the RPO median was 4.01 s and the maximum 4.76 s, and all 5 restored databases passed `integrity_check`.
+  Each database needs a unique ID within its dataset. The default is the basename. For duplicate basenames or names outside `[A-Za-z0-9._-]+`, supply a distinct `--db-id` on every lane command. The IDs `.` and `..` are reserved. To access a legacy backup of `sales 1.db`, specify its old stored ID explicitly (`--db-id sales_1.db`). Verify which database owns that history before resuming shipping or running GC.
+- **Testing with the patched engine.** The suites `test_m8_codex_default`, `test_m8_fencing`, `test_m8_unreconciled_rollback`, `test_m8_v010_default` and `test_orphan_deletion` run locally against the patched ZeroFS build (`bin/zerofs-patched`); in CI they are explicitly skipped when that build is missing, because it is not included in releases.
+
+More detail: [docs/known-issues.md](known-issues.md) and [Limitations](#limitations).
+
+## ZFS: where it stands
+
+- **Today.** Keelstate stores data through ZeroFS. The default path uses no ZFS. Opt-in point-in-time recovery uses a ZFS-inspired uberblock ring for snapshot history.
+- **Experimental and unsupported.** The [userspace `zfs-fuse` proof of concept](experimental/zfs-over-nbd.md) verified 203/203 snapshot checksums after a clean export and restart. The [kernel OpenZFS test (PR #9)](https://github.com/xgluko/keelstate/pull/9) passed stale-writer fencing but failed mid-write recovery: the live dataset would not mount after reimport and scrub found 496 errors. Follow-up [disconnect tests (PR #13)](https://github.com/xgluko/keelstate/pull/13) recorded pool suspension and permanent errors in 5/5 accumulated trials against a plain local-file NBD backend. The kernel NBD disconnect path is unsafe; do not treat reconnect, `sync_writes=true`, or a clean reimport as a durability guarantee.
+- **SLOG experiment guidance only.** If conducting a disposable experiment, the current recommendation is DRBD protocol C under the SLOG, `on-no-data-accessible=suspend-io`, and external fencing. Do not permit Solo or fallback acknowledgements. A plain degraded log mirror acknowledged 50/50 fsync calls while its peer was offline and both block counters stayed unchanged. Full evidence and limits: [ZFS crash recovery and replication](experimental/zfs-replication.md).
+- **Research.** The [native object-store vdev proposal](roadmap.md#native-object-store-vdev-openzfs-master--delphix-dose-port) would port Delphix DOSE to OpenZFS master. A single-writer Linux prototype is estimated at 17–29 engineer-weeks with an independent agent, or 12–21 if the Rust agent’s license permits reuse. Reuse rights remain unconfirmed.
+
+## Limitations
+
+- **Replication, not direct mount, is the production mode today.** Agents write to local folders and copies reach R2 within minutes, so a sudden loss of the primary can lose the changes made since the last sync.
+- **Failover is operator-initiated.** A standby watcher can report that the primary is down, but it does not promote anything by itself.
+- **Live mounts are slow for durable writes.** In a live-mount pilot, a SQLite WAL commit with `synchronous=FULL` took 681.5 ms p50 on a mounted ZeroFS volume over R2, against 0.12 ms p50 on local disk, and each durable write cost about 8.6 Class A requests. This is why production uses replication from local folders.
+- **Single writer per dataset.** SlateDB, which ZeroFS uses, allows one writer. There are no shared read-write volumes.
+- **Stale reads.** A writer that lost ownership can keep serving reads of its cached view until its next manifest poll: up to about 30 s with `--cost-tuning` (measured 25.0–25.4 s, n=2, with a 30 s poll interval); stock ZeroFS polls every 5 s.
+- **Fencing return codes differ by direction.** A stale writer is rejected, but in one direction the flush returned `rc=6 not_mounted` instead of `rc=4 fenced`. Treat both as "fenced".
+- **Standby capacity.** In the reference deployment one standby mounted at most 10 datasets at once and another at most 4, out of 35.
+- **Orphan segment deletion** was verified in milestone 8 with a real sealed orphan segment: it was deleted on both stock and patched ZeroFS, locally and on live R2, while live segments were kept (one segment per case).
+- **Platform.** Linux x86-64. The official ZeroFS 2.3.7 binary is statically linked. The optional patched ZeroFS build is dynamically linked and needs glibc ≥ 2.39 (Debian 13, Ubuntu 24.04 or newer).
+
+## What's new in v0.1.3
+
+- `keelstate reconcile --autostart` restarts independent datasets concurrently; see [After a host restart or replacement](failover-runbook.md#after-a-host-restart-or-replacement).
+- `keelstate sweep-orphans` is a manual, opt-in command for removing unreferenced storage segments; see [Orphan segment sweeper](orphan-sweeper.md).
+- Experimental PITR restores and pruning retain the `v0.1.2` storage format; see [PITR behavior in 0.1.3](examples.md#pitr-behavior-for-013).
+
+A Rust edition, released as v0.1.3, is available at [xgluko/keelstate-rs](https://github.com/xgluko/keelstate-rs). The commands in this documentation refer to the Python implementation.
+
+## Rust vs Python benchmarks
+
+Measured freshly on Linux x86-64 (8 vCPU, Python 3.13.5 with **warm `__pycache__` bytecode cache**, Rust 1.101.0 `--release`) using interleaved **AB/BA** pairs (1 warmup + 7 measured runs; 5 measured runs for heavy snapshot/restore) against a local mock S3 server on a 9.33 MB, 303-file synthetic workspace. Per-child Peak RSS was measured via a minimal `vfork + execvp + wait4` wrapper so child memory is not masked by the Python harness's RSS.
+
+### Latency & Peak Memory (interleaved AB/BA medians)
+
+| Command / Operation | Python 3.13 (median) | Rust release (median) | Speedup | Python Peak RSS | Rust Peak RSS | Memory |
+|---|---:|---:|---:|---:|---:|---:|
+| `keelstate --help` (startup) | 47.18 ms | 2.46 ms | **19.2×** | 19.08 MiB | 5.39 MiB | **3.5× less** |
+| `bot-ws --help` (startup) | 65.00 ms | 1.74 ms | **37.4×** | 24.31 MiB | 3.69 MiB | **6.6× less** |
+| `bot-ws status --json` | 67.74 ms | 2.12 ms | **32.0×** | 24.42 MiB | 4.85 MiB | **5.0× less** |
+| `history list` | 74.18 ms | 4.64 ms | **16.0×** | 24.54 MiB | 9.87 MiB | **2.5× less** |
+| `history show --at txg:1` | 73.48 ms | 4.78 ms | **15.4×** | 24.50 MiB | 10.68 MiB | **2.3× less** |
+| `reconcile --json` | 70.15 ms | 4.88 ms | **14.4×** | 22.41 MiB | 10.05 MiB | **2.2× less** |
+| `cadence --json` | 48.02 ms | 3.68 ms | **13.1×** | 19.73 MiB | 7.77 MiB | **2.5× less** |
+| `usage --json` | 46.11 ms | 5.40 ms | **8.5×** | 19.70 MiB | 7.62 MiB | **2.6× less** |
+| `pitr-check` | 125.21 ms | 49.20 ms | **2.5×** | 24.81 MiB | 10.19 MiB | **2.4× less** |
+| `status` | 113.10 ms | 49.41 ms | **2.3×** | 24.06 MiB | 10.66 MiB | **2.3× less** |
+| `history restore` (9.3 MB, 303 files) | 160.26 ms | 77.92 ms | **2.1×** | 39.36 MiB | 22.08 MiB | **1.8× less** |
+| `history snapshot` (unchanged, 9.3 MB) | 151.11 ms | 73.97 ms | **2.0×** | 30.19 MiB | 17.89 MiB | **1.7× less** |
+| `history snapshot` (1 file changed) | 209.59 ms | 120.57 ms | **1.7×** | 30.20 MiB | 17.86 MiB | **1.7× less** |
+
+### Footprint & Honest Trade-offs
+
+| Artifact | Size on disk | Notes |
+|---|---:|---|
+| Rust `keelstate` (release, unstripped / stripped) | 16.06 MiB / 12.89 MiB | Self-contained native binary; no Python or `cryptography` wheel needed |
+| Rust `bot-ws` (release, unstripped / stripped) | 10.01 MiB / 7.51 MiB | Self-contained native binary |
+| Python source tree (`bin/`, `lib/`, `fleet/`) | 0.96 MiB | Smaller source footprint, but requires Python 3.11+ and `cryptography` runtime |
+
+- **Where Rust loses on disk size:** the two compiled native binaries total ~20.4 MiB stripped (~26.1 MiB unstripped), whereas the Python source tree is 0.96 MiB (excluding the Python interpreter and `cryptography` wheel).
+- **Where both are equal:** mounted FUSE data-plane I/O (`fsync_4k`, `seq_read`) executes inside the same external stock ZeroFS 2.3.7 binary, so mounted filesystem throughput is identical between Python and Rust.
+
+### Reproducing the benchmarks
+
+```bash
+git clone https://github.com/xgluko/keelstate.git
+git clone https://github.com/xgluko/keelstate-rs.git
+cd keelstate-rs
+cargo build --locked --workspace --release
+KEELSTATE_PY_ROOT="$PWD/../keelstate" \
+KEELSTATE_RS_BIN="$PWD/target/release/keelstate" \
+python3 scripts/bench_vs_python.py --runs 7 --output bench-results.json
+```
