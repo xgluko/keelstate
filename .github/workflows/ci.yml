@@ -153,6 +153,7 @@ jobs:
           python3 tests/test_ks_migrate_round3.py
           python3 tests/test_ks_migrate_reverse.py
           python3 tests/test_ks_migrate_cli_roundtrip.py
+          python3 tests/test_ks_migrate_sync_special.py
           python3 tests/test_zfs_round17_unit.py
           python3 tests/test_ks_migrate_sidecar_links.py
           python3 tests/test_zfs_security_audit.py

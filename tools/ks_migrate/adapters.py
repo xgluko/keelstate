@@ -301,6 +301,8 @@ def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchan
         elif os.path.lexists(p):
             os.unlink(p)
         stats.deleted += 1
+    hardlinked: Dict[Tuple[int, int], str] = {}
+    deferred_dirs: List[Tuple[str, os.stat_result]] = []
     for rel in sorted(want, key=lambda r: r.count("/")):
         kind, st = want[rel]
         sp, dp = os.path.join(src, rel), os.path.join(dst, rel)
@@ -317,7 +319,9 @@ def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchan
             os.makedirs(dp, exist_ok=True)
             if preserve_owner:
                 _try_lchown(dp, st.st_uid, st.st_gid)
-            os.chmod(dp, stat.S_IMODE(st.st_mode))
+            # Apply the final mode after children are written (a read-only source dir must stay fillable).
+            os.chmod(dp, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+            deferred_dirs.append((dp, st))
         elif kind == "symlink":
             tgt = os.readlink(sp)
             if cur and os.readlink(dp) == tgt:
@@ -332,6 +336,18 @@ def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchan
                 _try_lchown(dp, st.st_uid, st.st_gid)
             stats.files_copied += 1
         elif kind == "file":
+            if st.st_nlink > 1:
+                first = hardlinked.get((st.st_dev, st.st_ino))
+                if first is not None and os.path.isfile(first):
+                    if os.path.lexists(dp):
+                        if os.path.isfile(dp) and os.stat(dp).st_ino == os.stat(first).st_ino and os.stat(dp).st_dev == os.stat(first).st_dev:
+                            stats.files_unchanged += 1
+                            continue
+                        os.unlink(dp)
+                    os.link(first, dp)
+                    stats.files_copied += 1
+                    continue
+                hardlinked[(st.st_dev, st.st_ino)] = dp
             if cur and cur[1].st_size == st.st_size and sha256_file(dp) == sha256_file(sp):
                 if preserve_owner and (cur[1].st_uid != st.st_uid or cur[1].st_gid != st.st_gid):
                     _try_lchown(dp, st.st_uid, st.st_gid)
@@ -346,6 +362,8 @@ def sync_tree(src: str, dst: str, stats: Optional[CopyStats] = None, link_unchan
                 _try_lchown(dp, st.st_uid, st.st_gid)
                 os.chmod(dp, stat.S_IMODE(st.st_mode))
             stats.files_copied += 1
+    for dp, st in sorted(deferred_dirs, key=lambda x: x[0].count(os.sep), reverse=True):
+        os.chmod(dp, stat.S_IMODE(st.st_mode))
     return stats
 
 
