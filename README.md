@@ -4,6 +4,60 @@
 
 # Keelstate
 
+<!-- keelstate-dashboard:start -->
+## Keelstate at a glance
+
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/dashboard/keelstate-dashboard-mobile.png">
+  <img alt="Keelstate comparison: features, speed, reliability and agent support for Python, Rust, Blood, Rattle, Rust + Verus, MoonBit and hybrid Bend 2" src="docs/dashboard/keelstate-dashboard.png" width="100%">
+</picture>
+
+Implementations: [Python](https://github.com/xgluko/keelstate) · [Rust](https://github.com/xgluko/keelstate-rs) · [Blood](https://github.com/xgluko/keelstate-blood) · Rattle · Rust + Verus · MoonBit · Bend 2 (hybrid).
+
+<details><summary>Comparison table and measurement details</summary>
+
+| Implementation | Status | Working features | Startup | Tests | Verification | Setup | JSON errors |
+|---|---|---:|---:|---:|---|---|---:|
+| Python | released 0.1.3 | 18/18 | 45.9 ms | 422/422 | Tests only | Single installer | 3/3 |
+| Rust | released 0.1.3 | 18/18 | 1.70 ms | 218/218 | Tests only | 4 commands | 3/3 |
+| Blood | partial | 2/18 (+12 partial) | 0.62 ms | 137/137 | 4 model-checked | 4 commands | 2/3 |
+| Rattle | model only | 0/18 (+4 partial) | not comparable | 8/8 | 19 proved | n/a | n/a |
+| Rust + Verus | ready 0.1.3 | 18/18 | 1.62 ms | 222/222 | 19 proved | 4 commands | 3/3 |
+| MoonBit | partial | 1/18 (+11 partial) | 0.83 ms | 9/9 | 15 proved | 2 commands | 3/3 |
+| Bend 2 (hybrid) | model only | 0/18 (+7 partial) | not comparable | 13/13 | 8 proved | 2 commands | 0/3 |
+
+| Metric | Python | Rust | Blood | Rattle | Rust + Verus | MoonBit | Bend 2 (hybrid) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| List snapshots | 71.5 ms | 7.36 ms | 1.78 ms | not comparable | 7.04 ms | 4.43 ms | not comparable |
+| Restore snapshots | 198 ms | 111 ms | 242 ms | not comparable | 98.8 ms | 169 ms | not comparable |
+| Create snapshot | 223 ms | 119 ms | different work | not comparable | 119 ms | 59.1 ms | not comparable |
+| Peak memory | 39.4 MiB | 22.6 MiB | 15.8 MiB | not comparable | 22.6 MiB | 35.0 MiB | not comparable |
+| Download size | 0.98 MiB | 13.0 MiB | 1.67 MiB | no binary | 13.1 MiB | 2.48 MiB | not comparable |
+| Cross-version tests | reference | 103/104 | 82/82 | n/a | 130/131 | 36/36 | 56/56 |
+| Encryption libraries | Audited libs | Audited libs | Unaudited libs | none | Audited libs | OpenSSL | none |
+| Source lines | 18,992 | 54,430 | 17,338 | 1,027 | 55,847 | 5,035 | 3,324 |
+| Language maturity | stable | stable | pre-alpha | research | beta | beta | pre-alpha |
+
+**Features.** A feature counts as working when it normally behaves like the Python reference, allowing minor differences. Python and Rust are released as 0.1.3. Rust and Rust + Verus provide the same main functionality; their minor differences are a few experimental promotion options, no support for abbreviated option names, no separate history command alias, and no support for JSON integers larger than 64 unsigned bits. The same standard applies to Blood and MoonBit: commands that implement only a simplified substitute for the Python command count as partial. MoonBit's snapshot history is partial because deleting old snapshots is disabled. Bend 2 is a hybrid: Bend makes the decisions, while Python handles storage and input/output.
+
+**Measurements.** Python, Rust (the released 0.1.3 binary), Rust + Verus, Blood and MoonBit were timed in turn in a single run on the same generated dataset (303 files, about 9.3 MB) and the same local S3-compatible storage server, after warm-up runs. Times are medians. Startup runs the command with --help. Restores were checked for identical file contents and permissions. The computer was also running other work, so ratios are more meaningful than absolute times.
+
+**Comparability.** Only implementations with at least one working feature are compared on speed, memory and size. Blood's snapshot makes fewer storage requests than Python and Rust, so its snapshot time is not compared. A new snapshot containing changed data was created by Python, Rust and MoonBit and restored by Python with identical contents and permissions; MoonBit uses the same sequence of storage requests and locks the history while writing. Download size is the stripped main binary for compiled implementations and the source files for Python, excluding the Python runtime.
+
+**Reliability.** Test suites differ between implementations, so counts are not a common score. Cross-version tests count input cases or operation traces, not individual output fields or repeated operations; MoonBit also has a separate set of 2,760 parameter combinations for its snapshot scheduling policy. Rust and Rust + Verus each fail one cross-version test involving very large integers. Formal verification counts distinct meaningful properties, combining helper proofs and duplicate statements. MoonBit uses OpenSSL for encryption and hashing when that library is available, otherwise its own implementations that have not been independently audited. Python test counts come from [continuous integration](https://github.com/xgluko/keelstate/actions/runs/53281380889): 422 passed, 1 skipped. Rust test counts come from [continuous integration](https://github.com/xgluko/keelstate-rs/actions/runs/53281387463): 218 passed, 1 skipped. — means no measurement is available; n/a means not applicable.
+
+**For agents.** Setup commands are the documented commands from cloning to having a runnable program, excluding the connection to cloud storage. Python has a single installer that also installs the storage engine. JSON error support was tested by running three commands with a missing configuration file: success means the command returns JSON containing a reason and an exit code matching the process exit code.
+
+- **Python** (3 commands): `git clone … && cd keelstate`, `scripts/install-keelstate.sh` (installs Keelstate and the storage engine).
+- **Rust** (4 commands): `sudo apt-get install …`, `git clone … && cd keelstate-rs`, `cargo build --locked --workspace --release`.
+- **Blood** (4 commands): `sudo apt-get install …`, `git clone …`, `cd keelstate-blood`, `blood build -o bin/keelstate`.
+- **Rust + Verus** (4 commands): the same dependency installation, cloning and directory change as Rust, then `cargo build --locked --workspace --release`; a separate Verus command checks the proofs.
+- **MoonBit** (2 commands): enter the project directory, `moon build --target native --release` (MoonBit toolchain and C compiler required).
+- **Bend 2 (hybrid)** (2 commands): enter the project directory, `bend src/LiveMain.bend -o bin/keelstate-bend-live` (Bend and Python 3 required).
+
+</details>
+<!-- keelstate-dashboard:end -->
+
 **Durable, encrypted state for AI agents, with one fenced writer and verified takeover in seconds.**
 
 [![CI](https://github.com/xgluko/keelstate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/xgluko/keelstate/actions/workflows/ci.yml) [![Security](https://github.com/xgluko/keelstate/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/xgluko/keelstate/actions/workflows/security.yml) [![CodeQL](https://github.com/xgluko/keelstate/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/xgluko/keelstate/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/xgluko/keelstate/badge)](https://scorecard.dev/viewer/?uri=github.com/xgluko/keelstate) [![Latest release](https://img.shields.io/github/v/release/xgluko/keelstate)](https://github.com/xgluko/keelstate/releases/latest) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
