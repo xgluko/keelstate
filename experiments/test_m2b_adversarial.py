@@ -362,7 +362,7 @@ def main() -> int:
             rc10, out10, _, _ = run_cmd([GRAILCTL, "preflight", "--r2-config", r2_cfg_path, "--dataset", "ds10", "--guard-mode", "rootless", "--json"], e10)
             assert rc10 == 0 and out10["r2_ok"] is True, (rc10, out10)
             # Confirm no hardcoded personal account names in bin/grailctl or lib/*.py
-            for rel in ("bin/grailctl", "bin/bot-ws", "lib/bot_ws_lib.py", "lib/s3_epoch.py", "lib/r2_usage.py"):
+            for rel in ("bin/grailctl", "lib/grailctl_cli.py", "bin/bot-ws", "lib/bot_ws_lib.py", "lib/s3_epoch.py", "lib/r2_usage.py"):
                 txt = open(os.path.join(ROOT, rel)).read().lower()
                 assert not re.search(r"[0-9a-f]{32}\.r2\.cloudflarestorage", txt), f"Hardcoded account found in {rel}"
             record("ADV-10_r2_config_json_no_hardcoded_account", "PASS", {"preflight_ok": out10["ok"], "r2_ok": out10["r2_ok"]})

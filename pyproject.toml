@@ -29,4 +29,5 @@ py-modules = [
   "s3_epoch",
   "sqlite_lane",
   "sqlite_lane_gc",
+  "grailctl_cli",
 ]

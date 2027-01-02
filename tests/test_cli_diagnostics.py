@@ -392,7 +392,7 @@ class DependencyDocs(unittest.TestCase):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())
         self.assertEqual(project["project"]["optional-dependencies"]["history"], [f"cryptography>={requirement}"])
         for name in ("README.md", "CONTRIBUTING.md", "docs/known-issues.md", "docs/examples.md",
-                     "docs/troubleshooting.md", "bin/grailctl", "lib/pitr_lib.py"):
+                     "docs/troubleshooting.md", "lib/grailctl_cli.py", "lib/pitr_lib.py"):
             versions = re.findall(r"cryptography>=([0-9.]+)", (ROOT / name).read_text())
             self.assertTrue(versions, name)
             self.assertEqual(set(versions), {requirement}, name)
