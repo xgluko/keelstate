@@ -802,6 +802,9 @@ def _count_active_mounts(cfg: Dict[str, Any], exclude_dataset: Optional[str] = N
     return active
 
 
+# Planning estimate of Class A requests per parallel restart.
+PARALLEL_RESTART_CLASS_A = 300
+
 _reconcile_parallel = threading.local()
 
 
@@ -825,15 +828,47 @@ class _ParallelAdmission:
                     if not active:
                         extra += 1
                         memory += max(1, int(other_cfg["admission"]["per_mount_peak_mib"]))
+                others = [other for other in self.pending if other != dataset_id]
                 try:
                     result = _admission_and_budget(cfg, dataset_id, extra, memory)
+                    # The planning estimate (300 Class A per restart) is re-checked
+                    # at admission: requests of restarts still in flight are not yet
+                    # all recorded, and other activity may have used the budget since
+                    # planning. While another parallel restart is in flight, wait for
+                    # it to finish instead of starting one more concurrently.
+                    if others and self._class_a_headroom_short(cfg, dataset_id, others):
+                        self.cond.wait(timeout=0.25)
+                        continue
                 except GrailError:
-                    if any(other != dataset_id for other in self.pending):
+                    if others:
                         self.cond.wait(timeout=0.25)
                         continue
                     raise
                 self.pending[dataset_id] = cfg
                 return result
+
+    @staticmethod
+    def _class_a_headroom_short(cfg, dataset_id, others) -> bool:
+        bud = cfg["budget"]
+        ust = r2_usage.get_month_usage(
+            cfg["registry_dir"],
+            warn_threshold=int(bud["class_a_warn"]),
+            hard_limit=int(bud["class_a_hard_limit"]),
+            per_volume_hard_limit=bud.get("per_volume_class_a_hard_limit"),
+        )
+        limit = int(bud["class_a_hard_limit"])
+        if limit > 0 and int(ust["total"]["class_a"]) + PARALLEL_RESTART_CLASS_A * (len(others) + 1) >= limit:
+            return True
+        volume_limit = int(bud.get("per_volume_class_a_hard_limit") or 0)
+        if volume_limit > 0:
+            # Every restart that would run concurrently must still have its
+            # per-volume headroom, including ones admitted earlier.
+            volumes = ust.get("by_volume") or {}
+            for dsid in [dataset_id, *others]:
+                used = int((volumes.get(dsid) or {}).get("class_a", 0))
+                if used + PARALLEL_RESTART_CLASS_A >= volume_limit:
+                    return True
+        return False
 
     def release(self, dataset_id):
         with self.cond:
@@ -3635,7 +3670,14 @@ def _reconcile_workers(args, sdir, target_ids):
         if needs_pitr:
             # Finish lazy initialization before worker threads inspect the module.
             _pitr_available()
-        cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        cpu = None
+        if hasattr(os, "sched_getaffinity"):
+            try:
+                cpu = len(os.sched_getaffinity(0))
+            except OSError:
+                cpu = None
+        if not cpu:
+            cpu = os.cpu_count() or 1
         workers = requested if requested is not None else min(_DEFAULT_RECONCILE_PARALLEL, max(1, cpu))
         workers = min(workers, len(candidates))
         if workers < 2:
@@ -4965,6 +5007,28 @@ def cmd_provision_password(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int
 def build_parser(command: Optional[str] = None) -> "argparse.ArgumentParser":
     """Stop after the selected lifecycle command. Help and unknown commands get the full CLI."""
     import argparse
+
+    class _ReconcileParser(argparse.ArgumentParser):
+        """Reconcile parser that keeps abbreviations valid before --parallel existed.
+
+        Adding --parallel made abbreviations such as --p (previously --pp-bin)
+        ambiguous, so reconcile exited 2 even without any parallel request. An
+        abbreviation that is ambiguous only because of --parallel keeps its old
+        meaning; --parallel itself must be spelled out or abbreviated unambiguously
+        (--par...). All other abbreviations behave as before.
+        """
+
+        def _get_option_tuples(self, option_string):
+            result = super()._get_option_tuples(option_string)
+            if len(result) > 1:
+                prefix = option_string.partition("=")[0]
+                if not any(tup[1] == prefix for tup in result):
+                    legacy = [tup for tup in result if tup[1] != "--parallel"]
+                    if len(legacy) == 1:
+                        return legacy
+            return result
+
+
     p = argparse.ArgumentParser(prog="grailctl", description="Keelstate coordinator contract CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -5039,6 +5103,8 @@ def build_parser(command: Optional[str] = None) -> "argparse.ArgumentParser":
     add_common(sp_reset, require_dataset=True)
 
     sp_rc = sub.add_parser("reconcile", help="Reconcile local registry after restart/VM replacement")
+    # Python 3.11 argparse has no parser_class for subparsers; switch the class instead.
+    sp_rc.__class__ = _ReconcileParser
     add_common(sp_rc, require_dataset=False)
     sp_rc.add_argument("--autostart", action="store_true")
     sp_rc.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N", default=None,

@@ -112,6 +112,7 @@ jobs:
           python3 tests/test_orphan_sweeper.py
           python3 tests/test_orphan_sweeper_faults.py
           python3 tests/test_orphan_sweeper_hardening.py
+          python3 tests/test_audit013_fixes.py
 
       - name: Security & correctness audit regression tests
         run: python3 tests/test_security_audit_fixes.py
