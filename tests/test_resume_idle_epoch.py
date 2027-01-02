@@ -218,6 +218,9 @@ class ResumeIdleEpochTests(unittest.TestCase):
         # local epoch equals the remote epoch, but the local state is marked fenced.
         s = self.sim
         s.idle_after_external_same_host_promote()
+        st = json.loads(s.statep.read_text())
+        st["datasets"][DS]["known_epoch"] = 10  # daemon already knew epoch 10
+        s.statep.write_text(json.dumps(st))
         s.vol["status"] = "fenced"
         s.save_vol()
         orig = s.command
