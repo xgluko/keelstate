@@ -98,7 +98,7 @@ Secrets are read from the environment. Configuration environment variables keep 
 demo/takeover-failback-demo.sh
 ```
 
-It starts a local S3 server with `rclone serve s3` (or uses `DEMO_S3_ENDPOINT`, for example MinIO or an R2 canary bucket), runs two simulated hosts through promote, takeover, stale-writer fencing and failback, and prints `DEMO PASS`. See [demo/README.md](../demo/README.md).
+It starts a local S3 server with `rclone serve s3` (or uses `DEMO_S3_ENDPOINT`, for example MinIO or an R2 canary bucket), runs two simulated hosts through promote, takeover, stale-writer fencing and failback, and prints `DEMO PASS`. See [demo/README.md](https://github.com/xgluko/keelstate/blob/main/demo/README.md).
 
 ## Fleet mode
 
@@ -139,7 +139,7 @@ More detail: [docs/known-issues.md](known-issues.md) and [Limitations](#limitati
 - **Today.** Keelstate stores data through ZeroFS. The default path uses no ZFS. Opt-in point-in-time recovery uses a ZFS-inspired uberblock ring for snapshot history.
 - **Experimental and unsupported.** The [userspace `zfs-fuse` proof of concept](experimental/zfs-over-nbd.md) verified 203/203 snapshot checksums after a clean export and restart. The [kernel OpenZFS test (PR #9)](https://github.com/xgluko/keelstate/pull/9) passed stale-writer fencing but failed mid-write recovery: the live dataset would not mount after reimport and scrub found 496 errors. Follow-up [disconnect tests (PR #13)](https://github.com/xgluko/keelstate/pull/13) recorded pool suspension and permanent errors in 5/5 accumulated trials against a plain local-file NBD backend. The kernel NBD disconnect path is unsafe; do not treat reconnect, `sync_writes=true`, or a clean reimport as a durability guarantee.
 - **SLOG experiment guidance only.** If conducting a disposable experiment, the current recommendation is DRBD protocol C under the SLOG, `on-no-data-accessible=suspend-io`, and external fencing. Do not permit Solo or fallback acknowledgements. A plain degraded log mirror acknowledged 50/50 fsync calls while its peer was offline and both block counters stayed unchanged. Full evidence and limits: [ZFS crash recovery and replication](experimental/zfs-replication.md).
-- **Research.** The [native object-store vdev proposal](roadmap.md#native-object-store-vdev-openzfs-master--delphix-dose-port) would port Delphix DOSE to OpenZFS master. A single-writer Linux prototype is estimated at 17–29 engineer-weeks with an independent agent, or 12–21 if the Rust agent’s license permits reuse. Reuse rights remain unconfirmed.
+- **Research.** The [native object-store vdev proposal](roadmap.md#native-object-store-vdev-openzfs-master-delphix-dose-port) would port Delphix DOSE to OpenZFS master. A single-writer Linux prototype is estimated at 17–29 engineer-weeks with an independent agent, or 12–21 if the Rust agent’s license permits reuse. Reuse rights remain unconfirmed.
 
 ## Limitations
 
