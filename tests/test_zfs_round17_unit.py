@@ -27,7 +27,9 @@ class ParetoTest(unittest.TestCase):
     def test_source_separates_front_from_acceptance(self):
         src = (ROOT / "lib" / "backends" / "ks_zfs_tuner.py").read_text()
         self.assertIn("accepted_front", src)
-        self.assertIn("for o in measured)", src)
+        # The dominance predicate lives in the callable pareto_front(); both fronts use it.
+        self.assertIn("pareto = pareto_front(measured)", src)
+        self.assertIn("accepted_front = pareto_front(ok)", src)
 
     def test_reads_in_repo_props_candidates(self):
         p = t._props_candidates_path(None)

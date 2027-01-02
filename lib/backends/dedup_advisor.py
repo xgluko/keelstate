@@ -649,19 +649,13 @@ class Scanner:
         net = e["saved"] - e["count"] * DDT_DISK
         core = e["count"] * DDT_CORE
         ratio = e["total"] / e["unique"] if e["unique"] > 0 else 1.0
-        reasons = []
-        if not measured:
-            reasons.append("not_fully_measured" if not complete else "no_nonzero_data")
-        if measured:
-            if ratio < th:
-                reasons.append("ratio_below_threshold")
-            if net <= 0:
-                reasons.append("net_saving_not_positive")
-            if o.host_ram <= 0 or core > RAM_FRACTION * o.host_ram:
-                reasons.append("ddt_ram_limit")
-            if parse_version(o.openzfs_version) < (2, 3, 0) or not o.fast_dedup:
-                reasons.append("fast_dedup_unavailable")
-        rules_dedup = "blake3" if measured and not reasons else "off"
+        decision = dedup_rules_decision(
+            measured=measured, ratio=ratio, saved=e["saved"], count=e["count"], recordsize=o.recordsize,
+            host_ram=o.host_ram, openzfs_version=o.openzfs_version, fast_dedup=o.fast_dedup,
+            min_saved_bytes=o.min_saved_bytes,
+            incomplete_reason="not_fully_measured" if not complete else "no_nonzero_data")
+        reasons = decision["reasons"]
+        rules_dedup = decision["dedup"]
         min_saved = o.min_saved_bytes
 
         reflink_saved = e["reflink"]
@@ -673,9 +667,6 @@ class Scanner:
         reflink_useful = (
             measured and reflink_supported and reflink_saved > 0 and reflink_ratio >= th
         )
-        if rules_dedup == "blake3" and net < min_saved:
-            rules_dedup = "off"
-            reasons.append("net_saving_below_minimum")
         reflink_below_min = reflink_useful and reflink_saved < min_saved
         if reflink_below_min:
             reflink_useful = False
@@ -773,6 +764,41 @@ class Scanner:
             "skipped": {},
         }
         return {"dataset": ds.id, "profile": profile, "analysis": analysis}
+
+
+DEFAULT_MIN_SAVED_BYTES = 1048576
+
+
+def dedup_rules_decision(*, measured, ratio, saved, count, recordsize, host_ram, openzfs_version,
+                        fast_dedup=True, min_saved_bytes=DEFAULT_MIN_SAVED_BYTES, incomplete_reason="not_fully_measured"):
+    """Dedup rules schema 3.0 decision for one dataset (shared by the advisor and zfs-tune).
+
+    measured: the dataset was fully measured and has nonzero data.
+    ratio: within-dataset post-compression marginal dedup ratio R.
+    saved: compressed bytes saved by dedup (total - unique).
+    count: unique nonzero blocks (DDT entries).
+    Returns dedup ("blake3"/"off"), reasons, threshold, net saved bytes and DDT core bytes.
+    """
+    th = threshold(recordsize)
+    net = saved - count * DDT_DISK
+    core = count * DDT_CORE
+    reasons = []
+    if not measured:
+        reasons.append(incomplete_reason)
+    if measured:
+        if ratio < th:
+            reasons.append("ratio_below_threshold")
+        if net <= 0:
+            reasons.append("net_saving_not_positive")
+        if host_ram <= 0 or core > RAM_FRACTION * host_ram:
+            reasons.append("ddt_ram_limit")
+        if parse_version(openzfs_version) < (2, 3, 0) or not fast_dedup:
+            reasons.append("fast_dedup_unavailable")
+    rules_dedup = "blake3" if measured and not reasons else "off"
+    if rules_dedup == "blake3" and net < min_saved_bytes:
+        rules_dedup = "off"
+        reasons.append("net_saving_below_minimum")
+    return {"dedup": rules_dedup, "reasons": reasons, "threshold": th, "net": net, "core": core}
 
 
 def size_label(n):

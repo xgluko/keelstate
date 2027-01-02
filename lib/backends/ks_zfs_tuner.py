@@ -37,7 +37,7 @@ import time
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
@@ -656,9 +656,12 @@ def default_dedup_rules() -> Dict[str, Any]:
 def load_dedup_rules(shared_dir: Optional[Path]) -> Dict[str, Any]:
     """Load DEDUP-RULES.json supporting both flat schema and DEDUP-RULES.json v1.0 schema."""
     defaults = default_dedup_rules()
-    if not shared_dir:
-        return defaults
-    p = shared_dir / "DEDUP-RULES.json"
+    if shared_dir:
+        p = Path(shared_dir) / "DEDUP-RULES.json"
+        if not p.exists() and (Path(shared_dir) / "dedup_rules.json").exists():
+            p = Path(shared_dir) / "dedup_rules.json"
+    else:
+        p = Path(__file__).resolve().with_name("dedup_rules.json")
     if not p.exists():
         return defaults
     try:
@@ -693,6 +696,11 @@ def load_dedup_rules(shared_dir: Optional[Path]) -> Dict[str, Any]:
         out["dedup_rules_schema_version"] = str(data.get("schema_version", "1.0"))
         if "when_enabled_required_settings" in data:
             out["dedup_property"] = str(data["when_enabled_required_settings"].get("dedup_property", "blake3"))
+    elif str(data.get("schema_version", "")).startswith("3"):
+        # Schema 3.0: one per-dataset decision procedure, evaluated by dedup_rules_decision().
+        out["schema3"] = data
+        out["dedup_rules_schema_version"] = str(data.get("schema_version"))
+        out["dedup_property"] = str((data.get("when_enabled_required_settings") or {}).get("dedup_property", "blake3"))
     else:
         out.update(data)
     return out
@@ -1152,6 +1160,91 @@ def detect_arc_knee_mb(bench_rows: List[Dict[str, Any]]) -> Optional[Dict[str, A
     }
 
 
+def _recordsize_bytes(value: Any) -> int:
+    s = str(value or "128K").strip().upper().replace("IB", "").replace("B", "")
+    mult = {"K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024}.get(s[-1:], 1)
+    try:
+        return int(float(s[:-1] if mult != 1 else s) * mult)
+    except ValueError:
+        return 128 * 1024
+
+
+def schema3_dedup_decision(
+    workload: Dict[str, Any],
+    props_cand: Dict[str, Any],
+    dedup_rules: Dict[str, Any],
+    host_ram_bytes: int,
+    zfs_ver: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Apply dedup rules schema 3.0 (the zfs-dedup-advisor procedure) to the tuner workload estimate.
+
+    The tuner has no block scan, so the inputs are estimated from the workload profile:
+      R = dedup_ratio_estimate; compressed = total_bytes / estimated_compression_ratio;
+      saved = compressed * (1 - 1/R); unique_nonzero_blocks = ceil((compressed / R) / recordsize).
+    The recordsize is the workspace class recordsize (default 128K). A workload without a dedup
+    ratio estimate counts as unmeasured, which the rules decide as off.
+    """
+    try:
+        from dedup_advisor import dedup_rules_decision  # type: ignore
+    except ImportError:  # imported as a package
+        from backends.dedup_advisor import dedup_rules_decision  # type: ignore
+    ws = props_cand.get("workspace") if isinstance(props_cand.get("workspace"), dict) else {}
+    recordsize = _recordsize_bytes(workload.get("recordsize") or ws.get("recordsize") or "128K")
+    total = float(workload.get("total_bytes", 0) or 0)
+    comp_ratio = max(1.0, float(workload.get("estimated_compression_ratio", 1.35) or 1.0))
+    measured = "dedup_ratio_estimate" in workload and workload.get("dedup_ratio_estimate") is not None and total > 0
+    ratio = max(1.0, float(workload.get("dedup_ratio_estimate") or 1.0))
+    compressed = total / comp_ratio
+    saved = max(0.0, compressed * (1.0 - 1.0 / ratio))
+    count = float(math.ceil((compressed / ratio) / recordsize)) if compressed > 0 else 0.0
+    d = dedup_rules_decision(
+        measured=measured, ratio=ratio, saved=saved, count=count, recordsize=recordsize,
+        host_ram=float(host_ram_bytes), openzfs_version=str(zfs_ver.get("active") or "0.0.0"),
+        fast_dedup=bool(zfs_ver.get("supports_fast_dedup")),
+        incomplete_reason="not_measured",
+    )
+    return {
+        "enabled": d["dedup"] == "blake3",
+        "rules_schema": str((dedup_rules.get("schema3") or {}).get("schema_version", "3.0")),
+        "measured": measured,
+        "recordsize_bytes": recordsize,
+        "threshold": d["threshold"],
+        "estimated_compressed_bytes": round(compressed),
+        "estimated_saved_bytes": round(saved),
+        "estimated_unique_nonzero_blocks": int(count),
+        "est_net_saved_bytes": round(d["net"]),
+        "est_net_saved_gb": round(d["net"] / GIB, 4),
+        "estimated_ddt_core_bytes": round(d["core"]),
+        "reasons": list(d["reasons"]),
+    }
+
+
+def pareto_score(candidate: Dict[str, Any]) -> Tuple[float, float]:
+    """Score of a measured property candidate: (space saved %, worst of read / mixed throughput delta %)."""
+    return (
+        candidate["space_saved_pct"],
+        min(candidate["read"]["median_delta_pct"], candidate["mixed_rw"]["median_delta_pct"]),
+    )
+
+
+def pareto_front(candidates: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Non-dominated candidates on (space saved, worst throughput delta), both maximised.
+
+    A candidate is dominated only by another candidate whose two scores are both >= and whose
+    score pair differs, so candidates with identical scores all stay on the front.
+    """
+    out = []
+    for r in candidates:
+        sr = pareto_score(r)
+        dominated = any(
+            o is not r and pareto_score(o)[0] >= sr[0] and pareto_score(o)[1] >= sr[1] and pareto_score(o) != sr
+            for o in candidates
+        )
+        if not dominated:
+            out.append(r)
+    return out
+
+
 def build_plan(
     probe: Dict[str, Any],
     bench: Optional[Dict[str, Any]] = None,
@@ -1251,20 +1344,31 @@ def build_plan(
     arc_min = max(32 * MIB, min(safe_min_ceiling, (raw_min // (32 * MIB)) * (32 * MIB)))
     sys_free = max(64 * MIB, min(mem_total // 8, (sys_free // (32 * MIB)) * (32 * MIB)))
 
-    # 3) Dedup decision against DEDUP-RULES.json
+    # 3) Dedup decision. Schema 3.0 rules (the vendored dedup_rules.json, same procedure as
+    # zfs-dedup-advisor) unless an older rules file was supplied explicitly via --shared-dir.
     corpus_gb = float(workload.get("total_bytes", 0)) / GIB
     dedup_ratio = float(workload.get("dedup_ratio_estimate", 1.0))
-    est_net_saved_gb = corpus_gb * (1.0 - (1.0 / max(1.0, dedup_ratio)))
-    est_blocks_128k = max(1, int(float(workload.get("total_bytes", 0)) / (128 * 1024)))
-    est_ddt_ram_bytes = est_blocks_128k * 216
-    max_ddt_ram_bytes = int(arc_max * float(dedup_rules.get("max_ddt_ram_fraction_of_arc_max", 0.25)))
-    dedup_eligible = (
-        (not dedup_rules.get("require_fast_dedup", True) or zfs_ver["supports_fast_dedup"])
-        and mem_gib >= float(dedup_rules.get("min_ram_gib", 16.0))
-        and dedup_ratio >= float(dedup_rules.get("min_dedup_ratio", 2.0))
-        and est_net_saved_gb >= float(dedup_rules.get("min_net_saved_gb", 20.0))
-        and est_ddt_ram_bytes <= max_ddt_ram_bytes
-    )
+    if "schema3" in dedup_rules or (not shared_dir and dedup_rules.get("source") == "bundled-default"):
+        dedup_eval = schema3_dedup_decision(workload, props_cand, dedup_rules, mem_total, zfs_ver)
+        dedup_eligible = dedup_eval["enabled"]
+    else:
+        est_net_saved_gb = corpus_gb * (1.0 - (1.0 / max(1.0, dedup_ratio)))
+        est_blocks_128k = max(1, int(float(workload.get("total_bytes", 0)) / (128 * 1024)))
+        est_ddt_ram_bytes = est_blocks_128k * 216
+        max_ddt_ram_bytes = int(arc_max * float(dedup_rules.get("max_ddt_ram_fraction_of_arc_max", 0.25)))
+        dedup_eligible = (
+            (not dedup_rules.get("require_fast_dedup", True) or zfs_ver["supports_fast_dedup"])
+            and mem_gib >= float(dedup_rules.get("min_ram_gib", 16.0))
+            and dedup_ratio >= float(dedup_rules.get("min_dedup_ratio", 2.0))
+            and est_net_saved_gb >= float(dedup_rules.get("min_net_saved_gb", 20.0))
+            and est_ddt_ram_bytes <= max_ddt_ram_bytes
+        )
+        dedup_eval = {
+            "enabled": dedup_eligible,
+            "rules_schema": dedup_rules.get("dedup_rules_schema_version", "legacy"),
+            "est_net_saved_gb": round(est_net_saved_gb, 2),
+            "reasons": [] if dedup_eligible else ["legacy_thresholds_not_met"],
+        }
 
     meta_balance = 1000 if workload.get("small_file_share_pct", 50.0) >= 50.0 else 500
     if dedup_eligible:
@@ -1374,8 +1478,9 @@ def build_plan(
             "enabled": dedup_eligible,
             "property": dedup_prop_val,
             "dedup_ratio_estimate": dedup_ratio,
-            "est_net_saved_gb": round(est_net_saved_gb, 2),
-            "reason": "Meets all DEDUP-RULES.json thresholds" if dedup_eligible else "Disabled: below post-compression dedup ratio (>=2.0x) or net-saved GB (>=20 GB) threshold",
+            **{k: v for k, v in dedup_eval.items() if k != "enabled"},
+            "reason": ("Meets all dedup rules schema %s gates" % dedup_eval.get("rules_schema", "3.0")) if dedup_eligible
+                      else "Disabled: " + ", ".join(dedup_eval.get("reasons") or ["rules not met"]),
         },
         "global_arc_params": global_params,
         "global_arc_human": {
@@ -4102,14 +4207,13 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
                                               "ci95": paired_mean_ci95(dm) if len(dm) >= 2 else None},
                                 "allowed_throughput_loss_pct": allowed, "throughput_regression": regress})
             ok = [r for r in results if r["space_saved_pct"] is not None and not r["throughput_regression"] and r["space_saved_pct"] >= 3.0]
-            def score(r):
-                return (r["space_saved_pct"], min(r["read"]["median_delta_pct"], r["mixed_rw"]["median_delta_pct"]))
+            score = pareto_score
             # True Pareto front: every measured candidate not dominated on (space saved, worst throughput delta),
             # regardless of the acceptance filter below.
             measured = [r for r in results if r["space_saved_pct"] is not None
                         and r["read"]["median_delta_pct"] is not None and r["mixed_rw"]["median_delta_pct"] is not None]
-            pareto = [r for r in measured if not any(o is not r and score(o)[0] >= score(r)[0] and score(o)[1] >= score(r)[1] and score(o) != score(r) for o in measured)]
-            accepted_front = [r for r in ok if not any(o is not r and score(o)[0] >= score(r)[0] and score(o)[1] >= score(r)[1] and score(o) != score(r) for o in ok)]
+            pareto = pareto_front(measured)
+            accepted_front = pareto_front(ok)
             choice = max(accepted_front, key=score) if (accepted_front and aa_ok) else None
             verdict = ("RECOMMEND_APPLY" if choice else "NO_CHANGE") if aa_ok else "AA_FAILED_NO_VERDICT"
             out["datasets"][user_ds] = {"baseline_props": base_props, "baseline_used_bytes_median": base_used,
