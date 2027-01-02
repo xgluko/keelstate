@@ -33,6 +33,7 @@ import stat
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from datetime import datetime, timezone
@@ -74,6 +75,62 @@ LOAD_TIME_ONLY_PARAMS = {
     "zfs_arc_evict_threads",
 }
 
+ALLOWED_TUNER_DATASET_PROPS = frozenset({
+    "recordsize", "compression", "atime", "relatime", "xattr", "dnodesize", "logbias",
+    "redundant_metadata", "sync", "primarycache", "secondarycache", "prefetch", "direct",
+    "dedup", "special_small_blocks", "checksum",
+})
+ALLOWED_MODPROBE_PARAMS = frozenset(RUNTIME_RW_PARAMS | LOAD_TIME_ONLY_PARAMS)
+_ZFS_DS_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}$")
+_ZFS_PROP_VAL_RE = re.compile(r"^[A-Za-z0-9_.:/+,-]{1,128}$")
+_SECRET_ENV = frozenset({
+    "GRAIL_BUNDLE", "GRAIL_MASTER_KEY", "ZEROFS_PASSWORD", "BOT_WS_PASSWORD",
+    "BOT_WS_ACCESS_KEY", "BOT_WS_SECRET_KEY", "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+})
+_SECRET_ENV_PREFIX = ("ZEROFS_PASSWORD_", "BOT_WS_PASSWORD_")
+_SECRET_ENV_SUFFIX = ("_PASSWORD", "_SECRET", "_SECRET_KEY", "_SECRET_ACCESS_KEY",
+                      "_ACCESS_KEY_ID", "_MASTER_KEY", "_PRIVATE_KEY", "_TOKEN",
+                      "_AUTHORIZATION_TOKEN")
+
+
+def _sanitized_env(env=None):
+    src_env = os.environ if env is None else env
+    return {
+        k: v for k, v in src_env.items()
+        if not (k in _SECRET_ENV or k.startswith(_SECRET_ENV_PREFIX) or k.endswith(_SECRET_ENV_SUFFIX))
+    }
+
+
+def _validate_dataset_name(ds: str) -> str:
+    if not isinstance(ds, str) or not ds or "@" in ds or "#" in ds:
+        raise ValueError(f"Invalid ZFS dataset name: {ds!r}")
+    for seg in ds.split("/"):
+        if not seg or seg in (".", "..") or seg.startswith("-") or not _ZFS_DS_SEG_RE.match(seg):
+            raise ValueError(f"Invalid ZFS dataset name: {ds!r}")
+    return ds
+
+
+def _validate_dataset_prop(prop: str, val: Any) -> Tuple[str, str]:
+    p_s = str(prop)
+    v_s = str(val)
+    if p_s not in ALLOWED_TUNER_DATASET_PROPS:
+        raise ValueError(f"Dataset property {p_s!r} is not allowlisted for tuner mutation")
+    if p_s == "sync" and v_s.lower() == "disabled":
+        raise ValueError("Refusing to set sync=disabled")
+    if not _ZFS_PROP_VAL_RE.match(v_s):
+        raise ValueError(f"Invalid property value for {p_s!r}: {v_s!r}")
+    return p_s, v_s
+
+
+def _check_dataset_scope(ds_name: str, allowed_prefixes: Optional[List[str]] = None) -> None:
+    _validate_dataset_name(ds_name)
+    if allowed_prefixes is None:
+        return
+    norm_prefixes = [_validate_dataset_name(px.rstrip("/")) for px in allowed_prefixes]
+    if not any(ds_name == px or ds_name.startswith(px + "/") for px in norm_prefixes):
+        raise ValueError(f"Dataset {ds_name!r} is outside allowed_prefixes {norm_prefixes!r}")
+
 
 # ---------------------------------------------------------------------------
 # Helpers & Version Parsing
@@ -98,6 +155,7 @@ def run_cmd(cmd: List[str], check: bool = False, timeout: int = 60) -> Tuple[int
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=_sanitized_env(),
             start_new_session=True,
             preexec_fn=_child_die_with_parent,
         )
@@ -868,10 +926,18 @@ def read_sysfs_param(name: str) -> Optional[str]:
 def open_lock_file(lock_path: Path):
     """Open lock file safely even under Linux fs.protected_regular=2 in sticky /tmp."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(lock_path), os.O_RDONLY)
+        fd = os.open(str(lock_path), os.O_RDONLY | nofollow)
     except FileNotFoundError:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow, 0o600)
+        except FileExistsError:
+            fd = os.open(str(lock_path), os.O_RDONLY | nofollow)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise OSError(f"Lock path is not a regular file: {lock_path}")
     fh = os.fdopen(fd, "r", encoding="utf-8")
     timeout = lock_timeout_sec()
     deadline = time.monotonic() + timeout
@@ -1506,9 +1572,19 @@ def build_plan(
 
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def detect_early_zfs_load() -> Dict[str, Any]:
@@ -1557,7 +1633,12 @@ def render_modprobe_conf(global_params: Dict[str, Any]) -> str:
         "# Rollback via: ks_zfs_tuner.py rollback --state <rollback.json> --execute",
     ]
     for k, v in global_params.items():
-        lines.append(f"options zfs {k}={v}")
+        if k not in ALLOWED_MODPROBE_PARAMS:
+            raise ValueError(f"Refusing non-allowlisted modprobe parameter: {k!r}")
+        iv = int(v)
+        if iv < 0:
+            raise ValueError(f"Refusing negative modprobe parameter value for {k!r}: {iv}")
+        lines.append(f"options zfs {k}={iv}")
     return "\n".join(lines) + "\n"
 
 
@@ -1571,6 +1652,7 @@ def apply_plan(
     sysfs_dir: Path = ARC_SYSFS_DIR,
     modprobe_path: Path = MODPROBE_ZFS_CONF,
     force: bool = False,
+    allowed_prefixes: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     verification = plan.get("verification")
     if verification and verification.get("verdict") != "RECOMMEND_APPLY" and not force:
@@ -1619,6 +1701,11 @@ def apply_plan(
     if do_modprobe:
         actions.append(f"modprobe: atomic write {modprobe_path}")
 
+    for ds_name, ds_props in multi_ds_props.items():
+        _check_dataset_scope(ds_name, allowed_prefixes)
+        for prop, target_val in ds_props.items():
+            _validate_dataset_prop(prop, target_val)
+
     prior_datasets_props: Dict[str, Dict[str, Dict[str, str]]] = {}
     for ds_name, ds_props in multi_ds_props.items():
         prior_datasets_props[ds_name] = {}
@@ -1640,7 +1727,12 @@ def apply_plan(
         }
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    rb_path = rollback_out or Path(f"/tmp/ks-zfs-rollback-{ts}-{os.getpid()}.json")
+    if rollback_out:
+        rb_path = rollback_out
+    else:
+        _fd, _rb_name = tempfile.mkstemp(prefix=f"ks-zfs-rollback-{ts}-", suffix=".json", dir="/tmp")
+        os.close(_fd)
+        rb_path = Path(_rb_name)
     rollback_state = {
         "captured_at_utc": datetime.now(timezone.utc).isoformat(),
         "hostname": platform.node(),
@@ -1672,7 +1764,7 @@ def apply_plan(
             applied_sysfs[k] = p.read_text(encoding="utf-8").strip()
 
     if do_modprobe:
-        conf_text = plan.get("modprobe_zfs_conf") or render_modprobe_conf(global_params)
+        conf_text = render_modprobe_conf(global_params)
         _atomic_write_text(modprobe_path, conf_text)
 
     applied_datasets: Dict[str, Dict[str, str]] = {}
@@ -1703,8 +1795,16 @@ def apply_plan(
     }
 
 
-def rollback_from_state(state: Dict[str, Any], execute: bool = False) -> Dict[str, Any]:
-    sysfs_dir = Path(state.get("sysfs_dir", str(ARC_SYSFS_DIR)))
+def rollback_from_state(
+    state: Dict[str, Any],
+    execute: bool = False,
+    allowed_prefixes: Optional[List[str]] = None,
+    sysfs_dir_override: Optional[Path] = None,
+    allowed_modprobe_dir: Path = Path("/etc/modprobe.d"),
+) -> Dict[str, Any]:
+    sysfs_dir = sysfs_dir_override if sysfs_dir_override is not None else Path(state.get("sysfs_dir", str(ARC_SYSFS_DIR)))
+    if sysfs_dir_override is None and sysfs_dir.resolve() != ARC_SYSFS_DIR.resolve():
+        raise ValueError(f"Refusing rollback sysfs_dir outside {ARC_SYSFS_DIR}: {sysfs_dir}")
     prior_sysfs: Dict[str, str] = state.get("prior_sysfs", {})
     prior_eff: Dict[str, Any] = state.get("prior_effective_arc", {})
     prior_modprobe: Dict[str, Any] = state.get("prior_modprobe", {})
@@ -1756,6 +1856,10 @@ def rollback_from_state(state: Dict[str, Any], execute: bool = False) -> Dict[st
     restored_modprobe: Optional[str] = None
     if prior_modprobe and prior_modprobe.get("modified") and prior_modprobe.get("path"):
         mp = Path(prior_modprobe["path"])
+        allowed_mp_root = allowed_modprobe_dir.resolve()
+        mp_resolved = mp.resolve()
+        if mp_resolved.parent != allowed_mp_root or not mp_resolved.name.endswith(".conf"):
+            raise ValueError(f"Refusing rollback modprobe path outside {allowed_mp_root}: {mp}")
         if prior_modprobe.get("existed") and prior_modprobe.get("content") is not None:
             _atomic_write_text(mp, prior_modprobe["content"])
             restored_modprobe = f"restored:{mp}"
@@ -1765,8 +1869,11 @@ def rollback_from_state(state: Dict[str, Any], execute: bool = False) -> Dict[st
 
     restored_datasets: Dict[str, Dict[str, str]] = {}
     for ds_name, ds_map in prior_datasets.items():
+        _check_dataset_scope(ds_name, allowed_prefixes)
         restored_datasets[ds_name] = {}
         for k, meta in ds_map.items():
+            val_check = meta["value"] if isinstance(meta, dict) else str(meta)
+            _validate_dataset_prop(k, val_check)
             if isinstance(meta, dict) and meta.get("source") == "received":
                 run_cmd(["zfs", "inherit", "-S", k, ds_name], check=True)
             elif isinstance(meta, dict) and meta.get("source") != "local":
@@ -2627,8 +2734,10 @@ def _apply_live_arm(
             if p.exists():
                 p.write_text(f"{global_params[k]}\n", encoding="utf-8")
     for ds_name, props in dataset_props.items():
+        _validate_dataset_name(ds_name)
         for prop, val in props.items():
-            run_cmd(["zfs", "set", f"{prop}={val}", ds_name], check=True)
+            prop_s, val_s = _validate_dataset_prop(prop, val)
+            run_cmd(["zfs", "set", f"{prop_s}={val_s}", ds_name], check=True)
 
 
 def _warm_hot(hot_inv, has_cold):
@@ -4080,6 +4189,7 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
     if not SCRATCH_COPY_REAL:
         out["reason"] = "requires --scratch-copy-real; synthetic scratch content does not represent real compressibility"
         return out
+    _require_scratch(scratch)
     pool = scratch["pool"]
     floors = aa_noise_floors(aa_result)
     nf = floors["throughput_noise_floor_pct"]
@@ -4138,6 +4248,7 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
                     if time.monotonic() >= deadline:
                         errors.append("time budget exhausted during pair %d" % pi)
                         break
+                    _require_scratch(scratch)
                     ds = "%s/ksprops_arm" % pool
                     run_cmd(["zfs", "destroy", "-r", ds], check=False)
                     _wait_pool_idle(pool)
@@ -4460,12 +4571,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         probe = json.loads(Path(args.probe).read_text(encoding="utf-8")) if args.probe else probe_host()
         bench = json.loads(Path(args.bench).read_text(encoding="utf-8")) if args.bench else None
         wl_json = Path(args.workload_json) if args.workload_json else None
+        _tmp_wl_path: Optional[Path] = None
         if not wl_json and args.data_dir:
             tmp_wl = profile_data_directory(Path(args.data_dir))
-            # Pass via temp file or inline
-            tmp_path = Path(f"/tmp/ks-wl-{os.getpid()}.json")
-            tmp_path.write_text(json.dumps(tmp_wl), encoding="utf-8")
-            wl_json = tmp_path
+            _wfd, _wname = tempfile.mkstemp(prefix="ks-wl-", suffix=".json", dir="/tmp")
+            with os.fdopen(_wfd, "w", encoding="utf-8") as _wf:
+                json.dump(tmp_wl, _wf)
+            _tmp_wl_path = Path(_wname)
+            wl_json = _tmp_wl_path
         plan = build_plan(
             probe=probe,
             bench=bench,

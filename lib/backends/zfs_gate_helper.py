@@ -18,9 +18,39 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
+import shlex
 import stat
 import subprocess
 import sys
+
+_COMP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}$")
+
+
+def _validate_comp(value: str, label: str = "component") -> str:
+    if not isinstance(value, str) or not value or value in (".", ".."):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    if value.startswith("-") or "/" in value or "@" in value or "#" in value or not _COMP_RE.match(value):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def _validate_ds_path(path: str) -> str:
+    if not isinstance(path, str) or not path or "@" in path or "#" in path:
+        raise ValueError(f"Invalid dataset path: {path!r}")
+    for seg in path.split("/"):
+        _validate_comp(seg, "dataset path segment")
+    return path
+
+
+def _validate_zfs_cmd(cmd) -> list:
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+        raise ValueError(f"Invalid zfs command: {cmd!r}")
+    if cmd[0] != "zfs":
+        raise ValueError(f"Command must invoke 'zfs', got: {cmd[0]!r}")
+    if len(cmd) < 2 or not re.fullmatch(r"[a-z][a-z0-9-]*", cmd[1]):
+        raise ValueError(f"Invalid zfs subcommand: {cmd!r}")
+    return cmd[1:]
 
 GATE_DIR = "/run/lock/keelstate-zfs"
 _LOCK_FDS: list = []
@@ -44,6 +74,7 @@ def prop(ds, name, sudo):
 
 
 def read_witness(path, scope):
+    scope = _validate_comp(scope, "scope")
     p = os.path.join(path, f"{scope}.lease.json")
     try:
         with open(p) as f:
@@ -142,26 +173,29 @@ def recv_fd(sock_path):
 
 
 def take_lock(pool, passed_fd=None):
+    pool = _validate_comp(pool, "pool")
+    lpath = os.path.join(GATE_DIR, f"{pool}.lock")
     if passed_fd is not None:
         fd = passed_fd
         st = os.fstat(fd)
-        want = os.stat(os.path.join(GATE_DIR, f"{pool}.lock"))
-        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (want.st_dev, want.st_ino):
+        want = os.lstat(lpath)
+        if not stat.S_ISREG(st.st_mode) or not stat.S_ISREG(want.st_mode) or (st.st_dev, st.st_ino) != (want.st_dev, want.st_ino):
             raise RuntimeError("KS_ZFS_GATE_FD does not refer to this pool's lock")
     else:
-        st = os.stat(GATE_DIR)
-        if st.st_uid != 0 or (st.st_mode & 0o022):
+        st = os.lstat(GATE_DIR)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022):
             raise RuntimeError(f"{GATE_DIR} must be root-owned and not group/world writable")
-        lpath = os.path.join(GATE_DIR, f"{pool}.lock")
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(lpath, os.O_RDWR)
+            fd = os.open(lpath, os.O_RDWR | nofollow)
         except FileNotFoundError:
             if os.geteuid() != 0:
-                subprocess.run(["sudo", "-n", "sh", "-c", f"touch {lpath} && chmod 666 {lpath}"],
+                ql = shlex.quote(lpath)
+                subprocess.run(["sudo", "-n", "sh", "-c", f"touch {ql} && chmod 666 {ql}"],
                                capture_output=True, timeout=30)
-                fd = os.open(lpath, os.O_RDWR)
+                fd = os.open(lpath, os.O_RDWR | nofollow)
             else:
-                fd = os.open(lpath, os.O_RDWR | os.O_CREAT, 0o666)
+                fd = os.open(lpath, os.O_RDWR | os.O_CREAT | nofollow, 0o666)
                 os.fchmod(fd, 0o666)
     os.set_inheritable(fd, True)
     _LOCK_FDS.append(fd)
@@ -190,13 +224,19 @@ def main():
     if req.get("mode") == "cmds":
         outputs = []
         for cmd in req["commands"]:
-            r = zfs(cmd[1:] if cmd and cmd[0] == "zfs" else cmd, sudo)
+            args = _validate_zfs_cmd(cmd)
+            r = zfs(args, sudo)
             outputs.append({"rc": r.returncode, "stdout": r.stdout.decode(errors="replace"),
                             "stderr": r.stderr.decode(errors="replace")})
         return out({"ok": True, "outputs": outputs})
 
     if req.get("mode") == "recv":
-        ds = req["ds_path"]
+        ds = _validate_ds_path(req["ds_path"])
+        raw_recv = req.get("recv_argv")
+        if (not isinstance(raw_recv, list) or len(raw_recv) < 3
+                or not all(isinstance(x, str) for x in raw_recv)
+                or raw_recv[0] != "zfs" or raw_recv[1] not in ("recv", "receive")):
+            return out({"ok": False, "error": f"Invalid recv_argv: must invoke 'zfs recv/receive'"})
         if req.get("witness_file") and read_witness(req["witness_file"], req["scope"]) is None:
             return out({"ok": False, "error": "no witness record; refusing receive"})
         ex = zfs(["list", "-H", "-o", "name", ds], sudo)
@@ -227,8 +267,9 @@ def main():
     if err:
         return out({"ok": False, "error": err})
     outputs = []
+    _validate_ds_path(req["ds_path"])
     for cmd in req["commands"]:
-        r = zfs(cmd[1:] if cmd and cmd[0] == "zfs" else cmd, sudo)
+        r = zfs(_validate_zfs_cmd(cmd), sudo)
         outputs.append({"rc": r.returncode, "stderr": r.stderr.decode(errors="replace")})
         if r.returncode != 0:
             zfs(["unmount", "-f", req["ds_path"]], sudo)

@@ -260,7 +260,9 @@ class SystemRunner:
             raise CheckError("overall diagnostic deadline exceeded")
         limit = min(self.timeout, remaining)
         end = time.monotonic() + limit
-        env = dict(os.environ)
+        _sec = {"GRAIL_BUNDLE", "GRAIL_MASTER_KEY", "ZEROFS_PASSWORD", "BOT_WS_PASSWORD", "BOT_WS_ACCESS_KEY", "BOT_WS_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"}
+        _sec_sfx = ("_PASSWORD", "_SECRET", "_SECRET_KEY", "_SECRET_ACCESS_KEY", "_ACCESS_KEY_ID", "_MASTER_KEY", "_PRIVATE_KEY", "_TOKEN", "_AUTHORIZATION_TOKEN")
+        env = {k: v for k, v in os.environ.items() if k not in _sec and not k.startswith(("ZEROFS_PASSWORD_", "BOT_WS_PASSWORD_")) and not k.endswith(_sec_sfx)}
         env["LC_ALL"] = "C"
         env["PATH"] = env.get("PATH", "/usr/bin:/bin") + ":/usr/sbin:/sbin:/usr/bin:/bin"
         self.count += 1

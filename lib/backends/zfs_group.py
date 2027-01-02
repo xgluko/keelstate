@@ -40,7 +40,7 @@ from backends.base import (
     LeaseState,
     validate_zfs_component,
 )
-from backends.zfs import ZfsStorageBackend
+from backends.zfs import ZfsStorageBackend, sanitized_zfs_env
 from backends.zfs_lease import LeaseEpochAuthority, ZfsLeaseWatchdog
 from backends.zfs_repl import ZfsReplicator
 
@@ -843,9 +843,10 @@ def remote_source_lock(ssh_target: str, lock_dir: str, scope: str, *, use_sudo: 
     @contextlib.contextmanager
     def _cm():
         base = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", ssh_target]
-        subprocess.run([*base, shlex.join(prep)], capture_output=True, check=False, timeout=30)
+        _env = sanitized_zfs_env()
+        subprocess.run([*base, shlex.join(prep)], capture_output=True, check=False, timeout=30, env=_env)
         proc = subprocess.Popen([*base, shlex.join(remote)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+                                stderr=subprocess.PIPE, env=_env)
         try:
             deadline = time.monotonic() + timeout_secs
             line = b""
