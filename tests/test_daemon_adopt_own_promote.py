@@ -77,9 +77,11 @@ class AdoptOwnPromote(ControllerFixture):
     def test_long_outage_after_commit_is_adopted(self):
         self.ambiguous_promote()
         ds = {"known_epoch": self.known}
-        safe, reason, _ = self.guard(ds)
+        safe, reason, st = self.guard(ds)
+        st_adopt = st.get("_adopt_own_epoch")
         self.assertTrue(safe, reason)
-        self.assertEqual(ds["known_epoch"], self.known + 1)
+        self.assertEqual(st_adopt, self.known + 1)
+        ds["known_epoch"] = st_adopt  # the caller records the adopted epoch
         # Later cycles: known already adopted, status still fenced because local epoch lags.
         safe, reason, _ = self.guard(ds)
         self.assertTrue(safe, reason)
@@ -87,9 +89,9 @@ class AdoptOwnPromote(ControllerFixture):
     def test_killed_promote_after_commit_is_adopted(self):
         self.ambiguous_promote(kill=True)
         ds = {"known_epoch": self.known}
-        safe, reason, _ = self.guard(ds)
+        safe, reason, st = self.guard(ds)
         self.assertTrue(safe, reason)
-        self.assertEqual(ds["known_epoch"], self.known + 1)
+        self.assertEqual(st.get("_adopt_own_epoch"), self.known + 1)
 
     def test_foreign_promote_still_pauses(self):
         self.ambiguous_promote()
