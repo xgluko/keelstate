@@ -428,19 +428,35 @@ def _add(ledger, month, dataset, deltas):
     }
 
 
-def _commit(registry_dir, updates, now):
+class ClassALimitReached(Exception):
+    """A guarded ledger increment would exceed a monthly limit."""
+
+
+def _commit(registry_dir, updates, now, class_a_limits=None):
     upath, lpath = _usage_paths(registry_dir)
     spill = os.path.join(registry_dir, _SPILL_NAME)
     try:
         with _usage_lock(lpath):
             ledger = _merge(upath, spill, now)
+            if class_a_limits is not None:
+                # Check open batches in a separate view. Persisting a partial
+                # batch ID would discard subsequent updates with that ID.
+                view = _snapshot(upath, spill)
             for (month, dataset), deltas in updates.items():
                 result = _add(ledger, month, dataset, deltas)
+                if class_a_limits is not None:
+                    result = _add(view, month, dataset, deltas)
+                    host, volume = class_a_limits
+                    if ((host > 0 and result["total"]["class_a"] > host) or
+                            (volume > 0 and result["dataset"]["class_a"] > volume)):
+                        raise ClassALimitReached()
             ledger["timezone"] = "UTC"
             ledger["updated_at"] = _utc_iso(now=now)
             _write_ledger_atomic(upath, ledger)
             return result
     except LockTimeout:
+        if class_a_limits is not None:
+            raise  # A spill cannot reserve capacity under the ledger lock.
         # Build the result before spilling so the new delta is counted once.
         ledger = _snapshot(upath, spill)
         for (month, dataset), deltas in updates.items():
@@ -552,11 +568,15 @@ def record_ops(
     deltas: Dict[str, int],
     month: Optional[str] = None,
     now: Optional[float] = None,
+    *,
+    class_a_limits: Optional[Tuple[int, int]] = None,
 ) -> Dict[str, Any]:
-    """Atomically add counter deltas for dataset into the monthly UTC ledger."""
+    """Atomically add deltas. Guarded requests bypass batching and must acquire the lock."""
     if not deltas or all(v == 0 for v in deltas.values()):
         return get_month_usage(registry_dir, dataset=dataset, month=month, now=now)
     m = month or current_month(now=now)
+    if class_a_limits is not None:
+        return _commit(registry_dir, {(m, dataset): deltas}, now, class_a_limits)
     batch = getattr(_local, "batches", {}).get(os.path.abspath(registry_dir))
     if batch is not None:
         return batch.record(m, dataset, deltas, now)

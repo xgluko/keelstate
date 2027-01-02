@@ -226,7 +226,7 @@ class OrphanSweeperFaultTests(unittest.TestCase):
 
         report = self.run_sweep(apply=True, before_delete=takeover_on_second)
         self.assertFalse(report["ok"], report)
-        self.assertEqual(report["reason"], "concurrent_change")
+        self.assertEqual(report["reason"], "epoch_moved")
         self.assertEqual(calls, [base.ORPHAN, second])
         self.assertEqual([item["key"] for item in report["deleted"]], [base.ORPHAN])
         self.assertNotIn(base.ORPHAN, self.s3.objects)

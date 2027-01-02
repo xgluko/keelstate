@@ -5,7 +5,7 @@ writer can no longer commit the segment to the database. These unreferenced
 segments consume storage. Keelstate provides a manual, opt-in command to remove
 them from a dataset stored by **stock ZeroFS 2.3.7**:
 
-\`\`\`bash
+```bash
 # Default: disabled, no storage requests
 keelstate sweep-orphans --config /path/to/keelstate.json --dataset my-dataset
 
@@ -16,47 +16,70 @@ keelstate sweep-orphans --config /path/to/keelstate.json --dataset my-dataset \
 # Delete candidates after reviewing the dry-run output
 keelstate sweep-orphans --config /path/to/keelstate.json --dataset my-dataset \
   --enable-orphan-sweep --apply
-\`\`\`
+```
 
-The command is separate from mounting, promotion, and \`keelstate history prune\`.
+The command is separate from mounting, promotion, and `keelstate history prune`.
 Those operations never run it, and disabling it adds no requests to S3.
-Enabling it without \`--apply\` performs a dry run. \`--apply\` without
-\`--enable-orphan-sweep\` is rejected.
+Enabling it without `--apply` performs a dry run. `--apply` without
+`--enable-orphan-sweep` is rejected.
 
 ## Recommended maintenance procedure
 
 1. Stop writers and stop PITR snapshot jobs for the dataset. Unmount the dataset
    on every host, and stop any fenced writers that are still running.
-2. Run the enabled command as a dry run and inspect \`would_delete\` and \`kept\`.
-3. Run it with \`--apply\`, then remount the dataset normally.
+2. Run the enabled command as a dry run and inspect `would_delete` and `kept`.
+3. Run it with `--apply`, then remount the dataset normally.
 
 S3 deletion is not an atomic transaction with ownership or manifest changes.
-The command detects changes up to its final recheck, but it cannot atomically
-exclude a change between that recheck and DELETE. Run destructive sweeps only
-during a maintenance window. A delayed upload that lands after a sweep is left
-for a later sweep.
+Each final read covers a different point in time. A change after the relevant
+read can still race with DELETE, even while the other checks are running.
+Run destructive sweeps only during a maintenance window. A delayed upload
+that lands after a sweep is left for a later sweep.
 
 ## Options and credentials
 
 | Option | Default | Meaning |
 |---|---|---|
-| \`--enable-orphan-sweep\` | off | Inspect the dataset |
-| \`--dry-run\` | on | Report candidates; delete nothing |
-| \`--apply\` | off | Delete verified candidates |
-| \`--grace SECONDS\` | 3600 | Minimum segment age; cannot be less than 600 |
-| \`--max-delete N\` | 100 | Maximum segments deleted in one invocation, up to 10000 |
+| `--enable-orphan-sweep` | off | Inspect the dataset |
+| `--dry-run` | on | Report candidates; delete nothing |
+| `--apply` | off | Delete verified candidates |
+| `--grace SECONDS` | 3600 | Minimum segment age; cannot be less than 600 |
+| `--max-delete N` | 100 | Maximum segments deleted in one invocation, up to 10000 |
+| `--max-class-a N` | unset | Positive cap on Class A requests in this invocation, in addition to monthly limits |
 
 The command uses the same configuration and environment credentials as
-\`keelstate\`: \`GRAIL_BUNDLE\`, or S3 credentials plus \`GRAIL_MASTER_KEY\` or
-\`ZEROFS_PASSWORD\`. If the dataset has PITR history, \`GRAIL_BUNDLE\` or
-\`GRAIL_MASTER_KEY\` must provide the master key so the command can verify that
+`keelstate`: `GRAIL_BUNDLE`, or S3 credentials plus `GRAIL_MASTER_KEY` or
+`ZEROFS_PASSWORD`. If the dataset has PITR history, `GRAIL_BUNDLE` or
+`GRAIL_MASTER_KEY` must provide the master key so the command can verify that
 history.
 
-It requires Python 3.11 or later and \`cryptography>=51.0.1\`
-(\`keelstate[history]\`). ZeroFS metadata compressed with Zstandard is decoded
-with Python 3.14's standard library, the optional \`zstandard\` package, or the
-system \`libzstd\` library. LZ4 and FlatBuffers are decoded by Keelstate itself.
+The sweeper requires Python 3.11 or later and `cryptography>=44`.
+Installing `keelstate[history]` provides a newer version. The sweeper checks
+the dependency before making any storage request.
+ZeroFS metadata compressed with Zstandard is decoded
+with Python 3.14's standard library, the optional `zstandard` package, or the
+system `libzstd` library. LZ4 and FlatBuffers are decoded by Keelstate itself.
 If a required decoder is missing, the command stops without deleting anything.
+
+## Request budgets
+
+Both dry runs and apply runs check the local `r2_usage` ledger before every
+storage request, including GET and DELETE. The monthly limits in the config's
+`budget` section are `class_a_hard_limit` for the host and the optional
+`per_volume_class_a_hard_limit` for the dataset. Reaching either stops the
+next request. Before sending each LIST page, the sweeper also checks the
+proposed host and dataset totals and records the attempt under the same ledger
+lock. If either total would exceed its limit or the lock times out, the
+sweeper sends nothing. Concurrent sweepers sharing a ledger cannot reserve
+the same remaining request. Limits are per host. Other clients can still
+append usage to independent journals after the reservation check or consume
+budget without enforcing these limits.
+
+Each LIST page counts as one Class A attempt, including failed attempts.
+The sweeper disables automatic retries and treats redirects as failures,
+including when using an HTTP proxy. `--max-class-a N` prevents a further
+Class A request after N attempts. The report includes `class_a_requests` and
+all confirmed deletions in `deleted`, even if the final checks hit a limit.
 
 ## What is protected
 
@@ -67,16 +90,31 @@ If a required decoder is missing, the command stops without deleting anything.
 - Segments written by the current or a future writer epoch.
 - Segments younger than the grace period, segments with unrecognized keys, and
   segments whose footer or authenticated directory cannot be verified.
-- Every object outside the selected dataset's \`segments/\` directory.
+- Every object outside the selected dataset's `segments/` directory.
 
 Keelstate PITR snapshots store their own encrypted copies of file contents in
-separate \`.kpack\` objects. The sweeper decrypts and verifies every retained
+separate `.kpack` objects. The sweeper decrypts and verifies every retained
 snapshot manifest and never deletes PITR objects. It aborts if retained history
 is missing, corrupt, in an unsupported format, or being published or handed over.
 
-Before the first deletion and before every subsequent deletion, the command
-rechecks ownership, manifests, WAL, ZeroFS key, and PITR state. Any observed
-change aborts the remaining sweep. A candidate that was rewritten is kept.
+Both modes compare the epoch in `owner.json` with the PITR ring owner epoch
+(the highest of `owner_epoch`, `writer_epoch` and `head_epoch`). The ring can
+lag behind the owner. At least one of those fields must be present and each
+present field must be a non-negative JSON integer. A ring ahead of the owner at
+startup or a change to either epoch during the sweep aborts the run.
+
+Before each DELETE the sweeper reads references again from the latest
+manifest, retained checkpoints, compacted SSTs and WAL. It rechecks ownership,
+the ZeroFS key, PITR state and metadata listings. The change check covers
+every object under `compacted/`, including nested and unfamiliar names.
+A metadata change stops the sweep. A candidate already found to have changed
+is kept. Immediately before each DELETE the sweeper fetches the owner and
+ring (including a check for a newly created ring), lists the entire dataset
+again, and fetches the owner once more. Any difference from the last snapshot
+stops the run. This costs one additional Class A request per listing page and
+three GETs per deletion.
+Only verified objects under `<dataset>/segments/` can be deleted. Even
+orphaned compacted SSTs are left alone.
 
 ## Unsupported data and errors
 
@@ -87,15 +125,28 @@ segment objects with another database.
 
 Missing or unreadable metadata, an incomplete listing, or a storage error aborts
 the command. If a DELETE returns an error, the command does not retry it and
-reports \`delete_outcome_unknown\`; run a new dry run to see the current state.
+reports `delete_outcome_unknown`; run a new dry run to see the current state.
 An aborted command can have deleted some previously verified orphans. Those
-deletions are listed in \`deleted\`.
+deletions are listed in `deleted`.
+
+| Reason | Exit | Meaning |
+|---|---|---|
+| `pitr_corrupt` | 6 | PITR metadata is corrupt or the initial ring epochs are missing or invalid |
+| `epoch_mismatch` | 8 | The PITR ring starts ahead of the owner |
+| `epoch_moved` | 4 | The owner or ring epoch changed during the sweep |
+| `concurrent_change` | 4 | Other protected metadata changed |
+| `r2_class_a_hard_limit` | 7 | A monthly Class A limit was reached |
+| `class_a_budget_exhausted` | 7 | Another Class A request would exceed `--max-class-a` |
+| `r2_usage_unavailable` | 7 | The sweeper could not check or record usage |
+| `sweeper_unavailable` | 3 | A required dependency is missing or too old |
 
 ## Tests
 
-\`\`\`bash
+```bash
 python3 tests/test_orphan_sweeper.py
-\`\`\`
+python3 tests/test_orphan_sweeper_faults.py
+python3 tests/test_orphan_sweeper_hardening.py
+```
 
 The tests use a fixture created by stock ZeroFS 2.3.7 from synthetic data. The
 fixture password is a public, lab-only value in the test file.

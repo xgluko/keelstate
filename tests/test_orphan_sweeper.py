@@ -539,7 +539,8 @@ class OrphanSweeperTests(unittest.TestCase):
             with self.subTest(change=change.__name__):
                 self.s3 = MemoryS3(self.fixture)
                 r = self.run_sweep(apply=True, before_delete=change)
-                self.assert_aborted(r, reason="concurrent_change")
+                self.assert_aborted(r, reason="epoch_moved" if change is owner_change
+                                     else "concurrent_change")
                 self.assertEqual(r["deleted"], [])
                 for k, v in self.fixture.items():
                     if k.startswith("fence/segments/"):
@@ -673,6 +674,22 @@ class OrphanSweeperTests(unittest.TestCase):
             rc, r = cli("--apply")
             self.assertEqual(rc, 2, r)
             self.assertEqual(wire, [])
+
+            # Exercise grailctl dispatch and actual S3Client ledger accounting.
+            env["GRAIL_R2_CLASS_A_HARD_LIMIT"] = "1"
+            rc, r = cli("--enable-orphan-sweep", "--apply")
+            self.assertEqual((rc, r["reason"]), (7, "r2_class_a_hard_limit"))
+            self.assertEqual(r["class_a_requests"], 1)
+            self.assertEqual(len(wire), 1)
+            del env["GRAIL_R2_CLASS_A_HARD_LIMIT"]
+            env["GRAIL_R2_PER_VOLUME_HARD_LIMIT"] = "1"
+            rc, r = cli("--enable-orphan-sweep")
+            self.assertEqual((rc, r["reason"]), (7, "r2_class_a_hard_limit"))
+            self.assertEqual(len(wire), 1)
+            del env["GRAIL_R2_PER_VOLUME_HARD_LIMIT"]
+            rc, r = cli("--enable-orphan-sweep", "--max-class-a", "1")
+            self.assertEqual((rc, r["reason"]), (7, "class_a_budget_exhausted"))
+            self.assertEqual(len(wire), 2)
 
             rc, r = cli("--enable-orphan-sweep")
             self.assertEqual(rc, 0, r)

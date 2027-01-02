@@ -50,6 +50,11 @@ class S3EpochError(Exception):
     exit_code: int = 5
 
 
+class S3UsageError(S3EpochError):
+    """Required usage accounting failed before sending the request."""
+    exit_code = 7
+
+
 class S3ConfigError(S3EpochError):
     exit_code = 2
 
@@ -207,7 +212,7 @@ class S3Client:
             data = b""
         return resp.code, resp.headers.get("ETag"), data
 
-    def _request_once(self, endpoint, target, method, body, headers, timeout):
+    def _request_once(self, endpoint, target, method, body, headers, timeout, follow_redirects=True):
         import http.client
 
         if _use_urlopen() or endpoint.scheme not in ("http", "https"):
@@ -215,8 +220,15 @@ class S3Client:
 
             url = f"{endpoint.scheme}://{endpoint.netloc}{target}"
             req = urllib.request.Request(url, data=body, method=method, headers=headers)
+            open_request = urllib.request.urlopen
+            if not follow_redirects:
+                class NoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, *args, **kwargs):
+                        return None
+
+                open_request = urllib.request.build_opener(NoRedirect).open
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with open_request(req, timeout=timeout) as resp:
                     data = self._read_capped(resp, check_length=(method != "HEAD"))
                     return resp.status, resp.headers.get("ETag"), data
             except urllib.error.HTTPError as exc:
@@ -275,6 +287,9 @@ class S3Client:
         extra_headers: Optional[Dict[str, str]] = None,
         timeout_override: Optional[float] = None,
         max_attempts_override: Optional[int] = None,
+        require_usage: bool = False,
+        class_a_limits: Optional[Tuple[int, int]] = None,
+        follow_redirects: bool = True,
     ) -> Tuple[int, Optional[str], bytes]:
         import http.client
 
@@ -338,18 +353,28 @@ class S3Client:
                     deltas = {r2_cls: 1}
                     if sub_op in ("put", "list", "multipart"):
                         deltas[sub_op] = 1
-                    r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas)
+                    if class_a_limits is None:
+                        r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas)
+                    else:
+                        r2_usage.record_ops(self.usage_registry_dir, self.usage_dataset, deltas,
+                                            class_a_limits=class_a_limits)
+                except r2_usage.ClassALimitReached:
+                    raise
                 except Exception as exc:
+                    if require_usage or class_a_limits is not None:
+                        raise S3UsageError("R2 usage could not be recorded") from exc
                     # record_ops handles lock contention via the local spill first.
                     try:
                         print(f"WARNING: R2 usage accounting failed: {exc}", file=sys.stderr)
                     except (OSError, ValueError):
                         pass  # stderr may also be unavailable
+            elif require_usage or class_a_limits is not None:
+                raise S3UsageError("R2 usage accounting is unavailable")
             if self.write_binding is not None and method.upper() not in ("GET", "HEAD"):
                 self.write_binding.check_write(self.endpoint, self.bucket, key,
                                                allow_ring_repair=self.allow_ring_repair)
             try:
-                result = self._request_once(u, target, method, payload, headers, req_timeout)
+                result = self._request_once(u, target, method, payload, headers, req_timeout, follow_redirects)
                 if result[0] in (500, 502, 503, 504) and attempt + 1 < max_attempts:
                     time.sleep(0.25 * (3 ** attempt))
                     continue

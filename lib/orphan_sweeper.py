@@ -18,6 +18,8 @@ from urllib.parse import urlsplit
 import bot_ws_lib as lib
 import orphan_format as fmt
 import pitr_lib
+import r2_usage
+import s3_epoch
 
 MIN_GRACE = 600.0
 DEFAULT_GRACE = 3600.0
@@ -72,15 +74,48 @@ def _json(data):
 
 
 class Store:
-    def __init__(self, client):
+    def __init__(self, client, budget=None, max_class_a=None):
         self.client = client
+        self.budget = budget
+        self.default_max_class_a = self.max_class_a = max_class_a
+        self.class_a_requests = 0
+
+    def _request(self, method, key="", *, query=None, extra_headers=None, **kwargs):
+        request_class, _ = r2_usage.classify_http_op(method, key=key, query=query)
+        if self.budget is not None:
+            try:
+                self.budget.check()
+            except SweepError:
+                raise
+            except Exception as exc:
+                raise SweepError("cannot check R2 usage ledger", "r2_usage_unavailable", 7) from exc
+        limits = None
+        if request_class == "class_a":
+            if isinstance(self.budget, ClassABudget):
+                limits = self.budget.limits
+            if self.max_class_a is not None and self.class_a_requests >= self.max_class_a:
+                raise SweepError("per-invocation Class A request cap reached",
+                                 "class_a_budget_exhausted", 7)
+            self.class_a_requests += 1
+        try:
+            return self.client.request(method, key, query=query, extra_headers=extra_headers,
+                                       max_attempts_override=1, require_usage=self.budget is not None,
+                                       class_a_limits=limits, follow_redirects=False, **kwargs)
+        except r2_usage.ClassALimitReached as exc:
+            self.class_a_requests -= 1
+            raise SweepError("monthly R2 Class A hard limit reached",
+                             "r2_class_a_hard_limit", 7) from exc
+        except s3_epoch.S3UsageError as exc:
+            if request_class == "class_a":
+                self.class_a_requests -= 1
+            raise SweepError("cannot record R2 usage", "r2_usage_unavailable", 7) from exc
 
     def get(self, key, optional=False, byte_range=None):
         headers = None
         if byte_range is not None:
             start, end = byte_range
             headers = {"Range": f"bytes={start}-{end}"}
-        st, etag, data = self.client.request("GET", key, extra_headers=headers)
+        st, etag, data = self._request("GET", key, extra_headers=headers)
         if st == 404 and optional:
             return None, None
         if byte_range is not None:
@@ -102,7 +137,7 @@ class Store:
             q = {"list-type": "2", "prefix": prefix, "max-keys": "1000"}
             if token:
                 q["continuation-token"] = token
-            st, _, body = self.client.request("GET", "", query=q)
+            st, _, body = self._request("GET", "", query=q)
             require(st == 200, f"LIST failed for {prefix} (HTTP {st})")
             root = ET.fromstring(body)
             ns = root.tag.split("}")[0] + "}" if root.tag.startswith("{") else ""
@@ -127,9 +162,35 @@ class Store:
             seen.add(token)
 
     def delete(self, key):
-        st, _, _ = self.client.request("DELETE", key, max_attempts_override=1)
+        st, _, _ = self._request("DELETE", key)
         require(st in (200, 202, 204), f"DELETE failed or outcome unknown for {key} (HTTP {st})",
                 "delete_failed", 5)
+
+
+class ClassABudget:
+    def __init__(self, usage, registry_dir, dataset, config):
+        self.usage = usage
+        self.registry_dir = registry_dir
+        self.dataset = dataset
+        self.config = config
+
+    @property
+    def limits(self):
+        volume_limit = self.config.get("per_volume_class_a_hard_limit")
+        return int(self.config["class_a_hard_limit"]), int(volume_limit or 0)
+
+    def check(self):
+        host_limit, volume_limit = self.limits
+        usage = self.usage.get_month_usage(
+            self.registry_dir,
+            dataset=self.dataset,
+            warn_threshold=int(self.config["class_a_warn"]),
+            hard_limit=host_limit,
+            per_volume_hard_limit=volume_limit,
+        )
+        if usage["budget_state"] == "hard_limit":
+            raise SweepError("monthly R2 Class A hard limit reached",
+                             "r2_class_a_hard_limit", 7)
 
 
 def parse_segment(suffix):
@@ -164,12 +225,13 @@ class Sweeper:
         self.master_key = master_key
         self.clock = clock
 
-    def snapshot(self):
+    def snapshot(self, expected=None):
         objects = self.store.list(self.root)
         pitr = self.store.list(self.pitr_root)
-        owner, owner_etag = self.store.get(self.owner_key)
-        ring, ring_etag = self.store.get(self.pitr_root + "ring.json", optional=True)
         baseline, baseline_etag = self.store.get(self.pitr_root + "handover-baseline.json", optional=True)
+        owner, owner_etag = self.store.get(self.owner_key, optional=True)
+        ring, ring_etag = self.store.get(self.pitr_root + "ring.json", optional=True)
+        owner_epoch, ring_epoch = self._epochs(owner, ring, expected)
 
         metadata = {}
         for key, meta in objects.items():
@@ -178,7 +240,8 @@ class Sweeper:
             if top == "segments" and "/" in rel:
                 continue
             if top in ("compacted", "compactions") and "/" in rel:
-                continue  # referenced SSTs are named by the manifest
+                metadata[key] = (meta["size"], meta["etag"], meta["mtime"])
+                continue
             if rel.startswith("manifest/") and "/" in rel:
                 require(MANIFEST_RE.fullmatch(rel[len("manifest/"):]), "unsupported manifest object")
             elif rel.startswith("wal/") and "/" in rel:
@@ -200,7 +263,33 @@ class Sweeper:
         return {
             "objects": objects, "pitr": pitr, "owner": owner, "ring": ring,
             "baseline": baseline, "signature": signature,
+            "owner_etag": owner_etag, "ring_etag": ring_etag,
+            "owner_epoch": owner_epoch, "ring_epoch": ring_epoch,
         }
+
+    def _epochs(self, owner_data, ring_data, expected):
+        try:
+            owner = _json(owner_data) if owner_data is not None else None
+            parsed_owner = lib.parse_valid_owner_record(owner)
+            require(parsed_owner is not None, "owner.json is missing or invalid", "owner_invalid", 8)
+            owner_epoch = parsed_owner[1]
+            ring_epoch = None
+            if ring_data is not None:
+                ring = _json(ring_data)
+                epochs = [ring[k] for k in ("owner_epoch", "writer_epoch", "head_epoch") if k in ring]
+                require(epochs and all(type(e) is int and e >= 0 for e in epochs),
+                        "missing or invalid PITR ring epoch", "pitr_corrupt")
+                ring_epoch = max(epochs)
+        except (ValueError, TypeError, OverflowError, SweepError) as exc:
+            if expected is None:
+                raise
+            raise SweepError("owner or PITR ring became invalid", "epoch_moved", 4) from exc
+        if expected is not None:
+            require((owner_epoch, ring_epoch) == (expected["owner_epoch"], expected["ring_epoch"]),
+                    "owner or PITR ring epoch changed during the sweep", "epoch_moved", 4)
+        require(ring_epoch is None or ring_epoch <= owner_epoch,
+                "PITR ring owner epoch is ahead of owner.json", "epoch_mismatch", 8)
+        return owner_epoch, ring_epoch
 
     def _table(self, key, sst_key, metadata, wal=False):
         require(key in metadata, f"referenced metadata object is missing: {key}")
@@ -361,14 +450,35 @@ class Sweeper:
                             and 0 <= c[1] < len(refs), "unsupported PITR chunk reference", "pitr_unsupported")
         return len(entries)
 
+    def _recheck_before_delete(self, snap):
+        # Read ownership and the ring first, then list the dataset last, so a
+        # manifest or WAL published while the owner or ring is read is seen.
+        owner, owner_etag = self.store.get(self.owner_key, optional=True)
+        ring, ring_etag = self.store.get(self.pitr_root + "ring.json", optional=True)
+        objects = self.store.list(self.root)
+        # Re-read the owner last so an ownership change during the ring read or
+        # the listing is seen before DELETE.
+        owner_after, owner_after_etag = self.store.get(self.owner_key, optional=True)
+        self._epochs(owner_after, ring, snap)
+        require(objects == snap["objects"]
+                and (owner, owner_etag) == (snap["owner"], snap["owner_etag"])
+                and (owner_after, owner_after_etag) == (snap["owner"], snap["owner_etag"])
+                and (ring, ring_etag) == (snap["ring"], snap["ring_etag"]),
+                "dataset, owner or PITR ring changed before deletion", "concurrent_change", 4)
+
     def _unchanged(self, snap):
-        current = self.snapshot()
+        current = self.snapshot(snap)
+        self._check_signature(snap, current)
+        return current
+
+    @staticmethod
+    def _check_signature(snap, current):
         require(current["signature"] == snap["signature"],
                 "ownership, ZeroFS metadata, or PITR state changed during the sweep; retry the command",
                 "concurrent_change", 4)
-        return current
 
-    def run(self, *, enabled=False, apply=False, grace=DEFAULT_GRACE, max_delete=100, before_delete=None):
+    def run(self, *, enabled=False, apply=False, grace=DEFAULT_GRACE, max_delete=100,
+            max_class_a=None, before_delete=None):
         if enabled is not True:
             return disabled_report()
         require(type(enabled) is bool and type(apply) is bool, "invalid sweeper flags", "invalid_args", 2)
@@ -376,11 +486,16 @@ class Sweeper:
                 f"grace must be a finite number of seconds, at least {int(MIN_GRACE)}", "invalid_args", 2)
         require(type(max_delete) is int and 1 <= max_delete <= 10000,
                 "max-delete must be between 1 and 10000", "invalid_args", 2)
+        require(max_class_a is None or type(max_class_a) is int and max_class_a > 0,
+                "max-class-a must be a positive integer", "invalid_args", 2)
+        self.store.class_a_requests = 0
+        self.store.max_class_a = self.store.default_max_class_a if max_class_a is None else max_class_a
         report = {
             "ok": True, "enabled": True, "dataset": self.dataset, "dry_run": not apply,
             "grace_secs": grace, "would_delete": [], "deleted": [], "kept": {},
         }
         try:
+            fmt.dependencies()
             snap = self.snapshot()
             report["pitr_snapshots"] = self.check_pitr(snap)
             refs, latest, seg_key, count = self.references(snap)
@@ -418,10 +533,21 @@ class Sweeper:
             for key, sid, meta in candidates:
                 if before_delete is not None:
                     before_delete(key)
-                current = self._unchanged(snap)
-                now_meta = current["objects"].get(key)
+                current = self.snapshot(snap)
                 item = {"key": key, "bytes": meta["size"]}
-                if now_meta != meta:
+                changed = current["objects"].get(key) != meta
+                if apply and not changed:
+                    fresh_refs, latest, _, _ = self.references(current)
+                    if sid in fresh_refs:
+                        report["kept"][key] = "referenced"
+                    self._check_signature(snap, current)
+                    if sid in fresh_refs:
+                        continue
+                    # Catch publications or rewrites during the reference reads.
+                    current = self._unchanged(snap)
+                else:
+                    self._check_signature(snap, current)
+                if current["objects"].get(key) != meta:
                     report["kept"][key] = "segment_changed_or_missing"
                 elif self.clock() - meta["mtime"] < grace:
                     report["kept"][key] = "within_grace"
@@ -429,13 +555,18 @@ class Sweeper:
                     report["would_delete"].append(item)
                 else:
                     require(key.startswith(seg_prefix) and parse_segment(key[len(seg_prefix):]) == sid
-                            and sid not in refs and sid[0] < epoch, "refusing unsafe deletion")
+                            and sid[0] < latest["writer_epoch"], "refusing unsafe deletion")
+                    self._recheck_before_delete(current)
                     try:
                         self.store.delete(key)
-                    except Exception:
+                    except Exception as exc:
+                        # A budget refusal occurs before the client sends anything.
+                        if isinstance(exc, SweepError) and exc.code == 7:
+                            raise
                         report["delete_outcome_unknown"] = key
                         raise
                     report["deleted"].append(item)
+            self._unchanged(snap)
         except Exception as exc:
             report["ok"] = False
             report["would_delete"] = []
@@ -448,6 +579,7 @@ class Sweeper:
             else:
                 # Do not echo remote response bodies or credential-bearing exceptions.
                 report.update(error=f"sweep aborted ({type(exc).__name__})", reason="sweep_aborted", exit_code=6)
+        report["class_a_requests"] = self.store.class_a_requests
         return report
 
     def _verify_candidate(self, key, sid, meta, seg_key):
@@ -487,6 +619,7 @@ def cli(args_list, ctl):
     mode.add_argument("--dry-run", action="store_true", help="show candidates without deleting (default)")
     parser.add_argument("--grace", type=float, default=DEFAULT_GRACE, help="minimum age in seconds (default 3600, minimum 600)")
     parser.add_argument("--max-delete", type=int, default=100, help="maximum segments per invocation (default 100)")
+    parser.add_argument("--max-class-a", type=int, help="maximum Class A requests in this invocation")
     parser.add_argument("--json", action="store_true", help="JSON output (always enabled)")
     try:
         args = parser.parse_args(args_list)
@@ -506,6 +639,8 @@ def cli(args_list, ctl):
         require(math.isfinite(args.grace) and args.grace >= MIN_GRACE,
                 f"grace must be finite and at least {int(MIN_GRACE)} seconds", "invalid_args", 2)
         require(1 <= args.max_delete <= 10000, "max-delete must be between 1 and 10000", "invalid_args", 2)
+        require(args.max_class_a is None or args.max_class_a > 0,
+                "max-class-a must be a positive integer", "invalid_args", 2)
         ctl._ensure_site()
         cfg, ds = ctl._resolve_config(args)
         require(not ds.get("branch") and not ds.get("replica"), "branches and replicas are not supported",
@@ -523,9 +658,12 @@ def cli(args_list, ctl):
         require(password, "missing ZeroFS password or GRAIL_MASTER_KEY", "missing_credentials", 3)
         fmt.dependencies()
         client = ctl._dataset_client(cfg, args.dataset)
-        sweeper = Sweeper(Store(client), cfg.get("prefix", ""), args.dataset, password,
+        budget = ClassABudget(ctl.r2_usage, cfg["registry_dir"], args.dataset, cfg["budget"])
+        sweeper = Sweeper(Store(client, budget=budget),
+                          cfg.get("prefix", ""), args.dataset, password,
                           master_key=cfg.get("master_key"))
-        report = sweeper.run(enabled=True, apply=args.apply, grace=args.grace, max_delete=args.max_delete)
+        report = sweeper.run(enabled=True, apply=args.apply, grace=args.grace,
+                              max_delete=args.max_delete, max_class_a=args.max_class_a)
         text = json.dumps(report, indent=2)
         print(lib.redact_secrets(text, cfg))
         return report.get("exit_code", 0)
@@ -534,13 +672,18 @@ def cli(args_list, ctl):
     except fmt.UnavailableError as exc:
         report = {"ok": False, "error": str(exc), "reason": "sweeper_unavailable", "exit_code": 3}
     except ctl.GrailError as exc:
-        report = {"ok": False, "error": str(exc), "reason": exc.reason or "invalid_config", "exit_code": exc.exit_code}
-    except pitr_lib.InvalidDatasetError as exc:
-        report = {"ok": False, "error": str(exc), "reason": "invalid_dataset_id", "exit_code": 2}
+        report = {"ok": False, "error": "cannot load sweeper configuration",
+                  "reason": exc.reason or "invalid_config", "exit_code": exc.exit_code}
+    except pitr_lib.InvalidDatasetError:
+        report = {"ok": False, "error": "invalid dataset ID", "reason": "invalid_dataset_id", "exit_code": 2}
     except Exception as exc:
         report = {"ok": False, "error": f"sweep aborted ({type(exc).__name__})", "reason": "sweep_aborted", "exit_code": 6}
     finally:
         if client is not None:
-            client.close()
+            try:
+                client.close()
+            except OSError:
+                # A socket cleanup error must not obscure the deletion report.
+                pass
     print(json.dumps(report, indent=2))
     return report["exit_code"]
