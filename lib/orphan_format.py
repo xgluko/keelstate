@@ -30,12 +30,10 @@ def dependencies():
     message = "orphan sweeper requires cryptography>=44; install keelstate[history]"
     try:
         import cryptography
-        try:
-            version = importlib.metadata.version("cryptography")
-        except importlib.metadata.PackageNotFoundError:
-            version = cryptography.__version__
-        match = re.fullmatch(r"([0-9]+)(?:\.[0-9]+)*(?:\.post[0-9]+)?(?:\+[a-zA-Z0-9._-]+)?", version)
-        if not match or int(match[1]) < 44:
+        version = getattr(cryptography, "__version__", None) or importlib.metadata.version("cryptography")
+        match = re.match(r"^\s*([0-9]+)", version)
+        pre = re.search(r"^\.?[0-9.]*\.?(a|b|rc|dev)[0-9]*", version[match.end():]) if match else None
+        if not match or int(match[1]) < 44 or (int(match[1]) == 44 and pre):
             raise UnavailableError(message)
         from cryptography.hazmat.primitives.kdf.argon2 import Argon2id  # noqa: F401
         from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305  # noqa: F401

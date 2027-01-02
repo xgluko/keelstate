@@ -31,10 +31,10 @@ Enabling it without `--apply` performs a dry run. `--apply` without
 3. Run it with `--apply`, then remount the dataset normally.
 
 S3 deletion is not an atomic transaction with ownership or manifest changes.
-The command detects changes up to its final recheck, but it cannot atomically
-exclude a change between that recheck and DELETE. Run destructive sweeps only
-during a maintenance window. A delayed upload that lands after a sweep is left
-for a later sweep.
+Each final read covers a different point in time. A change after the relevant
+read can still race with DELETE, even while the other checks are running.
+Run destructive sweeps only during a maintenance window. A delayed upload
+that lands after a sweep is left for a later sweep.
 
 ## Options and credentials
 
@@ -67,10 +67,17 @@ Both dry runs and apply runs check the local `r2_usage` ledger before every
 storage request, including GET and DELETE. The monthly limits in the config's
 `budget` section are `class_a_hard_limit` for the host and the optional
 `per_volume_class_a_hard_limit` for the dataset. Reaching either stops the
-next request. Other clients can consume this shared budget during a sweep.
+next request. Before sending each LIST page, the sweeper also checks the
+proposed host and dataset totals and records the attempt under the same ledger
+lock. If either total would exceed its limit or the lock times out, the
+sweeper sends nothing. Concurrent sweepers sharing a ledger cannot reserve
+the same remaining request. Limits are per host. Other clients can still
+append usage to independent journals after the reservation check or consume
+budget without enforcing these limits.
 
 Each LIST page counts as one Class A attempt, including failed attempts.
-The sweeper disables automatic retries. `--max-class-a N` prevents a further
+The sweeper disables automatic retries and treats redirects as failures,
+including when using an HTTP proxy. `--max-class-a N` prevents a further
 Class A request after N attempts. The report includes `class_a_requests` and
 all confirmed deletions in `deleted`, even if the final checks hit a limit.
 
@@ -92,16 +99,22 @@ is missing, corrupt, in an unsupported format, or being published or handed over
 
 Both modes compare the epoch in `owner.json` with the PITR ring owner epoch
 (the highest of `owner_epoch`, `writer_epoch` and `head_epoch`). The ring can
-lag behind the owner. A ring ahead of the owner at startup or a change to
-either epoch during the sweep aborts the run.
+lag behind the owner. At least one of those fields must be present and each
+present field must be a non-negative JSON integer. A ring ahead of the owner at
+startup or a change to either epoch during the sweep aborts the run.
 
 Before each DELETE the sweeper reads references again from the latest
 manifest, retained checkpoints, compacted SSTs and WAL. It rechecks ownership,
 the ZeroFS key, PITR state and metadata listings. The change check covers
 every object under `compacted/`, including nested and unfamiliar names.
-A metadata change stops the sweep. A rewritten candidate is kept. Only verified
-objects under `<dataset>/segments/` can be deleted. Even orphaned compacted
-SSTs are left alone.
+A metadata change stops the sweep. A candidate already found to have changed
+is kept. Immediately before each DELETE the sweeper fetches the owner and
+ring (including a check for a newly created ring), lists the entire dataset
+again, and fetches the owner once more. Any difference from the last snapshot
+stops the run. This costs one additional Class A request per listing page and
+three GETs per deletion.
+Only verified objects under `<dataset>/segments/` can be deleted. Even
+orphaned compacted SSTs are left alone.
 
 ## Unsupported data and errors
 
@@ -118,6 +131,7 @@ deletions are listed in `deleted`.
 
 | Reason | Exit | Meaning |
 |---|---|---|
+| `pitr_corrupt` | 6 | PITR metadata is corrupt or the initial ring epochs are missing or invalid |
 | `epoch_mismatch` | 8 | The PITR ring starts ahead of the owner |
 | `epoch_moved` | 4 | The owner or ring epoch changed during the sweep |
 | `concurrent_change` | 4 | Other protected metadata changed |

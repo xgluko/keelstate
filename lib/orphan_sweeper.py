@@ -89,7 +89,10 @@ class Store:
                 raise
             except Exception as exc:
                 raise SweepError("cannot check R2 usage ledger", "r2_usage_unavailable", 7) from exc
+        limits = None
         if request_class == "class_a":
+            if isinstance(self.budget, ClassABudget):
+                limits = self.budget.limits
             if self.max_class_a is not None and self.class_a_requests >= self.max_class_a:
                 raise SweepError("per-invocation Class A request cap reached",
                                  "class_a_budget_exhausted", 7)
@@ -97,7 +100,11 @@ class Store:
         try:
             return self.client.request(method, key, query=query, extra_headers=extra_headers,
                                        max_attempts_override=1, require_usage=self.budget is not None,
-                                       **kwargs)
+                                       class_a_limits=limits, follow_redirects=False, **kwargs)
+        except r2_usage.ClassALimitReached as exc:
+            self.class_a_requests -= 1
+            raise SweepError("monthly R2 Class A hard limit reached",
+                             "r2_class_a_hard_limit", 7) from exc
         except s3_epoch.S3UsageError as exc:
             if request_class == "class_a":
                 self.class_a_requests -= 1
@@ -167,14 +174,19 @@ class ClassABudget:
         self.dataset = dataset
         self.config = config
 
-    def check(self):
+    @property
+    def limits(self):
         volume_limit = self.config.get("per_volume_class_a_hard_limit")
+        return int(self.config["class_a_hard_limit"]), int(volume_limit or 0)
+
+    def check(self):
+        host_limit, volume_limit = self.limits
         usage = self.usage.get_month_usage(
             self.registry_dir,
             dataset=self.dataset,
             warn_threshold=int(self.config["class_a_warn"]),
-            hard_limit=int(self.config["class_a_hard_limit"]),
-            per_volume_hard_limit=int(volume_limit) if volume_limit is not None else None,
+            hard_limit=host_limit,
+            per_volume_hard_limit=volume_limit,
         )
         if usage["budget_state"] == "hard_limit":
             raise SweepError("monthly R2 Class A hard limit reached",
@@ -251,6 +263,7 @@ class Sweeper:
         return {
             "objects": objects, "pitr": pitr, "owner": owner, "ring": ring,
             "baseline": baseline, "signature": signature,
+            "owner_etag": owner_etag, "ring_etag": ring_etag,
             "owner_epoch": owner_epoch, "ring_epoch": ring_epoch,
         }
 
@@ -260,8 +273,13 @@ class Sweeper:
             parsed_owner = lib.parse_valid_owner_record(owner)
             require(parsed_owner is not None, "owner.json is missing or invalid", "owner_invalid", 8)
             owner_epoch = parsed_owner[1]
-            ring_epoch = (pitr_lib.PitrStore._ring_owner_epoch(_json(ring_data))
-                          if ring_data is not None else None)
+            ring_epoch = None
+            if ring_data is not None:
+                ring = _json(ring_data)
+                epochs = [ring[k] for k in ("owner_epoch", "writer_epoch", "head_epoch") if k in ring]
+                require(epochs and all(type(e) is int and e >= 0 for e in epochs),
+                        "missing or invalid PITR ring epoch", "pitr_corrupt")
+                ring_epoch = max(epochs)
         except (ValueError, TypeError, OverflowError, SweepError) as exc:
             if expected is None:
                 raise
@@ -432,6 +450,22 @@ class Sweeper:
                             and 0 <= c[1] < len(refs), "unsupported PITR chunk reference", "pitr_unsupported")
         return len(entries)
 
+    def _recheck_before_delete(self, snap):
+        # Read ownership and the ring first, then list the dataset last, so a
+        # manifest or WAL published while the owner or ring is read is seen.
+        owner, owner_etag = self.store.get(self.owner_key, optional=True)
+        ring, ring_etag = self.store.get(self.pitr_root + "ring.json", optional=True)
+        objects = self.store.list(self.root)
+        # Re-read the owner last so an ownership change during the ring read or
+        # the listing is seen before DELETE.
+        owner_after, owner_after_etag = self.store.get(self.owner_key, optional=True)
+        self._epochs(owner_after, ring, snap)
+        require(objects == snap["objects"]
+                and (owner, owner_etag) == (snap["owner"], snap["owner_etag"])
+                and (owner_after, owner_after_etag) == (snap["owner"], snap["owner_etag"])
+                and (ring, ring_etag) == (snap["ring"], snap["ring_etag"]),
+                "dataset, owner or PITR ring changed before deletion", "concurrent_change", 4)
+
     def _unchanged(self, snap):
         current = self.snapshot(snap)
         self._check_signature(snap, current)
@@ -522,6 +556,7 @@ class Sweeper:
                 else:
                     require(key.startswith(seg_prefix) and parse_segment(key[len(seg_prefix):]) == sid
                             and sid[0] < latest["writer_epoch"], "refusing unsafe deletion")
+                    self._recheck_before_delete(current)
                     try:
                         self.store.delete(key)
                     except Exception as exc:
