@@ -104,7 +104,7 @@ Details: [architecture](docs/architecture.md) and [reference details](docs/readm
 |---|---|
 | Fenced takeover and failback | `promote`, `flush`, `unmount`, standby takeover and failback with epoch fencing |
 | Fleet replication | Sync daemon copies agents' local folders to object storage; health check and budget reconciliation |
-| Snapshot history (experimental, off by default) | `keelstate history` stores encrypted snapshots and restores them into a new directory |
+| Snapshot history (experimental, off by default) | `keelstate history` stores encrypted snapshots and restores them into a new directory. Needs `cryptography>=51.0.1` |
 | Orphan sweeper (opt-in) | `keelstate sweep-orphans` removes unreferenced segments; dry run unless `--apply` |
 | Budget-aware cadence | `keelstate cadence` picks sync intervals and pauses sync near the budget limit |
 | SQLite WAL lane (opt-in) | `keelstate sqlite-lane` ships SQLite changes to object storage |
