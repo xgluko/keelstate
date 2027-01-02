@@ -78,6 +78,13 @@ class PitrError(RuntimeError):
     exit_code: int = 1
 
 
+def _pitr_http_error(message: str, status: int) -> "PitrError":
+    """PitrError for a failed S3 HTTP response, marked transient for retryable statuses."""
+    err = PitrError(message)
+    err.transient_storage = status in (408, 429) or status >= 500
+    return err
+
+
 class SelectorError(PitrError):
     exit_code: int = 2
 
@@ -1405,7 +1412,7 @@ class PitrStore:
         if st == 404:
             return None, None, [], None
         if not (200 <= st < 300):
-            raise PitrError(f"Failed to read ring.json (HTTP {st}): {data.decode(errors='replace')[:200]}")
+            raise _pitr_http_error(f"Failed to read ring.json (HTTP {st}): {data.decode(errors='replace')[:200]}", st)
         ring = json.loads(data.decode("utf-8"))
         warnings: List[str] = []
         scope = _RING_VERIFY_SCOPE.get()
@@ -1542,7 +1549,7 @@ class PitrStore:
                 return {"recovered": True, "generation": updated["generation"], "owner_epoch": cur_ep}
             if st == 412:
                 continue
-            raise PitrError(f"Failed to recover abandoned PITR handover (HTTP {st})")
+            raise _pitr_http_error(f"Failed to recover abandoned PITR handover (HTTP {st})", st)
         raise PitrError("Could not recover abandoned PITR handover after repeated conflicts")
 
     def prepare_ring_handover(self, only_if_exists: bool = False) -> Dict[str, Any]:
@@ -1757,7 +1764,7 @@ class PitrStore:
                     return {"fenced": True, "created": True, "generation": 1, "owner_epoch": ep}
                 if st == 412:
                     continue
-                raise PitrError(f"Failed to create PITR fence ring (HTTP {st})")
+                raise _pitr_http_error(f"Failed to create PITR fence ring (HTTP {st})", st)
             self._assert_ring_intact(ring, warns, "handover fence")
             ring_ep = self._ring_owner_epoch(ring)
             if target_ep is not None and ring_ep > int(target_ep) and not allow_catchup:
@@ -1795,7 +1802,7 @@ class PitrStore:
                 return {"fenced": True, "created": False, "generation": fenced["generation"], "owner_epoch": new_ep}
             if st == 412:
                 continue
-            raise PitrError(f"Failed to fence PITR ring (HTTP {st})")
+            raise _pitr_http_error(f"Failed to fence PITR ring (HTTP {st})", st)
         raise PitrError("Could not fence PITR ring after repeated conflicts")
 
     def _read_unfrozen_ring_for_write(self, context: str) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[str]]:
