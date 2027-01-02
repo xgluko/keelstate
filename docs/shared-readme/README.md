@@ -7,6 +7,14 @@ All Keelstate implementations use the same README text and the same infographics
 - `assets/`: shared infographics (desktop and mobile PNG at 2x, plus SVG sources).
 - `generate.py`: renders `README.md` for one repository.
 
+In `template.md`, the section between `<!-- if:blood -->` and `<!-- else -->` appears only in the Blood README; the section between `<!-- else -->` and `<!-- endif -->` appears in every other implementation. Each marker is on its own line. The Blood images are copied only to the Blood repository.
+
+Regenerate the Blood images after updating the dashboard (requires Pillow and Chrome or Chromium):
+
+```bash
+python3 docs/shared-readme/render_blood_vs_rust.py
+```
+
 ## Placeholders
 
 | Placeholder | Meaning |
