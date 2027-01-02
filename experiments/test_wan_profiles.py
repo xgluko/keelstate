@@ -600,7 +600,16 @@ def main() -> int:
                     f.write("base-line-1\nbase-line-2\n")
                 with open(os.path.join(mnt_a, "docs/delme.txt"), "w") as f:
                     f.write("delete-me-in-branch\n")
-                run_bot_ws(["checkpoint", "create", ws_name, "c0", "--json"], env_a)
+                env_a.pop("BOT_WS_ALLOW_EXPERIMENTAL_BRANCHES", None)
+                rc_default, _, _, err_default = run_bot_ws(
+                    ["checkpoint", "create", ws_name, "c0", "--json"], env_a, check=False,
+                )
+                if rc_default != 2 or "--allow-persistent-checkpoint" not in err_default:
+                    raise RuntimeError(f"Default persistent checkpoint creation was not rejected: rc={rc_default} stderr={err_default}")
+                run_bot_ws(["checkpoint", "--allow-persistent-checkpoint", "create", ws_name, "c0", "--json"], env_a)
+                # R19 explicitly exercises the experimental branch feature.
+                env_a["BOT_WS_ALLOW_EXPERIMENTAL_BRANCHES"] = "1"
+                env_b["BOT_WS_ALLOW_EXPERIMENTAL_BRANCHES"] = "1"
 
                 # 1. branch create
                 proxy.reset_stats()
