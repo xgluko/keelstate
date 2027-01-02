@@ -2836,6 +2836,13 @@ class PitrStore:
                             mtime_ns = fe["mtime_ns"]
                             if isinstance(mtime_ns, float) or not isinstance(mtime_ns, int):
                                 raise TypeError(f"mtime_ns must be an integer, got {type(mtime_ns).__name__}")
+                            elif not -(2**63) <= mtime_ns < 2**63:
+                                # Unusual range: use the same conversion as restore on the
+                                # private staging directory, which is removed afterwards.
+                                try:
+                                    os.utime(stage_dir, ns=(mtime_ns, mtime_ns))
+                                except OSError:
+                                    pass
 
                     if fe.get("sqlite"):
                         ok, msg = verify_restored_sqlite(out_path)

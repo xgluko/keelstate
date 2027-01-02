@@ -282,6 +282,16 @@ class VerifyOnlyStreamTests(unittest.TestCase):
         with self.patched_manifest(mutate):
             self.assertTrue(self.store.restore("latest", verify_only=True)["verified"])
 
+    def test_verify_only_rejects_timestamp_overflow_like_restore(self):
+        self.store.snapshot(str(self.src))
+        for value in (2**100, -(2**100), 2**200):
+            def mutate(m, value=value):
+                m["files"][1]["mtime_ns"] = value
+            with self.subTest(value=value), self.patched_manifest(mutate):
+                with self.assertRaises(OverflowError):
+                    self.store.restore("latest", verify_only=True)
+                with self.assertRaises(OverflowError):
+                    self.store.restore("latest", to_dir=str(self.root / "overflow"))
     def test_verify_only_indeterminate_name_max_does_not_reject(self):
         self.store.snapshot(str(self.src))
         with mock.patch.object(p.os, "pathconf", return_value=-1):
