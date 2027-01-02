@@ -10,6 +10,7 @@ import contextlib
 import os
 import re
 import shutil
+import stat
 import signal
 import subprocess
 import sys
@@ -475,32 +476,71 @@ def _remember_runtime(p):
                 _runtime.add(a)
 
 
+def _restore_directory_access(path):
+    # shutil.rmtree error callbacks can receive bare names relative to directory
+    # descriptors. Walk the actual test tree instead, without following links.
+    # Only directories need owner access to remove their contents; do not chmod
+    # files, which may also be hard-linked outside this tree.
+    root = os.path.abspath(path)
+    parent, name = os.path.split(root)
+
+    def repair(parent_fd, entry):
+        fd = os.open(entry, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                return False
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o700 != 0o700:
+                os.chmod(f"/proc/self/fd/{fd}", mode | 0o700)
+            return True
+        finally:
+            os.close(fd)
+
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        if not repair(parent_fd, name):
+            return
+    finally:
+        os.close(parent_fd)
+
+    device = os.stat(root, follow_symlinks=False).st_dev
+    def onerror(error):
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    for current, dirs, _files, dir_fd in os.fwalk(root, topdown=True, onerror=onerror, follow_symlinks=False):
+        keep = []
+        for entry in dirs:
+            try:
+                st = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode) and st.st_dev == device and repair(dir_fd, entry):
+                    keep.append(entry)
+            except FileNotFoundError:
+                continue
+        dirs[:] = keep
+
+
 def _remove_dir(path):
     if not os.path.lexists(path):
         return
     # Never recurse through a mount that could not be detached.
-    if any(_within(m["mnt"], path) for m in mounts()):
-        print(f"[_proc] keeping {path}: mount still present", file=sys.stderr)
-        return
-    try:
-        _orig_rmtree(path)
-    except FileNotFoundError:
-        pass
-    except OSError:
-        def fix(func, p, exc):
-            try:
-                if not os.path.islink(p):
-                    os.chmod(os.path.dirname(p), 0o700)
-                    os.chmod(p, 0o700)
-                func(p)
-            except OSError:
-                pass
+    for attempt in range(2):
+        if any(_within(m["mnt"], path) for m in mounts()):
+            print(f"[_proc] keeping {path}: mount still present", file=sys.stderr)
+            return
         try:
-            _orig_rmtree(path, onexc=fix)
+            if attempt:
+                _restore_directory_access(path)
+            _orig_rmtree(path)
+            return
+        except FileNotFoundError:
+            if not os.path.lexists(path):
+                return
         except OSError:
             pass
-        if os.path.lexists(path):
-            print(f"[_proc] could not remove {path}", file=sys.stderr)
+    if os.path.lexists(path):
+        print(f"[_proc] could not remove {path}", file=sys.stderr)
 
 
 def _cleanup(scope=None, only_dirs=None, timeout=GRACE_SECONDS):
