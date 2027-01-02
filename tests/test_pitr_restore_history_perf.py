@@ -25,6 +25,17 @@ import pitr_lib as p  # noqa: E402
 from test_pitr_performance import RecordingS3  # noqa: E402
 
 
+
+def _open_fd_targets():
+    """Targets of open descriptors, excluding the descriptor listdir itself uses."""
+    targets = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            targets.append(os.readlink("/proc/self/fd/" + fd))
+        except OSError:
+            pass  # the descriptor used to read /proc/self/fd is already closed
+    return targets
+
 class RestoreHistoryPerformanceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="pitr-restore-history-")
@@ -145,7 +156,10 @@ class RestoreHistoryPerformanceTests(unittest.TestCase):
         self.small_files()
         self.store.snapshot(str(self.src))
         real = os.fsync
-        before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+        proc = os.path.isdir("/proc/self/fd")
+        before = len(_open_fd_targets()) if proc else None
+        interpreter = {os.path.realpath(x) for x in (sys.executable, getattr(sys, "_base_executable", None)) if x}
+        before_targets = _open_fd_targets() if proc else []
 
         def fail(fd):
             if stat.S_ISREG(os.fstat(fd).st_mode) and threading.current_thread().name.startswith("keelstate-sync"):
@@ -178,7 +192,11 @@ class RestoreHistoryPerformanceTests(unittest.TestCase):
         self.assertFalse(self.leftovers())
         self.assertFalse([t for t in threading.enumerate() if t.name.startswith("keelstate-sync")])
         if before is not None:
-            self.assertLessEqual(len(os.listdir("/proc/self/fd")), before)
+            # Python 3.14 lazily keeps one descriptor on its own executable
+            # (seen on the first sqlite3 connection); that is not a leak.
+            after = [t for t in _open_fd_targets()
+                     if not (t not in before_targets and os.path.realpath(t) in interpreter)]
+            self.assertLessEqual(len(after), before)
 
     def test_sync_fallbacks_preserve_durability(self):
         self.small_files()
