@@ -272,14 +272,22 @@ def main() -> int:
         if rel and not is_safe_rel(rel):
             print(json.dumps({"ok": False, "error": f"unsafe_receipt_rel_path:{rel}"}))
             return 2
-        if rel and f.get("sha256"):
+        if rel and not f.get("sha256"):
+            # Without a base hash the entry silently dropped out of the base map, so a
+            # standby deletion of that file was never planned and merge-back reported ok.
+            print(json.dumps({"ok": False, "error": f"receipt_entry_missing_sha256:{rel}"}))
+            return 2
+        if rel:
             base_map[rel] = (f["sha256"], False)
     for d in rec.get("sqlite_dbs", []):
         rel = (d.get("rel_path") or "").replace(os.sep, "/")
         if rel and not is_safe_rel(rel):
             print(json.dumps({"ok": False, "error": f"unsafe_receipt_db_rel_path:{rel}"}))
             return 2
-        if rel and d.get("sha256"):
+        if rel and not d.get("sha256"):
+            print(json.dumps({"ok": False, "error": f"receipt_db_entry_missing_sha256:{rel}"}))
+            return 2
+        if rel:
             base_map[rel] = (d["sha256"], True)
             known_db_rels.add(rel)
     for dr, _, is_db in entries:

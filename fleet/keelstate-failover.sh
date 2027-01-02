@@ -178,10 +178,33 @@ case "$ACTION" in
     # NEVER overwrites live bot directories.
     TS=$(date -u +%Y%m%dT%H%M%SZ)
     DEST="$STAGE_ROOT/$DATASET/$TS"
+    PB_PROMOTED=0
+    PB_STAGE_OWNED=0
+    PB_FINAL_UNMOUNT=0
+    pullback_cleanup() {
+      local rc=$?
+      if (( rc != 0 && PB_PROMOTED == 1 )); then
+        # Preserve any pre-existing stage, and preserve a completed summary if
+        # only the final unmount failed.
+        if (( PB_STAGE_OWNED == 1 && PB_FINAL_UNMOUNT == 0 )) && [[ -d "$DEST" ]]; then
+          python3 - "$DATASET" "$DEST" <<'PY' || echo "WARN: could not mark pull-back stage incomplete" >&2
+import json, os, sys
+with open(os.path.join(sys.argv[2], "pull-back-summary.json"), "w") as f:
+    json.dump({"ok": False, "incomplete": True, "dataset": sys.argv[1], "stage_dir": sys.argv[2]}, f)
+PY
+        fi
+        if [[ "$KEEP_MOUNTED" -eq 0 ]] && (( PB_FINAL_UNMOUNT == 0 )); then
+          echo "[keelstate-failover] pull-back failed after promote; unmounting $DATASET (no --force)" >&2
+          unmount_safe >&2 || echo "WARN: unmount after failed pull-back did not succeed; $DATASET may still be mounted" >&2
+        fi
+      fi
+      exit "$rc"
+    }
     if [[ "$DRY_RUN" -eq 1 ]]; then
       printf '{"ok":true,"dry_run":true,"action":"pull-back","dataset":"%s","stage_dir":"%s"}\n' "$DATASET" "$DEST"
       exit 0
     fi
+    trap pullback_cleanup EXIT
     echo "[keelstate-failover] 1/4 promote $DATASET on primary (CAS handover, profile=default)" >&2
     EXPECT_EPOCH=$(run_grailctl_retry status --config "$CONFIG" --dataset "$DATASET" --json | python3 -c 'import json,sys; v=json.load(sys.stdin).get("r2_epoch"); print("" if v is None else int(v))')
     if [[ -z "$EXPECT_EPOCH" ]]; then
@@ -189,10 +212,16 @@ case "$ACTION" in
       exit 4
     fi
     PROMOTE_OUT=$(run_grailctl_retry promote --config "$CONFIG" --dataset "$DATASET" --profile default --expect-epoch "$EXPECT_EPOCH" --json)
+    PB_PROMOTED=1
     DATA_PATH=$(printf '%s' "$PROMOTE_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data_path"])')
     NEW_EPOCH=$(printf '%s' "$PROMOTE_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["epoch"])')
     echo "[keelstate-failover] 2/4 copying replica from $DATA_PATH -> $DEST (live dirs untouched)" >&2
-    mkdir -p "$DEST"
+    if [[ ! -e "$DEST" && ! -L "$DEST" ]]; then
+      mkdir -p "$DEST"
+      PB_STAGE_OWNED=1
+    else
+      mkdir -p "$DEST"
+    fi
     cp -a "$DATA_PATH/current" "$DEST/current"
     for meta in .grail-current.json .grail-receipt.json .grail-excluded-paths.json; do
       [[ -f "$DATA_PATH/$meta" ]] && cp -a "$DATA_PATH/$meta" "$DEST/"
@@ -272,6 +301,7 @@ with open(os.path.join(dest, "pull-back-summary.json"), "w") as f:
 print(json.dumps(out, ensure_ascii=False))
 PY
 )
+    PB_FINAL_UNMOUNT=1
     if [[ "$KEEP_MOUNTED" -eq 0 ]]; then
       echo "[keelstate-failover] 4/4 unmounting $DATASET cleanly (no --force)" >&2
       unmount_safe >&2

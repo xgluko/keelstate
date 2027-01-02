@@ -62,7 +62,14 @@ try:
 except Exception as e:
     alerts.append(f"manifest_unreadable:{e}")
 
-ds = {k: v for k, v in st.get("datasets", {}).items() if k not in retired_ids}
+ds = {}
+for k, v in st.get("datasets", {}).items():
+    if k in retired_ids:
+        continue
+    if not isinstance(v, dict):
+        alerts.append(f"state_malformed:dataset_entry:{k}")
+        continue
+    ds[k] = v
 paused = {k: v.get("paused_reason") for k, v in ds.items() if v.get("paused_reason")}
 stale_dirty = {}
 unmount_stuck = []
@@ -71,13 +78,22 @@ mounted = [k for k, v in ds.items() if v.get("mounted")]
 for k, v in ds.items():
     fd = v.get("first_dirty_ts")
     if fd and not v.get("paused_reason"):
-        age = now - float(fd)
-        if age > grace:
+        try:
+            age = now - float(fd)
+        except (TypeError, ValueError):
+            alerts.append(f"state_malformed:first_dirty_ts:{k}")
+            age = None
+        if age is not None and age > grace:
             stale_dirty[k] = int(age)
     if v.get("unmount_flush_unconfirmed"):
         unmount_stuck.append(k)
-    if int(v.get("failures") or 0) >= 3:
-        failing[k] = int(v.get("failures"))
+    try:
+        nfail = int(v.get("failures") or 0)
+    except (TypeError, ValueError):
+        alerts.append(f"state_malformed:failures:{k}")
+        nfail = 0
+    if nfail >= 3:
+        failing[k] = nfail
 
 if paused:
     alerts.append(f"paused_datasets:{len(paused)}/{len(ds)}")
