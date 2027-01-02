@@ -827,7 +827,8 @@ def main() -> int:
                 return False
             row, vol = ctx
             if vol.get("status") != "mounted":
-                if ds_st.get("pitr_force_cold") and count_dead_mount_retry(ds_id, ds_st):
+                # Counted once by sync_one above.
+                if ds_st.get("paused_reason") == "not_mounted_rc6_retry_exhausted":
                     return False
                 pitr_retry(ds_id, "volume_not_mounted")
                 return False
@@ -1015,6 +1016,17 @@ def main() -> int:
             save_state(state_path, state)
             return {"dataset_id": ds_id, "action": "paused_epoch_guard", "reason": reason}
 
+        # Cold recovery of a pending deferred snapshot on an unmounted volume counts
+        # toward the dead-mount bound even when pitr_force_cold was never set
+        # (backlog discovered from flushed_at after a restart).
+        reg_ctx = pitr_context(ds_id) if args.mode == "watch" else None
+        registry_unmounted = reg_ctx is not None and reg_ctx[1].get("status") != "mounted"
+        cold_pitr_recovery = (
+            args.mode == "watch"
+            and (not st_json.get("mounted") or bool(ds_st.get("pitr_force_cold")) or registry_unmounted)
+            and bool(ds_st.get("pitr_pending") or pitr_pending(ds_id) is not None)
+        )
+
         # Promote only if not currently mounted locally
         if not st_json.get("mounted"):
             if ds_st.get("mounted") and (ds_st.get("pitr_export_inconsistent") or export_journal_open(ds_id)):
@@ -1063,7 +1075,11 @@ def main() -> int:
                 event = "promote_failed"
                 if prc == 5 and ("owner_check_failed" in reason or "ro_password_check_failed" in reason):
                     event = "promote_transient_retry"
-                if args.mode == "watch" and ds_st.get("pitr_force_cold") and prc != 7:
+                # Timeouts and S3 errors are transient network conditions, not a dead mount.
+                transient_promote_net = prc == 124 or "s3_error" in reason or "command_timeout" in reason
+                if (args.mode == "watch" and prc != 7 and event != "promote_transient_retry"
+                        and not transient_promote_net
+                        and (ds_st.get("pitr_force_cold") or cold_pitr_recovery)):
                     count_dead_mount_retry(ds_id, ds_st)
                 log_event(log_path, {"event": event, "dataset": ds_id, "rc": prc, "reason": reason[:160]})
                 return {"dataset_id": ds_id, "action": event, "rc": prc, "error": reason[:160]}
@@ -1137,7 +1153,9 @@ def main() -> int:
                 if pitr_pending(ds_id) is not None or ds_st.get("pitr_pending"):
                     ds_st.setdefault("pitr_pending", {"since": now, "snapshot_before": 0.0})
             save_state(state_path, state)
-            if args.mode == "watch" and ds_st.get("pitr_force_cold"):
+            transient_export = erc == 124 or "flush_timeout" in err or "s3_error" in err or "command_timeout" in err
+            if (args.mode == "watch" and not clean_deferral and not transient_export
+                    and (ds_st.get("pitr_force_cold") or cold_pitr_recovery)):
                 count_dead_mount_retry(ds_id, ds_st)
             log_event(log_path, {"event": "export_failed", "dataset": ds_id, "rc": erc})
             return {"dataset_id": ds_id, "action": "export_failed", "rc": erc, "error": ejson.get("error")}
@@ -1198,6 +1216,13 @@ def main() -> int:
         ds_st.pop("first_dirty_ts", None)
         ds_st.pop("last_dirty_ts", None)
         ds_st.pop("pending_fp", None)
+        if cold_pitr_recovery and not ds_st.get("paused_reason") and pitr_pending(ds_id) is not None:
+            # The export reported success but the volume is still not mounted, so the
+            # pending snapshot cannot be taken. Count it wherever cold recovery ran
+            # (finish_pitr, dirty-source sync or partial-export repair).
+            after_ctx = pitr_context(ds_id)
+            if after_ctx is not None and after_ctx[1].get("status") != "mounted":
+                count_dead_mount_retry(ds_id, ds_st)
         save_state(state_path, state)
         return {
             "dataset_id": ds_id,
