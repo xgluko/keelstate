@@ -1949,29 +1949,33 @@ class PitrStore:
                         return [value for future in futures for value in future.result()]
                 return [fn(path) for path in paths]
 
-            # Only databases with WAL/SHM companions need a separate detection
-            # pass. Other files are classified while their contents are read.
+            # Workspaces whose previous snapshot contained SQLite keep the original
+            # detection pass, avoiding an extra read of each database.
+            # Otherwise only databases with WAL/SHM companions need a separate
+            # detection pass; other files are classified while reading their contents.
             sqlite_rels: Set[str] = set()
-            sidecar_bases: Set[str] = set()
-            for item in raw_files:
-                name = item[0]
-                if name.endswith(("-wal", "-shm")):
-                    sidecar_bases.add(name[:-4])
-            # Previously observed databases are only a hint: verify their actual
-            # header before opening them directly through SQLite's backup API.
-            previous_sqlite: Set[str] = set()
-            if prev_ub is not None:
-                for check in prev_ub.get("sqlite_checks") or []:
-                    if isinstance(check, dict) and isinstance(check.get("path_sha256"), str):
-                        previous_sqlite.add(check["path_sha256"])
-            if sidecar_bases or previous_sqlite:
-                for rel, ap, _, _, _ in raw_files:
-                    known_db = (
-                        bool(previous_sqlite)
-                        and hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16] in previous_sqlite
-                    )
-                    if rel in sidecar_bases or known_db:
+            single_pass_detection = not (prev_ub is not None and prev_ub.get("sqlite_checks"))
+            if not single_pass_detection:
+                if read_pool is not None:
+                    for start in range(0, len(raw_files), 128):
+                        window = raw_files[start:start + 128]
+                        detected = parallel_read(is_sqlite_file, [item[1] for item in window])
+                        for item, is_db in zip(window, detected):
+                            if is_db:
+                                sqlite_rels.add(item[0])
+                else:
+                    for rel, ap, _, _, _ in raw_files:
                         if is_sqlite_file(ap):
+                            sqlite_rels.add(rel)
+            else:
+                sidecar_bases: Set[str] = set()
+                for item in raw_files:
+                    name = item[0]
+                    if name.endswith(("-wal", "-shm")):
+                        sidecar_bases.add(name[:-4])
+                if sidecar_bases:
+                    for rel, ap, _, _, _ in raw_files:
+                        if rel in sidecar_bases and is_sqlite_file(ap):
                             sqlite_rels.add(rel)
 
             sidecar_skip: Set[str] = set()
@@ -2033,7 +2037,7 @@ class PitrStore:
                     raise prefetched_data
                 input_file = io.BytesIO(prefetched_data) if prefetched_data is not None else open(read_path, "rb")
                 pending_block: Optional[bytes] = None
-                if not is_db:
+                if single_pass_detection and not is_db:
                     try:
                         initial_block = input_file.read(DEFAULT_CHUNK_SIZE)
                     except BaseException:
