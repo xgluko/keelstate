@@ -1686,7 +1686,7 @@ class ZfsPitrBackend:
                 self.runner.run(["zfs", "unmount", ds_path])
             self.runner.run(["zfs", "rename", ds_path, old_ds])
             renamed = True
-        except BaseException as e:
+        except (Exception, KeyboardInterrupt) as e:
             initial_error = e
         if initial_error is not None:
             # Commands may complete even when the caller times out or is interrupted.
@@ -1732,7 +1732,7 @@ class ZfsPitrBackend:
             self.runner.run(["zfs", "promote", ds_path])
             self.storage._ensure_key_loaded(self.dataset, ds_path, self.master_key)
             self.runner.run(["zfs", "mount", ds_path])
-        except BaseException:
+        except (Exception, KeyboardInterrupt):
             if not created_replacement and clone_attempted:
                 # A timeout can occur after the replacement clone was created.
                 try:
