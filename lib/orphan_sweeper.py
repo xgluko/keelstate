@@ -533,6 +533,9 @@ class Sweeper:
         """Put a quarantined segment back unless the key exists again."""
         present = self.store.list(key).get(key)
         if present is not None:
+            require(present["size"] == meta["size"]
+                    and self.store.same_content(qkey, key, meta["size"]),
+                    f"{key} exists again but differs from {qkey}; inspect both")
             return "present"
         created = self.store.copy(qkey, key, self.store.list(qkey)[qkey]["etag"], dst_absent=True)
         back = self.store.list(key).get(key)
@@ -550,6 +553,12 @@ class Sweeper:
         markers = {k for k in listed if k.endswith(VERIFIED_SUFFIX)}
         for qkey, qmeta in sorted(listed.items()):
             if qkey in markers:
+                base = qkey[:-len(VERIFIED_SUFFIX)]
+                mrel = base[len(self.quarantine_root):]
+                msuffix, _, mgen = mrel.rpartition("/")
+                require(parse_segment(msuffix) is not None and re.fullmatch(r"[0-9a-f]{16}", mgen)
+                        and qmeta["size"] == 0,
+                        f"unrecognized object in quarantine: {qkey}")
                 continue
             rel = qkey[len(self.quarantine_root):]
             suffix, _, gen = rel.rpartition("/")
