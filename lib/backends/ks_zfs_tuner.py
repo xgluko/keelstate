@@ -1340,22 +1340,24 @@ def build_plan(
     other_bytes = int(other_workloads_gb * GIB) if other_workloads_gb is not None else observed_other_bytes
 
     if role == "dedicated":
-        os_reserve = max(int(0.75 * GIB), int(mem_total * 0.15))
+        os_reserve = min(mem_total // 2, max(int(0.75 * GIB) if mem_total >= 4 * GIB else 64 * MIB, int(mem_total * 0.15)))
         role_cap = int(mem_total * 0.75)
         sys_free = max(256 * MIB, int(mem_total * 0.04))
     elif role == "proxmox":
-        os_reserve = max(1 * GIB, int(mem_total * 0.15))
+        os_reserve = min(mem_total // 2, max(1 * GIB if mem_total >= 4 * GIB else 64 * MIB, int(mem_total * 0.15)))
         # On Proxmox, leave headroom for VMs/LXCs (cap at 35% RAM or 32 GiB unless explicitly overridden)
         role_cap = min(int(mem_total * 0.35), 32 * GIB)
         sys_free = max(512 * MIB, int(mem_total * 0.06))
     else:
         # Mixed host (bots, Python, SQLite + ZFS)
-        os_reserve = max(1 * GIB, int(mem_total * 0.20))
+        os_reserve = min(mem_total // 2, max(1 * GIB if mem_total >= 4 * GIB else 64 * MIB, int(mem_total * 0.20)))
         role_cap = int(mem_total * 0.55)
         sys_free = max(256 * MIB, int(mem_total * 0.05))
 
-    avail_for_arc = max(128 * MIB, mem_total - os_reserve - other_bytes)
-    host_arc_budget = max(128 * MIB, min(role_cap, avail_for_arc))
+    raw_avail_for_arc = mem_total - os_reserve - max(0, other_bytes)
+    small_ram_floor = max(32 * MIB, min(128 * MIB, mem_total // 4))
+    avail_for_arc = max(small_ram_floor, raw_avail_for_arc)
+    host_arc_budget = max(small_ram_floor, min(role_cap, avail_for_arc, int(mem_total * 0.75)))
 
     # 2) Workload-justified ARC sizing from measured knee (+ corpus scaling + headroom) OR analytical WS model
     hot_ws_mb = float(workload.get("hot_working_set_mb", 512.0))
@@ -1400,15 +1402,18 @@ def build_plan(
     arc_max = host_arc_budget
     binding_constraint = "host_memory_budget" if avail_for_arc <= role_cap else "role_cap"
 
-    # Align to 64 MiB boundaries (never below stock_c_min if host memory allows)
-    arc_max = max(64 * MIB, (arc_max // (64 * MIB)) * (64 * MIB))
+    # Align to 64 MiB boundaries on normal hosts, 32 MiB on tiny-RAM hosts, never exceeding 75% RAM
+    align_step = 64 * MIB if host_arc_budget >= 128 * MIB else 32 * MIB
+    arc_max = max(32 * MIB, min(int(mem_total * 0.75), (arc_max // align_step) * align_step or align_step))
     # Anti-starvation cap on zfs_arc_min: floor tracks the measured knee, but NEVER exceeds
     # 25% of total RAM, 1/3 of non-app available RAM, or arc_max / 2, so ARC floor cannot starve the host.
-    safe_min_ceiling = max(32 * MIB, min(arc_max // 2, avail_for_arc // 3, mem_total // 4))
-    recommended_knee_floor = max(stock_c_min, effective_knee_bytes)
-    raw_min = min(safe_min_ceiling, max(32 * MIB, recommended_knee_floor))
-    arc_min = max(32 * MIB, min(safe_min_ceiling, (raw_min // (32 * MIB)) * (32 * MIB)))
-    sys_free = max(64 * MIB, min(mem_total // 8, (sys_free // (32 * MIB)) * (32 * MIB)))
+    safe_min_ceiling = max(16 * MIB, min(arc_max // 2, avail_for_arc // 3, mem_total // 4))
+    recommended_knee_floor = max(min(stock_c_min, safe_min_ceiling), effective_knee_bytes)
+    raw_min = min(safe_min_ceiling, max(16 * MIB, recommended_knee_floor))
+    min_step = 32 * MIB if safe_min_ceiling >= 32 * MIB else 16 * MIB
+    arc_min = max(min_step, min(safe_min_ceiling, (raw_min // min_step) * min_step or min_step))
+    sys_free_cap = max(16 * MIB, mem_total // 8)
+    sys_free = min(sys_free_cap, max(min(64 * MIB, sys_free_cap), (sys_free // (32 * MIB)) * (32 * MIB)))
 
     # 3) Dedup decision. Schema 3.0 rules (the vendored dedup_rules.json, same procedure as
     # zfs-dedup-advisor) unless an older rules file was supplied explicitly via --shared-dir.
@@ -2300,26 +2305,28 @@ def backing_is_rotational(path: Optional[str]) -> Optional[bool]:
         return None
 
 
-def read_vdev_bytes_read(pool: str) -> Optional[int]:
-    """Bytes read from the pool's leaf vdevs (zpool iostat -Hp -v)."""
-    rc, out, _ = run_cmd(["zpool", "iostat", "-Hp", "-v", pool])
-    if rc != 0:
+def read_vdev_bytes_read(pool: str, kstat_root: Path = OBJSET_KSTAT_ROOT) -> Optional[int]:
+    """Cumulative monotonic bytes read from the pool's vdevs via OpenZFS pool iostats kstat.
+
+    Note: 'zpool iostat -Hp -v' without an interval reports average bytes/sec since pool
+    import rather than cumulative bytes, so subtracting two snapshots can go negative.
+    OpenZFS 2.3+ exposes exact cumulative counters in /proc/spl/kstat/zfs/<pool>/iostats.
+    """
+    iostats_path = kstat_root / pool / "iostats"
+    try:
+        text = iostats_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
     total = 0
     seen = False
-    for line in out.splitlines():
-        parts = line.split("\t") if "\t" in line else line.split()
-        parts = [p.strip() for p in parts if p.strip()]
-        if len(parts) < 3:
-            continue
-        name = parts[0]
-        if name == pool or name in ("mirror", "raidz", "raidz1", "raidz2", "raidz3") or name.startswith(("mirror-", "raidz", "logs", "cache", "spare")):
-            continue
-        try:
-            total += int(parts[5])  # columns: name alloc free read_ops write_ops read_bytes write_bytes
-            seen = True
-        except ValueError:
-            continue
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] in ("arc_read_bytes", "direct_read_bytes"):
+            try:
+                total += int(parts[2])
+                seen = True
+            except ValueError:
+                continue
     return total if seen else None
 
 
@@ -2437,9 +2444,12 @@ def generate_candidate_policies(
     supports_prefetch = bool(zfs_ver.get("supports_prefetch_prop", True))
 
     role = host_role or ("proxmox" if probe.get("is_proxmox") else "mixed")
-    os_reserve = max(1 * GIB, min(2 * GIB, int(total_ram * 0.12)))
+    if total_ram >= 4 * GIB:
+        os_reserve = max(1 * GIB, min(2 * GIB, int(total_ram * 0.12)))
+    else:
+        os_reserve = min(total_ram // 2, max(64 * MIB, int(total_ram * 0.20)))
     if other_workloads_gb is not None:
-        other_bytes = int(other_workloads_gb * GIB)
+        other_bytes = max(0, int(other_workloads_gb * GIB))
     elif role == "dedicated":
         other_bytes = int(total_ram * 0.10)
     elif role == "proxmox":
@@ -2449,10 +2459,11 @@ def generate_candidate_policies(
 
     # Memory promised to VMs/CTs is never available to ARC: reserve at least that much.
     other_bytes = max(other_bytes, int(promised_guest_bytes or 0))
-    avail_for_arc = max(256 * MIB, total_ram - os_reserve - other_bytes)
-    host_budget_arc_max = max(512 * MIB, min(int(total_ram * 0.75), avail_for_arc))
-    anti_starve_min_cap = min(host_budget_arc_max // 2, avail_for_arc // 3, total_ram // 4)
-    safe_arc_min = max(128 * MIB, min(1024 * MIB, anti_starve_min_cap))
+    raw_avail_for_arc = total_ram - os_reserve - other_bytes
+    ram_oversubscribed = raw_avail_for_arc <= 0
+    host_budget_arc_max = max(0, min(int(total_ram * 0.75), raw_avail_for_arc))
+    anti_starve_min_cap = max(16 * MIB, min(host_budget_arc_max // 2, max(0, raw_avail_for_arc) // 3, total_ram // 4)) if host_budget_arc_max >= 32 * MIB else max(16 * MIB, host_budget_arc_max // 2)
+    safe_arc_min = min(1024 * MIB, anti_starve_min_cap)
 
     hot_ds = [ds for ds, info in dataset_roles.items() if info["role"] == "hot"]
     cold_ds = [ds for ds, info in dataset_roles.items() if info["role"] == "cold"]
@@ -2497,7 +2508,12 @@ def generate_candidate_policies(
         })
 
     # Candidate 2: Raise artificial ARC ceiling (e.g. Proxmox 10% RAM cap when WS > 65% of current cap)
-    if cur_c_max < int(0.75 * host_budget_arc_max) and (ws_for_arc_bytes == 0 or ws_for_arc_bytes > int(0.65 * cur_c_max)):
+    if (
+        not ram_oversubscribed
+        and host_budget_arc_max > cur_c_max
+        and cur_c_max < int(0.75 * host_budget_arc_max)
+        and (ws_for_arc_bytes == 0 or ws_for_arc_bytes > int(0.65 * cur_c_max))
+    ):
         candidates.append({
             "name": "raise_arc_ceiling",
             "description": f"Raise ARC ceiling from {fmt_bytes(cur_c_max)} to host-budget {fmt_bytes(host_budget_arc_max)} (anti-starvation arc_min={fmt_bytes(safe_arc_min)})",
@@ -3457,7 +3473,7 @@ def _mount_info(path):
     return best
 
 
-def check_scratch_storage(directory, protected_datasets=()):
+def check_scratch_storage(directory, protected_datasets=(), min_free_bytes: Optional[int] = None):
     directory = Path(directory).absolute()
     if directory.is_symlink():
         raise RuntimeError("Refusing symlinked scratch directory: %s" % directory)
@@ -3467,6 +3483,14 @@ def check_scratch_storage(directory, protected_datasets=()):
     mp, fstype, source = _mount_info(existing)
     if fstype == "zfs":
         raise RuntimeError("Scratch storage %s is on ZFS dataset %s; choose --scratch-dir on a non-ZFS filesystem" % (directory, source))
+    if min_free_bytes is not None and min_free_bytes > 0:
+        stvfs = os.statvfs(existing)
+        avail_bytes = stvfs.f_bavail * stvfs.f_frsize
+        if avail_bytes < min_free_bytes:
+            raise RuntimeError(
+                "Insufficient free space in scratch directory %s: %.2f GiB available, need at least %.2f GiB"
+                % (directory, avail_bytes / GIB, min_free_bytes / GIB)
+            )
     resolved = directory.resolve()
     return resolved
 
@@ -3486,7 +3510,60 @@ def verify_scratch_mount(ds):
 SCRATCH_COPY_REAL = False
 
 
-def create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path, journal_state, max_scratch_gb=12):
+def estimate_scratch_free_bytes(dataset_roles, virtual_bytes: int, tune_props: bool = False) -> int:
+    """Estimate physical space needed by the sparse scratch image, not its virtual capacity."""
+    sizes = []
+    file_count = 0
+    for info in dataset_roles.values():
+        mp = info.get("mountpoint")
+        if not mp:
+            size = max(0, int(info.get("total_bytes", 0) or 0))
+            file_count += max(0, int(info.get("file_count", 0) or 0))
+            sizes.append(size)
+            continue
+        size = 0
+        root = Path(mp)
+        if SCRATCH_COPY_REAL:
+            for src_dir, _dirs, fnames in os.walk(root):
+                for fn in fnames:
+                    try:
+                        st = (Path(src_dir) / fn).lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        size += st.st_size
+                        file_count += 1
+        else:
+            inv = _collect_dataset_files(root)
+
+            def length(fp):
+                try:
+                    st = fp.lstat()
+                    return st.st_size if stat.S_ISREG(st.st_mode) else None
+                except OSError:
+                    return None
+
+            for fp in inv["small"] + inv["large"]:
+                n = length(fp)
+                if n is not None:
+                    size += n
+                    file_count += 1
+            sql = [n for n in (length(fp) for fp in inv["sqlite"]) if n is not None]
+            for n in sql[:2]:
+                # SQLite replay writes at least 100 records of roughly 1700 bytes.
+                size += max(n, 100 * 1700)
+                file_count += 1
+        sizes.append(size)
+    total = sum(sizes)
+    required = 128 * MIB + total + total // 8 + file_count * 4096
+    if tune_props and SCRATCH_COPY_REAL:
+        largest = max(sizes or [0])
+        # One rewritten arm is resident at a time; allow for COW rewrites and metadata.
+        required += 128 * MIB + largest + total // 4
+    return min(required, virtual_bytes + 128 * MIB)
+
+
+def create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path, journal_state, max_scratch_gb=12, tune_props: bool = False):
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", scratch_pool):
         raise RuntimeError("Invalid scratch pool name: %s" % scratch_pool)
     user_pools = {ds.split("/")[0] for ds in dataset_roles}
@@ -3499,7 +3576,7 @@ def create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path
     need_gb = int(sum(sizes.values()) / GIB * 1.6) + 2
     if need_gb > max_scratch_gb:
         raise RuntimeError("Replay needs ~%d GiB scratch, above limit %d GiB" % (need_gb, max_scratch_gb))
-    check_scratch_storage(scratch_dir)
+    check_scratch_storage(scratch_dir, min_free_bytes=estimate_scratch_free_bytes(dataset_roles, need_gb * GIB, tune_props=tune_props))
     scratch_dir = Path(scratch_dir).absolute()
     scratch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     st = os.lstat(scratch_dir)
@@ -3635,7 +3712,7 @@ def run_auto_verify_pipeline(
     in_place_lab: bool = False,
     allow_global_arc_change: bool = False,
     scratch_copy_real: bool = False,
-    tune_props: bool = True,
+    tune_props: bool = False,
     props_throughput_tradeoff_pct: float = 3.0,
     scratch_throttle_mb_s: Optional[float] = None,
 ) -> Dict[str, Any]:
@@ -3647,6 +3724,8 @@ def run_auto_verify_pipeline(
         raise RuntimeError("In-place benchmarking and exporting user pools are disabled; auto uses only a scratch replay pool")
     if not datasets:
         raise ValueError("auto requires at least one dataset")
+    if verify_pairs < 1:
+        raise ValueError("verify_pairs must be >= 1")
     if journal_exists(journal_path) or (journal_path == RECOVERY_JOURNAL and journal_exists(LEGACY_RECOVERY_JOURNAL)):
         with tuner_locks(lock_file):
             recover_or_raise(journal_path)
@@ -3780,7 +3859,7 @@ def run_auto_verify_pipeline(
             throttle_cg = None
             bench_map = {ds: ds for ds in datasets}
             if not in_place_lab:
-                scratch = create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path, journal_state)
+                scratch = create_scratch_replay(dataset_roles, scratch_pool, scratch_dir, journal_path, journal_state, tune_props=tune_props)
                 bench_map = scratch["mapping"]
                 for cand in candidates:
                     cand["dataset_props_user"] = cand["dataset_props"]
@@ -3901,24 +3980,34 @@ def run_auto_verify_pipeline(
                         except ValueError:
                             pass
 
-                verdict = verify_ab_results(
-                    {"rows": rows},
-                    baseline_arm="baseline",
-                    candidate_arm=cand["name"],
-                    max_cold_regression_pct=max_cold_regression_pct,
-                )
-                pressure = assess_arc_pressure(rows, "baseline", cand, scratch_compressed, int(baseline_global["zfs_arc_max"]))
-                if verdict.get("verdict") == "RECOMMEND_APPLY" and not pressure["trusted"]:
-                    verdict = {**verdict, "verdict": "INCONCLUSIVE_NO_ARC_PRESSURE",
-                               "reason": "Benchmark did not demonstrate ARC pressure (%s). " % "; ".join(pressure["reasons"]) + verdict.get("reason", "")}
-                elif verdict.get("verdict") != "RECOMMEND_APPLY" and not pressure["trusted"] and "zfs_arc_max" in cand.get("global_arc_params", {}):
-                    verdict = {**verdict, "verdict": "INCONCLUSIVE_NO_ARC_PRESSURE",
-                               "reason": "No change cannot be trusted: benchmark did not demonstrate ARC pressure (%s). " % "; ".join(pressure["reasons"]) + verdict.get("reason", "")}
-                verdict["arc_pressure"] = pressure
-                if any(r.get("cold_scan_failed") for r in rows):
-                    verdict = {**verdict, "verdict": "INVALID_COLD_SCAN",
-                               "reason": "Cold interference scan read 0 bytes in at least one run; candidate not verified. " + verdict.get("reason", "")}
-                verdict = apply_primary_metric(verdict, aa_result, max_cold_regression_pct=max_cold_regression_pct)
+                try:
+                    verdict = verify_ab_results(
+                        {"rows": rows},
+                        baseline_arm="baseline",
+                        candidate_arm=cand["name"],
+                        max_cold_regression_pct=max_cold_regression_pct,
+                    )
+                except ValueError as exc:
+                    if time.monotonic() < deadline:
+                        raise
+                    verdict = {
+                        "verdict": "TIME_BUDGET_EXHAUSTED",
+                        "reason": "Time budget expired before completing a matched pair (%s)." % exc,
+                        "pairs": 0,
+                    }
+                else:
+                    pressure = assess_arc_pressure(rows, "baseline", cand, scratch_compressed, int(baseline_global["zfs_arc_max"]))
+                    if verdict.get("verdict") == "RECOMMEND_APPLY" and not pressure["trusted"]:
+                        verdict = {**verdict, "verdict": "INCONCLUSIVE_NO_ARC_PRESSURE",
+                                   "reason": "Benchmark did not demonstrate ARC pressure (%s). " % "; ".join(pressure["reasons"]) + verdict.get("reason", "")}
+                    elif verdict.get("verdict") != "RECOMMEND_APPLY" and not pressure["trusted"] and "zfs_arc_max" in cand.get("global_arc_params", {}):
+                        verdict = {**verdict, "verdict": "INCONCLUSIVE_NO_ARC_PRESSURE",
+                                   "reason": "No change cannot be trusted: benchmark did not demonstrate ARC pressure (%s). " % "; ".join(pressure["reasons"]) + verdict.get("reason", "")}
+                    verdict["arc_pressure"] = pressure
+                    if any(r.get("cold_scan_failed") for r in rows):
+                        verdict = {**verdict, "verdict": "INVALID_COLD_SCAN",
+                                   "reason": "Cold interference scan read 0 bytes in at least one run; candidate not verified. " + verdict.get("reason", "")}
+                    verdict = apply_primary_metric(verdict, aa_result, max_cold_regression_pct=max_cold_regression_pct)
                 candidate_results.append({
                     "candidate": cand,
                     "verify": verdict,
@@ -4176,6 +4265,34 @@ def _mixed_rw_workload(inv, root: Path, seed: int, passes: int = 4) -> Dict[str,
             "write_p95_us": round(percentile(lat, 95), 1) if lat else None}
 
 
+def _ensure_props_arm_space(scratch, info) -> bool:
+    """Reclaim freed scratch blocks when backing space is low; refuse an arm that cannot fit."""
+    img = scratch.get("img")
+    if not img:
+        return True
+    backing = Path(img).parent
+    if not backing.exists():
+        return True
+
+    def free_bytes():
+        st = os.statvfs(backing)
+        return st.f_bavail * st.f_frsize
+
+    size = max(0, int(info.get("total_bytes", 0) or 0))
+    # The arm copies the dataset, then rewrites up to 200 small files per pass.
+    # Mixed workload writes a temporary file before replacing the original.
+    rewrite_bound = min(size, 200 * 256 * 1024) * 2
+    required = 64 * MIB + size + size // 8 + rewrite_bound
+    if free_bytes() >= required:
+        return True
+    _require_scratch(scratch)
+    try:
+        run_cmd(["zpool", "trim", "-w", scratch["pool"]], check=False, timeout=60)
+    except subprocess.TimeoutExpired:
+        run_cmd(["zpool", "trim", "-c", scratch["pool"]], check=False, timeout=15)
+    return free_bytes() >= required
+
+
 def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_props, shared_dir, deadline, aa_result, pairs=4,
                             throughput_tradeoff_pct=3.0, arc_for_measurement=None, read_passes=24):
     """Measure recordsize/compression candidates with one arm resident at a time.
@@ -4236,7 +4353,10 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
             errors = []
             done_pairs = 0
             sequences = []
+            low_disk = False
             for pi in range(1, pairs + 1):
+                if low_disk:
+                    break
                 if time.monotonic() >= deadline:
                     break
                 rot = (pi - 1) % len(names)
@@ -4252,6 +4372,10 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
                     ds = "%s/ksprops_arm" % pool
                     run_cmd(["zfs", "destroy", "-r", ds], check=False)
                     _wait_pool_idle(pool)
+                    if not _ensure_props_arm_space(scratch, dataset_roles.get(user_ds) or {}):
+                        errors.append("insufficient backing free space during pair %d" % pi)
+                        low_disk = True
+                        break
                     cmd = ["zfs", "create", "-o", "mountpoint=/%s" % ds, "-o", "atime=off"]
                     for k, v in props_of[name].items():
                         cmd += ["-o", "%s=%s" % (k, v)]
@@ -4275,7 +4399,8 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
                     finally:
                         run_cmd(["zfs", "destroy", "-r", ds], check=False)
                         _wait_pool_idle(pool)
-                done_pairs += 1
+                if not low_disk:
+                    done_pairs += 1
             b = res["baseline"]
 
             def paired(m, key):
@@ -4332,8 +4457,8 @@ def measure_props_candidates(scratch, bench_map, dataset_roles, baseline_ds_prop
                                         "order_sequences": sequences, "pairs_done": done_pairs,
                                         "aa_control": aa_info, "candidates": results,
                                         "pareto_front": [r["props"] for r in pareto],
-                                        "accepted_front": [r["props"] for r in accepted_front], "choice": choice["props"] if choice else None,
-                                        "errors": errors, "verdict": verdict}
+                                        "accepted_front": [r["props"] for r in accepted_front], "choice": choice["props"] if choice and not low_disk else None,
+                                        "errors": errors, "verdict": "INSUFFICIENT_DISK_SPACE" if low_disk else verdict}
             out["measured"] = True
     finally:
         HOT_FIXED_PASSES = saved_passes
@@ -4579,16 +4704,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 json.dump(tmp_wl, _wf)
             _tmp_wl_path = Path(_wname)
             wl_json = _tmp_wl_path
-        plan = build_plan(
-            probe=probe,
-            bench=bench,
-            workload_json=wl_json,
-            shared_dir=Path(args.shared_dir) if args.shared_dir else None,
-            host_role=args.host_role,
-            other_workloads_gb=args.other_workloads_gb,
-            headroom_factor=args.headroom_factor,
-            target_dataset=args.target_dataset,
-        )
+        try:
+            plan = build_plan(
+                probe=probe,
+                bench=bench,
+                workload_json=wl_json,
+                shared_dir=Path(args.shared_dir) if args.shared_dir else None,
+                host_role=args.host_role,
+                other_workloads_gb=args.other_workloads_gb,
+                headroom_factor=args.headroom_factor,
+                target_dataset=args.target_dataset,
+            )
+        finally:
+            if _tmp_wl_path is not None:
+                try:
+                    _tmp_wl_path.unlink()
+                except OSError:
+                    pass
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
@@ -4668,7 +4800,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 in_place_lab=args.in_place_lab,
                 allow_global_arc_change=args.allow_global_arc_change,
                 scratch_copy_real=args.scratch_copy_real,
-                tune_props=not args.no_tune_props,
+                tune_props=bool(args.tune_props) and not bool(args.no_tune_props),
                 props_throughput_tradeoff_pct=args.props_throughput_tradeoff_pct,
                 scratch_throttle_mb_s=args.scratch_throttle_mb_s,
             )

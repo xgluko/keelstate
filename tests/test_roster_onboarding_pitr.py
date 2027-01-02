@@ -276,5 +276,177 @@ class Onboarding(unittest.TestCase):
         self.assertIn(("ctl", "promote"), self.events)
 
 
+    @contextlib.contextmanager
+    def epoch_controller(self):
+        """Controller fake whose unmount releases the mount and whose promote is an epoch CAS."""
+        self.authority = {"owner": None, "epoch": 0, "mounted": False}
+        self.promotes = []
+        self.before_promote = None
+        orig = self.fake
+
+        def fake(cmd, **kw):
+            if cmd[0] != "ctl":
+                return orig(cmd, **kw)
+            action = cmd[1]
+            self.events.append(("ctl", action))
+            a = self.authority
+            rc, data = 0, {"ok": True}
+            if action == "status":
+                if a["owner"] is None:
+                    rc, data = 10, dict(EMPTY)
+                else:
+                    data = dict(r2_ok=True, r2_owner=a["owner"], r2_epoch=a["epoch"], local_epoch=a["epoch"],
+                                mounted=a["mounted"], mount_state="mounted" if a["mounted"] else "unmounted")
+            elif action == "unmount":
+                a["mounted"] = False
+            elif action == "promote":
+                expected = int(cmd[cmd.index("--expect-epoch") + 1]) if "--expect-epoch" in cmd else None
+                self.promotes.append(expected)
+                if self.before_promote is not None:
+                    hook, self.before_promote = self.before_promote, None
+                    hook()
+                if expected is not None and expected != a["epoch"]:
+                    rc, data = 4, {"ok": False, "reason": "epoch_promote_failed"}
+                else:
+                    a.update(owner="primary", epoch=a["epoch"] + 1, mounted=True)
+                    data = {"ok": True, "epoch": a["epoch"]}
+            else:
+                self.fail(f"unexpected action {action}")
+            return subprocess.CompletedProcess(cmd, rc, json.dumps(data), "untrusted stderr")
+
+        with patch.object(subprocess, "run", side_effect=fake):
+            yield
+
+    def takeover(self):
+        self.authority.update(owner="other", epoch=self.authority["epoch"] + 1, mounted=False)
+
+    def test_retry_remounts_with_recorded_epoch(self):
+        with self.epoch_controller():
+            self.wait.return_value = 1
+            self.call("--apply", "--seed-new", rc=1)
+            path = Path(str(self.mf) + ".pending.json")
+            ds = read(path)["initialized"][0]
+            self.assertEqual(read(path)["fences"][ds], {"owner": "primary", "epoch": 1})
+            for previous in (1, 2):
+                self.authority["mounted"] = False
+                self.call("--apply", rc=1)
+                self.assertEqual(self.promotes[-1], previous)
+                self.assertEqual(read(path)["fences"][ds], {"owner": "primary", "epoch": previous + 1})
+            self.authority["mounted"] = False
+            self.wait.return_value = 0
+            self.call("--apply")
+            self.assertEqual(self.promotes, [0, 1, 2, 3])
+            self.assertEqual(self.authority, {"owner": "primary", "epoch": 4, "mounted": False})
+            self.assertEqual(len(read(self.mf)["datasets"]), 1)
+            self.assertFalse(path.exists())
+
+    def assert_retry_refused(self, mutate, expected_promotes):
+        with self.epoch_controller():
+            self.wait.return_value = 1
+            self.call("--apply", "--seed-new", rc=1)
+            self.wait.return_value = 0
+            self.authority["mounted"] = False
+            journal = Path(str(self.mf) + ".pending.json")
+            mutate(journal)
+            self.call("--apply", rc=1)
+            self.assertEqual(self.promotes, expected_promotes)
+            self.assertEqual(read(self.mf)["datasets"], [])
+            self.assertTrue(journal.exists())
+
+    def test_retry_refuses_dataset_taken_over_before_retry(self):
+        self.assert_retry_refused(lambda j: self.takeover(), [0])
+        self.assertEqual(self.authority, {"owner": "other", "epoch": 2, "mounted": False})
+
+    def test_retry_refuses_takeover_between_status_and_remount(self):
+        self.assert_retry_refused(lambda j: setattr(self, "before_promote", self.takeover), [0, 1])
+        self.assertEqual(self.authority, {"owner": "other", "epoch": 2, "mounted": False})
+
+    def test_retry_refuses_changed_epoch_of_same_owner(self):
+        def bump(_):
+            self.authority["epoch"] += 1
+        self.assert_retry_refused(bump, [0])
+        self.assertEqual(self.authority["epoch"], 2)
+
+    def test_retry_refuses_changed_epoch_even_when_mounted(self):
+        def change(_):
+            self.authority.update(epoch=3, mounted=True)
+        self.assert_retry_refused(change, [0])
+
+    def test_retry_refuses_journal_without_recorded_epoch(self):
+        def drop(j):
+            data = read(j)
+            data.pop("fences")
+            j.write_text(json.dumps(data))
+        self.assert_retry_refused(drop, [0])
+
+    def test_retry_refuses_changed_local_host(self):
+        self.assert_retry_refused(lambda j: os.environ.__setitem__("GRAIL_HOST_ID", "other"), [0])
+
+    def test_retry_recovers_remount_interrupted_before_journal_update(self):
+        with self.epoch_controller():
+            self.wait.return_value = 1
+            self.call("--apply", "--seed-new", rc=1)
+            self.wait.return_value = 0
+            self.authority["mounted"] = False
+            journal = Path(str(self.mf) + ".pending.json")
+            original = roster.save
+
+            def crash(path, obj, backups=None):
+                if path == journal and any(f.get("epoch") == 2 for f in obj.get("fences", {}).values()):
+                    raise RuntimeError("crash before saving remount")
+                return original(path, obj, backups)
+            with patch.object(roster, "save", side_effect=crash):
+                self.call("--apply", rc=1)
+            ds = read(journal)["initialized"][0]
+            self.assertEqual(read(journal)["fences"][ds], {"owner": "primary", "epoch": 1, "remounting": True})
+            self.call("--apply")
+            self.assertEqual(self.promotes, [0, 1])
+            self.assertEqual(len(read(self.mf)["datasets"]), 1)
+
+    def test_zfs_retry_remounts_with_recorded_epoch_and_refuses_takeover(self):
+        zfs = {"exists": False, "owner": None, "epoch": 0, "mounted": False}
+        promotes = []
+        takeover = [False]
+
+        def fake(cmd, **kw):
+            self.assertEqual(cmd[0], "ctl")
+            action = cmd[1]
+            rc, data = 0, {"ok": True}
+            if action == "status":
+                data = {"ok": True, "backend": "zfs", "exists": zfs["exists"]}
+                data["owner_record"] = ({"owner": zfs["owner"], "epoch": zfs["epoch"]} if zfs["owner"] else None)
+                if zfs["exists"]:
+                    data.update(mounted=zfs["mounted"], zfs_properties={"org.keelstate:epoch": str(zfs["epoch"])})
+            elif action == "unmount":
+                zfs["mounted"] = False
+            elif action == "promote":
+                expected = int(cmd[cmd.index("--expect-epoch") + 1])
+                promotes.append(expected)
+                if takeover[0] and expected:
+                    zfs.update(owner="other", epoch=zfs["epoch"] + 1, mounted=False)
+                if expected != zfs["epoch"]:
+                    rc, data = 4, {"ok": False}
+                else:
+                    zfs.update(exists=True, owner="primary", epoch=zfs["epoch"] + 1, mounted=True)
+                    data = {"ok": True, "epoch": zfs["epoch"]}
+            return subprocess.CompletedProcess(cmd, rc, json.dumps(data), "untrusted stderr")
+
+        with patch.object(subprocess, "run", side_effect=fake):
+            self.wait.return_value = 1
+            self.call("--apply", "--seed-new", rc=1)
+            zfs["mounted"] = False
+            self.call("--apply", rc=1)  # remount succeeds, seed fails again
+            self.assertEqual(promotes, [0, 1])
+            path = Path(str(self.mf) + ".pending.json")
+            ds = read(path)["initialized"][0]
+            self.assertEqual(read(path)["fences"][ds], {"owner": "primary", "epoch": 2})
+            zfs["mounted"] = False
+            takeover[0] = True
+            self.wait.return_value = 0
+            self.call("--apply", rc=1)
+            self.assertEqual(promotes, [0, 1, 2])
+            self.assertEqual((zfs["owner"], zfs["epoch"]), ("other", 3))
+            self.assertEqual(read(self.mf)["datasets"], [])
+
 if __name__ == "__main__":
     unittest.main()
