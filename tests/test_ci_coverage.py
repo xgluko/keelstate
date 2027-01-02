@@ -93,6 +93,8 @@ def workflow_scripts(workflow):
                 line = step[i]
                 n = indent(line)
                 top = n == 8 or (i == 0 and n == 6)
+                if i == 0:
+                    n = re.match(r" *- +", line).end()
                 kv = yaml_key(line) if top or i == 0 else None
                 if kv:
                     key, value = kv
@@ -105,7 +107,8 @@ def workflow_scripts(workflow):
                             while i < len(step) and indent(step[i]) > n:
                                 body.append(step[i].strip())
                                 i += 1
-                            scripts.append("\n".join(body))
+                            # Folded scalars join plain lines into a single shell command.
+                            scripts.append((" " if value.startswith(">") else "\n").join(body))
                             continue
                         scripts.append(unquote(strip_yaml_comment(value)))
                 i += 1
@@ -237,6 +240,20 @@ class CICoverageTests(unittest.TestCase):
                 self.assertEqual(executed_tests(wf(command), root), set())
         named = wf("true").replace("- name: Tests", "- name: python3 tests/test_a.py")
         self.assertEqual(executed_tests(named, root), set())
+
+    def test_folded_block_is_one_command(self):
+        root = self.fixture("tests/test_a.py", "tests/test_b.py")
+        folded = wf("python3 tests/test_a.py", "python3 tests/test_b.py").replace("run: |", "run: >")
+        self.assertEqual(executed_tests(folded, root), {"tests/test_a.py"})
+        literal = wf("python3 tests/test_a.py", "python3 tests/test_b.py")
+        self.assertEqual(executed_tests(literal, root), {"tests/test_a.py", "tests/test_b.py"})
+
+    def test_disabled_step_starting_with_run_block(self):
+        root = self.fixture("tests/test_a.py")
+        lines = ["jobs:", "  checks:", "    steps:", "      - run: |", "          python3 tests/test_a.py"]
+        self.assertEqual(executed_tests("\n".join(lines), root), {"tests/test_a.py"})
+        disabled_step = lines + ["        if: false"]
+        self.assertEqual(executed_tests("\n".join(disabled_step), root), set())
 
     def test_disabled_steps_and_jobs_do_not_count(self):
         root = self.fixture("tests/test_a.py")
