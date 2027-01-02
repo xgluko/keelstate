@@ -367,6 +367,9 @@ def load_config(
         "state_dir": os.path.abspath(state_dir),
         "runtime_dir": os.path.abspath(runtime_dir),
         "zerofs_bin": zerofs_bin,
+        # Opt-in ks_backend binding guard: keep the raw config value so bin/bot-ws can apply
+        # GRAIL_KS_BACKEND_GUARD precedence and the same truthiness rules as grailctl.
+        "ks_backend_guard": cfg.get("ks_backend_guard"),
     }
 
 
