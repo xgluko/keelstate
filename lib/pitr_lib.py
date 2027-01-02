@@ -484,6 +484,40 @@ def fsync_tree(root: str) -> None:
         _fsync_dir(dirpath)
 
 
+def _syncfs_reports_errors() -> bool:
+    """Linux 5.8+ reports writeback errors from syncfs(); older kernels only report EBADF."""
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return False
+    try:
+        parts = os.uname().release.split(".")
+        version = (int(parts[0]), int("".join(ch for ch in parts[1] if ch.isdigit()) or 0))
+    except (AttributeError, IndexError, ValueError):
+        return False
+    return version >= (5, 8)
+
+
+def _syncfs_tree(path: str) -> None:
+    """Flush every dirty file of the filesystem holding path (same guarantee as fsync on each file)."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        if libc.syncfs(fd) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), path)
+    finally:
+        os.close(fd)
+
+
+def _fsync_restored_files(stage_dir: str, manifest: Dict[str, Any]) -> None:
+    for fe in manifest["files"]:
+        fd = os.open(os.path.join(stage_dir, os.path.normpath(fe["path"])), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 PARALLEL_RESTORE_MIN_FILES = 32
 
 
@@ -793,6 +827,7 @@ class _ChunkReader:
         self.next_ref: Any = None
         self.ahead: Any = None
         self.pack_cache: Dict[str, bytes] = {}
+        self.staged: Any = None
 
     def enable_parallel(self, manifest: Dict[str, Any], pack_cache: Dict[str, bytes]) -> None:
         try:
@@ -849,7 +884,7 @@ class _ChunkReader:
             self.next_ref = None
             self.refs = None
 
-    def _fill(self) -> None:
+    def _collect_window(self) -> Optional[Tuple[List[Tuple[str, int, str]], Dict[Tuple[str, int, str], None]]]:
         window: List[Tuple[str, int, str]] = []
         tasks: Dict[Tuple[str, int, str], None] = {}
         budget = 0
@@ -866,11 +901,12 @@ class _ChunkReader:
             if k not in self.cache:
                 tasks[k] = None
             self._advance()
-
         if not window:
-            self.close()
-            return
+            return None
+        return window, tasks
 
+    def _submit_window(self, tasks: Dict[Tuple[str, int, str], None]) -> Tuple[Dict[Tuple[str, int, str], Any], List[Any]]:
+        """Start decoding unique uncached chunks; returns (inline results, futures)."""
         decoded: Dict[Tuple[str, int, str], Any] = {}
 
         def decode_batch(batch):
@@ -884,34 +920,62 @@ class _ChunkReader:
             return out
 
         items = list(tasks)
-        futures = []
-        submitted = 0
+        futures: List[Any] = []
         if len(items) > 1 and self.pool is not None:
             size = max(1, (len(items) + self.workers * 2 - 1) // (self.workers * 2))
             try:
                 for i in range(0, len(items), size):
                     batch = items[i:i + size]
                     futures.append(self.pool.submit(decode_batch, batch))
-                    submitted += len(batch)
             except RuntimeError:
                 for f in futures:
                     decoded.update(f.result())
                 futures = []
                 self.pool.shutdown(wait=True)
                 self.pool = None
+        return decoded, futures
+
+    def _stage_next(self) -> None:
+        """Decode the following window while the consumer uses the current one."""
+        if self.pool is None or self.refs is None or self.staged is not None:
+            return
+        collected = self._collect_window()
+        if collected is None:
+            return
+        window, tasks = collected
+        decoded, futures = self._submit_window(tasks)
+        self.staged = (window, decoded, futures)
+
+    def _fill(self) -> None:
+        if self.staged is not None:
+            window, decoded, futures = self.staged
+            self.staged = None
+        else:
+            collected = self._collect_window()
+            if collected is None:
+                self.close()
+                return
+            window, tasks = collected
+            decoded, futures = self._submit_window(tasks)
         for f in futures:
             decoded.update(f.result())
         # Remaining unique chunks are decoded on demand by the consuming path,
         # preserving error ordering after a thread startup failure.
         for k in window:
             if k in decoded:
-                self.ahead.append((k, True, decoded[k]))
+                value = decoded[k]
+                self.ahead.append((k, True, value))
+                if not isinstance(value, Exception):
+                    # Remember early so the next window does not decode a repeat.
+                    self._remember(k, value)
             else:
                 self.ahead.append((k, False, None))
         if self.pool is None:
             # Keep current window, then use serial decoding.
             self.refs = None
             self.next_ref = None
+        else:
+            self._stage_next()
 
     def _remember(self, k: Tuple[str, int, str], raw: bytes) -> bytes:
         if self.size + len(raw) <= DECODED_CHUNK_CACHE_BYTES and len(self.cache) < 4096:
@@ -952,6 +1016,7 @@ class _ChunkReader:
         if self.ahead is not None:
             self.ahead.clear()
         self.ahead = None
+        self.staged = None
 
 
 def build_kpack(
@@ -2562,13 +2627,18 @@ class PitrStore:
             chunk_reader.enable_parallel(manifest, pack_cache)
             # Keep sequential synchronization on FUSE, where concurrent fsync
             # measurements were inconsistent across different restore sizes.
+            syncfs_deferred = False
             if (not verify_only and os.name == "posix"
                     and len(manifest["files"]) >= PARALLEL_RESTORE_MIN_FILES
                     and not _source_is_fuse(stage_dir)):
-                try:
-                    syncer = _RestoreSyncer()
-                except RuntimeError:
-                    syncer = None
+                # One syncfs() flushes the whole staging filesystem and, since Linux 5.8,
+                # reports writeback errors, so it replaces the per-file fsync calls.
+                syncfs_deferred = _syncfs_reports_errors()
+                if not syncfs_deferred:
+                    try:
+                        syncer = _RestoreSyncer()
+                    except RuntimeError:
+                        syncer = None
             created_dirs: Set[str] = set()
             for fe in manifest["files"]:
                 rel = fe["path"]
@@ -2633,7 +2703,7 @@ class PitrStore:
                             raise VerificationError(f"SQLite integrity_check failed on restored {rel}: {msg}")
                         sqlite_verified.append({"path": rel, "integrity_check": msg})
 
-                    if not verify_only:
+                    if not verify_only and not syncfs_deferred:
                         out_f.flush()
                         if syncer is not None:
                             syncer.add(out_f.fileno())
@@ -2669,6 +2739,18 @@ class PitrStore:
                 # Every restored file must be durable before the tree is published.
                 syncer.finish()
                 syncer.close()
+            if syncfs_deferred:
+                # Every restored file must be durable before the tree is published.
+                try:
+                    _syncfs_tree(stage_dir)
+                except AttributeError:
+                    # libc without syncfs(): fall back to fsync of every restored file.
+                    _fsync_restored_files(stage_dir, manifest)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOSYS, errno.EPERM, errno.EINVAL):
+                        raise
+                    # syncfs unavailable: fall back to fsync of every restored file.
+                    _fsync_restored_files(stage_dir, manifest)
 
             dest = os.path.abspath(target_dir if promote else to_dir)  # type: ignore[arg-type]
             if not promote:

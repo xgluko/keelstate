@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Restore/verify follow-ups: syncfs-based staging sync and pipelined chunk decoding."""
+import errno
+import hashlib
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(ROOT / "experiments"))
+import _proc  # noqa: E402
+_proc.install()
+import pitr_lib as p  # noqa: E402
+from test_pitr_performance import RecordingS3  # noqa: E402
+
+
+class RestoreFollowupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pitr-restore-014-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.src = self.root / "src"
+        self.src.mkdir()
+        self.mock = RecordingS3()
+        self.store = p.PitrStore(
+            s3=p.MeteredS3(self.mock), base_prefix="test", dataset="ds",
+            master_key="unit-test-master-key", host_id="host-a",
+        )
+
+    def small_files(self, count=80):
+        for i in range(count):
+            d = self.src / f"d{i % 4}" / "nested"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"f{i:03d}").write_bytes(b"" if i == 0 else f"content {i}".encode() * (1 + i % 5))
+        os.chmod(self.src / "d1" / "nested" / "f001", 0o600)
+        os.utime(self.src / "d2" / "nested" / "f002", ns=(1_600_000_000_000_000_000,) * 2)
+
+    def multi_window_files(self):
+        # More than two decode windows (64 chunks each) with repeats across windows.
+        blocks = [hashlib.sha256(f"b{i}".encode()).digest() * 2048 for i in range(150)]
+        (self.src / "a.bin").write_bytes(b"".join(blocks[:75]))
+        (self.src / "b.bin").write_bytes(b"".join(blocks[75:] + blocks[:20]))
+        (self.src / "c.bin").write_bytes(b"".join(reversed(blocks[30:120])))
+        for i in range(40):
+            (self.src / f"s{i:02d}").write_bytes(f"small {i}".encode())
+
+    def assert_same_tree(self, dest):
+        for f in self.src.rglob("*"):
+            other = dest / f.relative_to(self.src)
+            if f.is_file():
+                self.assertEqual(other.read_bytes(), f.read_bytes(), str(f))
+                self.assertEqual(stat.S_IMODE(other.stat().st_mode), stat.S_IMODE(f.stat().st_mode), str(f))
+                self.assertEqual(other.stat().st_mtime_ns, f.stat().st_mtime_ns, str(f))
+            else:
+                self.assertTrue(other.is_dir(), str(f))
+
+    def leftovers(self):
+        return [x.name for x in self.root.iterdir() if x.name.startswith(".keelstate-partial-")]
+
+    def no_workers(self):
+        self.assertFalse([t for t in threading.enumerate()
+                          if t.name.startswith(("keelstate-sync", "keelstate-decode"))])
+
+    def test_syncfs_restore_matches_per_file_fsync_restore(self):
+        self.small_files()
+        self.store.snapshot(str(self.src))
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True):
+            self.store.restore("latest", to_dir=str(self.root / "syncfs"))
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=False):
+            self.store.restore("latest", to_dir=str(self.root / "fsync"))
+        self.assert_same_tree(self.root / "syncfs")
+        self.assert_same_tree(self.root / "fsync")
+        self.assertFalse(self.leftovers())
+        self.no_workers()
+
+    def test_syncfs_runs_once_before_publication(self):
+        self.small_files()
+        self.store.snapshot(str(self.src))
+        dest = self.root / "out"
+        events = []
+        real_syncfs, real_rename = p._syncfs_tree, os.rename
+
+        def syncfs(path):
+            events.append("syncfs")
+            return real_syncfs(path)
+
+        def rename(a, b):
+            if Path(b) == dest:
+                events.append("rename")
+            return real_rename(a, b)
+
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
+                mock.patch.object(p, "_syncfs_tree", side_effect=syncfs), \
+                mock.patch.object(p.os, "rename", side_effect=rename):
+            self.store.restore("latest", to_dir=str(dest))
+        self.assertEqual(events, ["syncfs", "rename"])
+
+    def test_syncfs_unavailable_falls_back_to_fsync_of_every_file(self):
+        self.small_files()
+        self.store.snapshot(str(self.src))
+        for err in (errno.ENOSYS, errno.EPERM):
+            dest = self.root / f"out-{err}"
+            synced = set()
+            real_fsync, real_rename = os.fsync, os.rename
+
+            def unavailable(path, err=err):
+                raise OSError(err, "syncfs unavailable")
+
+            def tracking(fd):
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode):
+                    synced.add((st.st_dev, st.st_ino))
+                return real_fsync(fd)
+
+            def rename(a, b):
+                if Path(b) == dest:
+                    for f in Path(a).rglob("*"):
+                        if f.is_file():
+                            st = f.stat()
+                            self.assertIn((st.st_dev, st.st_ino), synced, str(f))
+                return real_rename(a, b)
+
+            with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
+                    mock.patch.object(p, "_syncfs_tree", side_effect=unavailable), \
+                    mock.patch.object(p.os, "fsync", side_effect=tracking), \
+                    mock.patch.object(p.os, "rename", side_effect=rename):
+                self.store.restore("latest", to_dir=str(dest))
+            self.assert_same_tree(dest)
+        self.assertFalse(self.leftovers())
+
+    def test_syncfs_writeback_error_does_not_publish(self):
+        self.small_files()
+        self.store.snapshot(str(self.src))
+        dest = self.root / "out"
+
+        def fail(path):
+            raise OSError(errno.EIO, "injected writeback failure")
+
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
+                mock.patch.object(p, "_syncfs_tree", side_effect=fail):
+            with self.assertRaises(OSError):
+                self.store.restore("latest", to_dir=str(dest))
+        self.assertFalse(dest.exists())
+        self.assertFalse(self.leftovers())
+
+    def test_verify_only_never_syncs(self):
+        self.small_files()
+        self.store.snapshot(str(self.src))
+        with mock.patch.object(p, "_syncfs_tree", side_effect=AssertionError("verify-only synced")):
+            self.assertTrue(self.store.restore("latest", verify_only=True)["verified"])
+
+    def test_kernel_gate_requires_linux_5_8(self):
+        cases = {"5.7.19": False, "5.8.0": True, "6.12.115+": True, "4.19.0-1": False}
+        for release, expected in cases.items():
+            uname = os.uname_result(("Linux", "h", release, "v", "x86_64"))
+            with mock.patch.object(p.os, "uname", return_value=uname), \
+                    mock.patch.object(p.sys, "platform", "linux"):
+                self.assertEqual(p._syncfs_reports_errors(), expected, release)
+
+    def test_pipelined_decode_matches_serial_and_spans_windows(self):
+        self.multi_window_files()
+        self.store.snapshot(str(self.src))
+        readers = []
+        original = p._ChunkReader._stage_next
+
+        def spy(reader):
+            original(reader)
+            readers.append(reader.staged is not None)
+
+        with mock.patch.object(p._ChunkReader, "_stage_next", spy):
+            self.store.restore("latest", to_dir=str(self.root / "parallel"))
+            self.assertTrue(self.store.restore("latest", verify_only=True)["verified"])
+        self.assertIn(True, readers, "decode windows were not pipelined")
+        self.assert_same_tree(self.root / "parallel")
+        with mock.patch.object(p._ChunkReader, "enable_parallel", lambda self, m, c: None):
+            self.store.restore("latest", to_dir=str(self.root / "serial"))
+        self.assert_same_tree(self.root / "serial")
+        self.no_workers()
+
+    def test_pipelined_decode_reports_corruption_in_later_window(self):
+        self.multi_window_files()
+        result = self.store.snapshot(str(self.src))
+        m = self.store.fetch_manifest(result["uberblock"])
+        chunks = [c for fe in m["files"] for c in fe["chunks"]]
+        self.assertGreater(len(chunks), 130)
+        chunk = chunks[100]
+        key = m["referenced_packs"][chunk[1]]
+        data = bytearray(self.mock.objects[key]["data"])
+        data[chunk[2] + p.CHUNK_HDR_SIZE + p.NONCE_SIZE] ^= 1
+        self.mock.objects[key]["data"] = bytes(data)
+        for action in (
+            lambda: self.store.restore("latest", to_dir=str(self.root / "bad")),
+            lambda: self.store.restore("latest", verify_only=True),
+        ):
+            with self.assertRaises(p.VerificationError):
+                action()
+        self.assertFalse((self.root / "bad").exists())
+        self.assertFalse(self.leftovers())
+        self.no_workers()
+
+
+if __name__ == "__main__":
+    unittest.main()
