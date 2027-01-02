@@ -23,6 +23,7 @@ import r2_usage
 import s3_epoch
 
 MIN_GRACE = 600.0
+VERIFIED_SUFFIX = ".verified"
 DEFAULT_GRACE = 3600.0
 SEGMENT_RE = re.compile(r"([0-9a-f]{2})/([0-9a-f]{16})/([0-9a-f]{16})")
 MANIFEST_RE = re.compile(r"([0-9]{20})\.manifest")
@@ -490,23 +491,33 @@ class Sweeper:
         return (self.quarantine_root + key[len(self.root + "segments/"):] + "/"
                 + secrets.token_hex(8))
 
+
+
     def _quarantine(self, key, meta):
         """Copy the candidate before DELETE and verify the copy byte for byte."""
         qkey = self._quarantine_key(key)
         created = self.store.copy(key, qkey, meta["etag"], dst_absent=True)
         require(created, f"quarantine copy {qkey} already exists; retry the command",
                 "concurrent_change", 4)
-        copied = self.store.list(qkey).get(qkey)
-        verified = (copied is not None and copied["size"] == meta["size"]
-                    and self.store.same_content(key, qkey, meta["size"]))
+        try:
+            copied = self.store.list(qkey).get(qkey)
+            verified = (copied is not None and copied["size"] == meta["size"]
+                        and self.store.same_content(key, qkey, meta["size"]))
+        except BaseException:
+            self._drop_unverified(qkey)
+            raise
         if not verified:
-            # Do not leave an unverified copy that later recovery could restore.
-            try:
-                self.store.delete(qkey)
-            except Exception:
-                pass
+            self._drop_unverified(qkey)
             raise SweepError(f"quarantine copy of {key} could not be verified")
+        # Only a verified copy gets a marker; recovery ignores copies without it.
+        self.store.copy(qkey, qkey + VERIFIED_SUFFIX, copied["etag"], dst_absent=True)
         return qkey
+
+    def _drop_unverified(self, qkey):
+        try:
+            self.store.delete(qkey)
+        except Exception:
+            pass  # Without a marker the copy is never used for recovery.
 
     def _restore(self, key, qkey, meta):
         """Put a quarantined segment back unless the key exists again."""
@@ -515,22 +526,40 @@ class Sweeper:
             return "present"
         created = self.store.copy(qkey, key, self.store.list(qkey)[qkey]["etag"], dst_absent=True)
         back = self.store.list(key).get(key)
-        require(back is not None and back["size"] == meta["size"]
-                and self.store.same_content(qkey, key, meta["size"]),
-                f"restore of {key} from {qkey} could not be verified")
+        good = (back is not None and back["size"] == meta["size"]
+                and self.store.same_content(qkey, key, meta["size"]))
+        if not good and created and back is not None:
+            # Remove the bad object this restore created, so a later run retries.
+            self.store.delete(key)
+        require(good, f"restore of {key} from {qkey} could not be verified")
         return "restored" if created else "present"
 
     def _recover_quarantine(self, snap, refs, report, grace):
         """Restore quarantined segments that became referenced; expire old copies."""
         seg_prefix = self.root + "segments/"
         groups = {}
-        for qkey, qmeta in sorted(self.store.list(self.quarantine_root).items()):
+        listed = self.store.list(self.quarantine_root)
+        markers = {k for k in listed if k.endswith(VERIFIED_SUFFIX)}
+        for qkey, qmeta in sorted(listed.items()):
+            if qkey in markers:
+                continue
             rel = qkey[len(self.quarantine_root):]
             suffix, _, gen = rel.rpartition("/")
             sid = parse_segment(suffix)
             require(sid is not None and re.fullmatch(r"[0-9a-f]{16}", gen),
                     f"unrecognized object in quarantine: {qkey}")
+            if qkey + VERIFIED_SUFFIX not in markers:
+                # Never verified (interrupted or failed verification): not a recovery source.
+                if self.clock() - qmeta["mtime"] >= grace:
+                    self.store.delete(qkey)
+                    report["quarantine_expired"].append(qkey)
+                else:
+                    self._note_quarantined(report, qkey)
+                continue
             groups.setdefault(suffix, []).append((qkey, qmeta))
+        for marker in sorted(markers):
+            if marker[:-len(VERIFIED_SUFFIX)] not in listed:
+                self.store.delete(marker)
         for suffix, copies in sorted(groups.items()):
             sid = parse_segment(suffix)
             key = seg_prefix + suffix
@@ -571,6 +600,7 @@ class Sweeper:
                         continue
                     self._check_signature(snap, self.snapshot(snap))
                 self.store.delete(qkey)
+                self.store.delete(qkey + VERIFIED_SUFFIX)
                 report["quarantine_expired"].append(qkey)
 
     @staticmethod

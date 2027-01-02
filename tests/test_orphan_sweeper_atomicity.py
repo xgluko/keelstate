@@ -11,7 +11,7 @@ QPREFIX = base.PREFIX + "_grail_meta/fence/orphan-quarantine/05/0000000000000001
 
 
 def qcopies(s3):
-    return sorted(k for k in s3.objects if k.startswith(QPREFIX))
+    return sorted(k for k in s3.objects if k.startswith(QPREFIX) and not k.endswith(".verified"))
 
 
 class OrphanSweeperAtomicityTests(unittest.TestCase):
@@ -204,6 +204,7 @@ class OrphanSweeperAtomicityTests(unittest.TestCase):
         # by a new deletion of the same segment is a separate object.
         old_copy = QPREFIX + "0000000000000001"
         self.s3.put(old_copy, self.s3.data(base.ORPHAN), age=7200)
+        self.s3.put(old_copy + ".verified", b"", age=7200)
         r = self.run_sweep(apply=True)
         self.assertTrue(r["ok"], r)
         self.assertNotIn(base.ORPHAN, self.s3.objects)
@@ -219,6 +220,7 @@ class OrphanSweeperAtomicityTests(unittest.TestCase):
         r = self.run_sweep(apply=True)
         self.assertTrue(r["ok"], r)
         self.s3.put(QPREFIX + "0000000000000002", bytes([old[0] ^ 1]) + old[1:], age=0)
+        self.s3.put(QPREFIX + "0000000000000002.verified", b"", age=0)
         self.s3.put(base.DS + "wal/00000000000000000099.sst",
                     self.make_sst([base.extent(1, 5)]))
         again = self.run_sweep(apply=True)
