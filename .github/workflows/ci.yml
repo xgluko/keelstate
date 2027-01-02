@@ -156,6 +156,7 @@ jobs:
           python3 tests/test_ks_migrate_sidecar_links.py
           python3 tests/test_zfs_security_audit.py
           python3 tests/test_zfs_tuner_dedup_pareto.py
+          python3 tests/test_zfs_tuner_robustness.py
           python3 tests/test_mixed_fleet_unit.py
           python3 tests/test_zfs_snapshot_unique.py
       - name: Security & correctness audit regression tests
