@@ -2304,6 +2304,7 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
     r2_epoch = None
     r2_owner = None
     r2_generation = None
+    r2_promote_id = None
     r2_ok = False
     r2_err = None
     r2_exit_code = 3
@@ -2317,6 +2318,7 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                 r2_epoch = rec.get("epoch")
                 r2_owner = rec.get("owner")
                 r2_generation = rec.get("generation")
+                r2_promote_id = rec.get("promote_id")
         except s3_epoch.S3EpochError as e:
             r2_err = str(e)
             r2_exit_code = e.exit_code
@@ -2360,6 +2362,7 @@ def cmd_status(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
         "r2_epoch": r2_epoch,
         "r2_owner": r2_owner,
         "r2_generation": r2_generation,
+        "r2_promote_id": r2_promote_id,
         "local_epoch": st.get("epoch"),
         "local_generation": st.get("generation"),
         "mount_state": mount_state,

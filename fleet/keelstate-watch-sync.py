@@ -266,6 +266,77 @@ def release_resume_transient_pause(ds_state: Dict[str, Any], outcome: str) -> No
         ds_state.pop("paused_at", None)
 
 
+def _read_json_file(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def own_ambiguous_promotion(cfg_path: str, ds_id: str, host_id: str, known_epoch: Any,
+                            st: Dict[str, Any]) -> bool:
+    """True only if durable local evidence proves this node committed the epoch now in owner.json.
+
+    promote records its attempt in promote_handover.json (unique promote_id, target epoch,
+    local epoch before the attempt, backend) before the owner CAS. The epoch is adopted only
+    when owner.json carries exactly that promote_id and target epoch, is owned by this host,
+    the attempt started from the epoch the daemon knows, the backend is the same, the volume
+    is not mounted here, and the local registry is consistent with either the pre-attempt
+    state (commit not yet recorded locally: lost response, killed promote) or with this exact
+    committed promotion. Anything missing or contradictory keeps the pause.
+    """
+    try:
+        if st.get("mounted") is not False or st.get("r2_owner") != host_id:
+            return False
+        remote_id = st.get("r2_promote_id")
+        r2_epoch = st.get("r2_epoch")
+        if not isinstance(remote_id, str) or not remote_id or r2_epoch is None or known_epoch is None:
+            return False
+        cfg = _read_json_file(Path(cfg_path))
+        if cfg is None:
+            return False
+        reg = os.environ.get("GRAIL_REGISTRY_DIR") or cfg.get("registry_dir")
+        if not reg:
+            host = os.environ.get("GRAIL_HOST_ID") or cfg.get("host_id") or os.uname().nodename
+            reg = os.path.join(tempfile.gettempdir(), f"grail-state-{os.getuid()}", str(host))
+        ws = Path(reg) / "workspaces" / ds_id
+        transition = _read_json_file(ws / "promote_handover.json")
+        local = _read_json_file(ws / "state.json")
+        if transition is None or local is None:
+            return False
+        if transition.get("host_id") != host_id or transition.get("promote_id") != remote_id:
+            return False
+        if int(transition.get("target_epoch")) != int(r2_epoch):
+            return False
+        pre = transition.get("local_epoch")
+        if pre is None or int(known_epoch) not in (int(pre), int(r2_epoch)):
+            return False
+        backend = transition.get("backend")
+        if not isinstance(backend, dict):
+            return False
+        for field, key, strip in (("s3_endpoint", "s3_endpoint", "/"), ("s3_bucket", "bucket", None),
+                                  ("s3_prefix", "prefix", "/")):
+            saved, current = backend.get(field), cfg.get(key)
+            if saved is None or current is None:
+                return False
+            saved, current = str(saved), str(current)
+            if strip:
+                saved, current = saved.strip(strip), current.strip(strip)
+            if saved != current:
+                return False
+        if local.get("host_id") not in (None, host_id) or local.get("status") == "fenced":
+            return False
+        local_epoch = local.get("epoch")
+        if local_epoch is None:
+            return False
+        if int(local_epoch) == int(pre):
+            return True
+        return int(local_epoch) == int(r2_epoch) and local.get("promoting_id") == remote_id
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def check_standby_epoch_guard(
     grailctl: str, cfg_path: str, ds_id: str, host_id: str, ds_state: Dict[str, Any], env: Dict[str, str]
 ) -> Tuple[bool, str, Dict[str, Any]]:
@@ -293,8 +364,20 @@ def check_standby_epoch_guard(
     if r2_owner and r2_owner != host_id:
         return False, f"standby_took_over:owner={r2_owner},epoch={r2_epoch}", st
     if known_epoch is not None and r2_epoch is not None and r2_epoch > known_epoch:
-        return False, f"epoch_moved_externally:known={known_epoch},r2={r2_epoch}", st
+        if not own_ambiguous_promotion(cfg_path, ds_id, host_id, known_epoch, st):
+            return False, f"epoch_moved_externally:known={known_epoch},r2={r2_epoch}", st
+        # Our own committed promotion whose result this daemon never recorded.
+        ds_state["known_epoch"] = r2_epoch
+        known_epoch = r2_epoch
     if st.get("fenced"):
+        # Status reports fenced for an unmounted local registry whose epoch is older than
+        # the remote epoch. That is expected right after our own committed promotion whose
+        # result was not recorded locally; the same exact proof keeps it from pausing.
+        if (st.get("mounted") is False and r2_owner == host_id
+                and ds_state.get("known_epoch") is not None and r2_epoch is not None
+                and int(ds_state["known_epoch"]) == int(r2_epoch)
+                and own_ambiguous_promotion(cfg_path, ds_id, host_id, ds_state.get("known_epoch"), st)):
+            return True, "ok", st
         return False, f"local_mount_fenced:epoch={r2_epoch}", st
     return True, "ok", st
 

@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Daemon adopts an epoch only when durable local evidence proves this node's own promote committed it."""
+import importlib.machinery
+import importlib.util
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_pitr_controller_port import ControllerFixture, ctl  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+_loader = importlib.machinery.SourceFileLoader("ks_daemon", str(ROOT / "fleet" / "keelstate-watch-sync.py"))
+daemon = importlib.util.module_from_spec(importlib.util.spec_from_loader("ks_daemon", _loader))
+_loader.exec_module(daemon)
+TIMEOUT = ctl.s3_epoch.S3RemoteTimeoutError
+
+
+class AdoptOwnPromote(ControllerFixture):
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(ctl.cmd_promote(self.args, self.cfg, {"pitr_enabled": True}), 0)
+        self.patch(ctl.s3_epoch.time, "sleep")
+        self.cfg_path = Path(self.root) / "config.json"
+        self.cfg_path.write_text(json.dumps({k: v for k, v in self.cfg.items() if not k.startswith("_")}))
+        self.known = self.store.get_owner("vol")[0]["epoch"]
+        st = json.loads(self.path.read_text())
+        st["status"] = "unmounted"
+        st["desired_mounted"] = False
+        self.path.write_text(json.dumps(st))
+
+    def ambiguous_promote(self, kill=False):
+        """Promote commits owner.json, then every read-back fails (or the process is killed)."""
+        orig = self.objects.request
+        flag = {"put": False}
+
+        def req(method, key, body=b"", extra_headers=None):
+            if method == "PUT" and key == self.owner_key:
+                orig(method, key, body, extra_headers)
+                flag["put"] = True
+                if kill:
+                    raise KeyboardInterrupt("killed after commit")
+                raise TIMEOUT("S3 network/timeout error on PUT owner: timed out")
+            if method == "GET" and key == self.owner_key and flag["put"]:
+                raise TIMEOUT("S3 network/timeout error on GET owner: timed out")
+            return orig(method, key, body, extra_headers)
+
+        self.objects.request = req
+        try:
+            if kill:
+                with self.assertRaises(KeyboardInterrupt):
+                    ctl.cmd_promote(self.args, self.cfg, {"pitr_enabled": True})
+            else:
+                with self.assertRaises(ctl.GrailError) as c:
+                    ctl.cmd_promote(self.args, self.cfg, {"pitr_enabled": True})
+                self.assertEqual(c.exception.reason, "epoch_promote_failed")
+        finally:
+            self.objects.request = orig
+
+    def status(self):
+        rec = self.store.get_owner("vol")[0]
+        local = json.loads(self.path.read_text())
+        return {"r2_ok": True, "r2_owner": rec.get("owner"), "r2_epoch": rec.get("epoch"),
+                "r2_promote_id": rec.get("promote_id"), "local_epoch": local.get("epoch"),
+                "mounted": False, "fenced": rec.get("owner") != "a" or int(rec["epoch"]) > int(local.get("epoch") or 0)}
+
+    def guard(self, ds_state, status=None):
+        status = status or self.status()
+        with mock.patch.object(daemon, "run_json_cmd", return_value=(0, dict(status))):
+            return daemon.check_standby_epoch_guard("grailctl", str(self.cfg_path), "vol", "a", ds_state, {})
+
+    def handover(self):
+        return self.path.with_name("promote_handover.json")
+
+    def test_long_outage_after_commit_is_adopted(self):
+        self.ambiguous_promote()
+        ds = {"known_epoch": self.known}
+        safe, reason, _ = self.guard(ds)
+        self.assertTrue(safe, reason)
+        self.assertEqual(ds["known_epoch"], self.known + 1)
+        # Later cycles: known already adopted, status still fenced because local epoch lags.
+        safe, reason, _ = self.guard(ds)
+        self.assertTrue(safe, reason)
+
+    def test_killed_promote_after_commit_is_adopted(self):
+        self.ambiguous_promote(kill=True)
+        ds = {"known_epoch": self.known}
+        safe, reason, _ = self.guard(ds)
+        self.assertTrue(safe, reason)
+        self.assertEqual(ds["known_epoch"], self.known + 1)
+
+    def test_foreign_promote_still_pauses(self):
+        self.ambiguous_promote()
+        self.store.promote_epoch("vol", "b")
+        ds = {"known_epoch": self.known}
+        safe, reason, _ = self.guard(ds)
+        self.assertFalse(safe)
+        self.assertTrue(reason.startswith("standby_took_over"), reason)
+        self.assertEqual(ds["known_epoch"], self.known)
+
+    def test_same_host_other_attempt_still_pauses(self):
+        self.ambiguous_promote()
+        self.store.promote_epoch("vol", "a")
+        ds = {"known_epoch": self.known}
+        safe, reason, _ = self.guard(ds)
+        self.assertFalse(safe)
+        self.assertTrue(reason.startswith("epoch_moved_externally"), reason)
+
+    def test_stale_evidence_still_pauses(self):
+        # Handover from the earlier successful promote, owner moved by someone else on this host? Use foreign id.
+        self.store.promote_epoch("vol", "a")
+        ds = {"known_epoch": self.known}
+        safe, reason, _ = self.guard(ds)
+        self.assertFalse(safe)
+        self.assertTrue(reason.startswith("epoch_moved_externally"), reason)
+
+    def test_missing_handover_still_pauses(self):
+        self.ambiguous_promote()
+        self.handover().unlink()
+        safe, reason, _ = self.guard({"known_epoch": self.known})
+        self.assertFalse(safe)
+        self.assertTrue(reason.startswith("epoch_moved_externally"), reason)
+
+    def test_mounted_volume_is_not_adopted(self):
+        self.ambiguous_promote()
+        st = self.status()
+        st["mounted"] = True
+        safe, reason, _ = self.guard({"known_epoch": self.known}, st)
+        self.assertFalse(safe)
+
+    def test_status_without_promote_id_still_pauses(self):
+        self.ambiguous_promote()
+        st = self.status()
+        st.pop("r2_promote_id")
+        safe, reason, _ = self.guard({"known_epoch": self.known}, st)
+        self.assertFalse(safe)
+
+    def test_inconsistent_local_state_still_pauses(self):
+        self.ambiguous_promote()
+        local = json.loads(self.path.read_text())
+        local["epoch"] = self.known + 5
+        self.path.write_text(json.dumps(local))
+        safe, reason, _ = self.guard({"known_epoch": self.known})
+        self.assertFalse(safe)
+
+    def test_other_backend_still_pauses(self):
+        self.ambiguous_promote()
+        cfg = json.loads(self.cfg_path.read_text())
+        cfg["bucket"] = "other-bucket"
+        self.cfg_path.write_text(json.dumps(cfg))
+        safe, reason, _ = self.guard({"known_epoch": self.known})
+        self.assertFalse(safe)
+
+    def test_known_epoch_not_attempt_start_still_pauses(self):
+        self.ambiguous_promote()
+        safe, reason, _ = self.guard({"known_epoch": self.known - 1})
+        self.assertFalse(safe)
+
+    def test_status_json_includes_promote_id(self):
+        self.assertEqual(self.status()["r2_promote_id"], self.store.get_owner("vol")[0]["promote_id"])
+
+
+if __name__ == "__main__":
+    unittest.main()
