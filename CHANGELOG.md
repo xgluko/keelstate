@@ -4,6 +4,8 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.3] - 2027-01-02
+
 ### Upgrade & Rollback Notes
 - `reconcile --autostart` now restarts independent datasets concurrently. Use `--parallel 1` for sequential restarts.
 - The storage format is unchanged from `v0.1.2`. Before upgrading or rolling back, flush and unmount all volumes. `v0.1.2` does not support `reconcile --parallel`, `status --fail-on-remote-error` or `sweep-orphans`; remove these from scripts before rolling back.
@@ -17,10 +19,11 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ### Added
 - Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history (#35).
-- Documentation for concurrent reconciliation, orphan sweeping, PITR restore and pruning, and a troubleshooting section for their errors.
+- Documentation refreshed across quickstart, CLI reference, troubleshooting, and examples for concurrent reconciliation, orphan sweeping, PITR restore/pruning, and v0.1.3 diagnostics (#42).
 - Upgrade and rollback integration tests against pinned `v0.1.2`, with and without PITR (#38).
 
 ### Changed
+- **CLI startup caching:** `bin/grailctl` is now a thin launcher that imports `lib/grailctl_cli.py` so Python caches compiled bytecode; direct `grailctl` startup with warm cache drops from 86.4 ms to 45.0 ms (−48%, 10/10 pairs) with corrupt-cache fallback (#43).
 - Hardened `sweep-orphans` with owner and PITR epoch checks, compacted SST change detection, fresh reference checks before each deletion, continuous monthly Class A limits and an optional `--max-class-a` cap. The sweeper checks for `cryptography>=44` before contacting storage (#40).
 - PITR restore synchronizes files concurrently on local destinations and decodes large data with up to four workers. Snapshots of workspaces without known SQLite databases detect them while reading each file. History listing and pruning reuse ring verification. Prune reuses verified manifests only when the current listing confirms the same pack ETag. Storage format, encryption and restore durability are unchanged (#39).
 - PITR snapshots compress large amounts of new data in parallel and read small files on FUSE concurrently. Verification and restore reuse the downloaded pack containing the manifest (#37).

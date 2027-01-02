@@ -32,7 +32,7 @@ It was built to keep a fleet of long-running agents working when the machine, or
 
 > Scope: this repository contains the core coordinator and storage engine (`keelstate`, `grailctl`, `bot-ws`) and the fleet tools in [`fleet/`](fleet/): the sync daemon, the standby takeover and failback kit, pull-back and merge-back, roster sync, health check, budget reconciliation and the primary liveness watcher. See [Fleet mode](#fleet-mode).
 
-> Status: **v0.1.2**. This is a working system that has run a 35-dataset fleet, not a finished product. Read [Limitations](#limitations) before relying on it.
+> Status: **v0.1.3**. This is a working system that has run a 35-dataset fleet, not a finished product. Read [Limitations](#limitations) before relying on it.
 
 ## Why
 
