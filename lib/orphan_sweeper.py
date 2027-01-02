@@ -632,7 +632,12 @@ class Sweeper:
         try:
             present = self.store.list(key).get(key)
             if present is not None:
-                # The DELETE did not happen (or the key was written again).
+                # The DELETE did not happen, or the key was written again.
+                qmeta = self.store.list(qkey).get(qkey)
+                require(qmeta is not None and present["size"] == qmeta["size"]
+                        and self.store.same_content(qkey, key, qmeta["size"]),
+                        f"{key} exists after DELETE but differs from {qkey}; inspect both",
+                        "concurrent_change", 4)
                 if item in report["deleted"]:
                     report["deleted"].remove(item)
                 report["kept"][key] = "delete_not_applied"
