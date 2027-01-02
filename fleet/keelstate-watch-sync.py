@@ -459,7 +459,7 @@ def check_standby_epoch_guard(
     r2_epoch = st.get("r2_epoch")
     known_epoch = ds_state.get("known_epoch")
     if (ds_state.get("resume_accept_epoch") and "resume_epoch" in ds_state
-            and ds_state.get("resume_prev_known") is not None
+            and "resume_prev_known" in ds_state
             and st.get("mounted") is False
             and st.get("local_epoch") is not None and r2_epoch is not None
             and int(st["local_epoch"]) < int(r2_epoch)):
@@ -470,6 +470,12 @@ def check_standby_epoch_guard(
         # above the unmounted local registry epoch) is judged the same way. A mounted
         # volume keeps the reconciled known_epoch, so a fenced mounted writer is reported.
         known_epoch = ds_state.get("resume_prev_known")
+        if known_epoch is None:
+            # No known_epoch was recorded before the resume, so there is no earlier
+            # epoch to compare with. Compare against the local registry epoch instead:
+            # it is below the remote epoch here, so the guard reports
+            # epoch_moved_externally and the resume accepts only its reconciled epoch.
+            known_epoch = int(st["local_epoch"])
 
     if r2_owner and r2_owner != host_id:
         return False, f"standby_took_over:owner={r2_owner},epoch={r2_epoch}", st
