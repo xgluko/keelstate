@@ -808,7 +808,11 @@ def main() -> int:
             state["last_aggregate_attempt"] = 0
             log_event(log_path, {"event": "budget_month_rollover", "month": cur_month})
         last_agg_try = float(state.get("last_aggregate_attempt") or state.get("last_aggregate_check") or 0)
-        agg_backoff = 300 if state.get("budget_usage_error") else args.aggregate_interval_secs
+        if state.get("budget_usage_error"):
+            # A new one-shot run must retry immediately after the user fixes the configuration.
+            agg_backoff = 0 if args.mode == "once" else 300
+        else:
+            agg_backoff = args.aggregate_interval_secs
         if (now - last_agg_try) >= agg_backoff or not state.get("last_aggregate_attempt"):
             state["last_aggregate_attempt"] = now
             rc, u = run_json_cmd([args.grailctl, "usage", "--config", args.config, "--aggregate", "--json"], env=env, timeout=60)
@@ -1621,7 +1625,17 @@ def main() -> int:
         ok_bud, used_a = check_budget_ok(now)
         results = []
         if not ok_bud:
-            print(json.dumps({"ok": False, "error": "budget_abort_threshold_reached", "fleet_class_a": used_a, "abort_class_a": args.abort_class_a}, indent=2))
+            tier = state.get("budget_tier")
+            errors = {
+                "usage_unknown": "usage_accounting_failed",
+                "corrupt_usage_ledger": "corrupt_usage_ledger",
+                "paused_storage_hard_limit": "paused_storage_hard_limit",
+            }
+            out = {"ok": False, "error": errors.get(tier, "budget_abort_threshold_reached"), "budget_tier": tier,
+                   "fleet_class_a": used_a, "abort_class_a": args.abort_class_a}
+            if state.get("budget_usage_error") is not None:
+                out["detail"] = state["budget_usage_error"]
+            print(json.dumps(out, indent=2))
             return 7
         pc = priority_cadence()
         for ds in datasets:
