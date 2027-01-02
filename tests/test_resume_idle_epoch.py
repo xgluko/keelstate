@@ -334,5 +334,66 @@ class ResumeIdleEpochTests(unittest.TestCase):
         self.assertEqual(s.ds().get("resume_epoch"), 12, s.ds())
 
 
+    def test_mounted_fenced_writer_is_not_exported_after_resume(self):
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        s.vol.update(status="mounted", epoch=9)
+        s.save_vol()
+        orig = s.command
+
+        def command(cmd, env, timeout=120):
+            rc, out = orig(cmd, env, timeout)
+            c = [str(x) for x in cmd]
+            if len(c) > 1 and c[0] == "fake-grailctl" and c[1] == "status" and rc == 0:
+                out = dict(out, mounted=True, fenced=True, mount_state="fenced", fenced_reason="lease_expired")
+            return rc, out
+        s.command = command
+        s.at(5000, s.live_resume)
+        s.at(5040)
+        s.at(6000, lambda: s.write("image.png", "x"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("export", s.ops())
+        self.assertNotIn("promote", s.ops())
+        self.assertIn("paused_reason", s.ds(), s.ds())
+
+    def test_missing_known_epoch_still_pauses_on_later_epoch_move(self):
+        s = self.sim
+        s.idle_after_external_same_host_promote()
+        st = json.loads(s.statep.read_text())
+        st["datasets"][DS].pop("known_epoch", None)
+        s.statep.write_text(json.dumps(st))
+        s.at(5000, s.live_resume)
+        s.at(5040)
+
+        def moved():
+            s.r2_epoch = 12
+            s.vol["epoch"] = 12
+            s.save_vol()
+        s.at(5500, moved)
+        s.at(6000, lambda: s.write("image.png", "y"))
+        s.at(6400)
+        s.at(7000)
+        s.run()
+        self.assertNotIn("promote", s.ops())
+        self.assertNotIn("export", s.ops())
+        self.assertIn("paused_reason", s.ds(), s.ds())
+
+    def test_repeated_live_resume_keeps_failback_accepted(self):
+        s = self.sim
+        s.idle_after_failback()
+        s.at(5000, s.live_resume)
+        s.at(5040, s.live_resume)
+        s.at(5080)
+        s.at(6000, lambda: s.write("image.png", "after failback"))
+        s.at(6400)
+        s.at(7000)
+        s.at(7600)
+        s.run()
+        self.assertNotIn("paused_reason", s.ds(), s.events_list())
+        self.assertIn("promote", s.ops())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

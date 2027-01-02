@@ -216,7 +216,7 @@ def reconcile_resume_epoch(
     if st_json.get("r2_epoch") is None:
         ds_state["resume_reconcile_pending"] = True
         return "deferred_no_epoch", reason
-    if "resume_epoch" not in ds_state or "resume_prev_known" not in ds_state:
+    if "resume_prev_known" not in ds_state:
         # Keep the epoch recorded by the first resume of this pending authorization.
         ds_state["resume_prev_known"] = ds_state.get("known_epoch")
     ds_state["known_epoch"] = st_json.get("r2_epoch")
