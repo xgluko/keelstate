@@ -1,6 +1,6 @@
 # Benchmarks and cost model
 
-Measured on live Cloudflare R2, 30–31 December 2026. Request counts come from a local SigV4 proxy that classifies every request on the wire. Raw reports from the engine test suite are in [`experiments/`](https://github.com/xgluko/keelstate/tree/main/experiments/).
+Measured on live Cloudflare R2, 30–31 December 2026. These are the original measurements; figures refreshed for v0.1.3 on 2 January 2027 are listed in the [README](https://github.com/xgluko/keelstate/blob/main/README.md#measured-results). Releases ship stock ZeroFS 2.3.7; the optional patched build ("engine + patch", "patched") is not included in releases, and its figures are kept here for reference. Request counts come from a local SigV4 proxy that classifies every request on the wire. Raw reports from the engine test suite are in [`experiments/`](https://github.com/xgluko/keelstate/tree/main/experiments/).
 
 Configurations compared:
 
@@ -67,7 +67,7 @@ No data loss was found. One SQLite database differed byte for byte from the live
 
 ## Production spend
 
-Production fleet: 35 datasets, 3.15 GB, replication mode.
+Production fleet: 35 datasets, 3.15 GB, replication mode. On 2 January 2027 the production fleet had 38 datasets and 3.16 GB, and Cloudflare reported 11,607 Class A and 29,588 Class B for production in January up to 09:24 MSK.
 
 | Hour (UTC), 31 Dec | Primary host ledger: A / B | Cloudflare, production bucket: A / B |
 |---|---:|---:|

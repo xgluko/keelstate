@@ -57,6 +57,10 @@ markdown_extensions:
 plugins:
   - search
 
+# README sources are templates with placeholders, not site pages.
+exclude_docs: |
+  shared-readme/
+
 validation:
   omitted_files: warn
   absolute_links: warn
@@ -79,6 +83,7 @@ nav:
       - How we built Keelstate: blog/how-we-built-keelstate.md
   - Reference:
       - Known Issues: known-issues.md
+      - README Details: readme-details.md
       - Troubleshooting: troubleshooting.md
   - Experimental:
       - ZFS over ZeroFS NBD: experimental/zfs-over-nbd.md
