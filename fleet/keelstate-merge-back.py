@@ -288,10 +288,19 @@ def main() -> int:
 
     # STANDBY map: rel -> Path (only skip -wal/-shm sidecars belonging to known SQLite DBs)
     standby_map: Dict[str, Path] = {}
-    for root, _, files in os.walk(cur_dir):
+    standby_symlinks: List[str] = []
+    for root, dirs, files in os.walk(cur_dir):
+        # A symlinked directory is not descended into by os.walk; treat it like a symlink entry.
+        for dn in list(dirs):
+            dp = Path(root) / dn
+            if dp.is_symlink():
+                standby_symlinks.append(os.path.relpath(dp, cur_dir).replace(os.sep, "/"))
         for fn in files:
             fp = Path(root) / fn
-            if fp.is_symlink() or not fp.is_file():
+            if fp.is_symlink():
+                standby_symlinks.append(os.path.relpath(fp, cur_dir).replace(os.sep, "/"))
+                continue
+            if not fp.is_file():
                 continue
             rel = os.path.relpath(fp, cur_dir).replace(os.sep, "/")
             if not is_safe_rel(rel):
@@ -307,7 +316,11 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": "incomplete_staging_empty_current_dir", "base_file_count": len(base_map)}))
         return 2
 
-    all_rels = sorted(set(base_map.keys()) | set(standby_map.keys()))
+    # Symlinks are never replicated by migrate.py, but an agent running on the standby can
+    # create one. Skipping them silently made a file replaced by a symlink look deleted on
+    # the standby, so merge-back planned to delete the live file. Report them as conflicts.
+    symlink_set = set(standby_symlinks)
+    all_rels = sorted(set(base_map.keys()) | set(standby_map.keys()) | symlink_set)
 
     to_add: List[Dict[str, Any]] = []
     to_modify: List[Dict[str, Any]] = []
@@ -331,6 +344,14 @@ def main() -> int:
 
         if live_p.is_symlink():
             conflicts.append({"rel": rel, "live_path": str(live_p), "is_sqlite": is_db, "reason": "live_path_is_symlink"})
+            continue
+
+        parts = rel.split("/")
+        under_symlink = any("/".join(parts[:i]) in symlink_set for i in range(1, len(parts)))
+        if rel in symlink_set or under_symlink:
+            # Children of a directory replaced by a symlink were not inspected; keep the live files.
+            conflicts.append({"rel": rel, "live_path": str(live_p) if live_p else None, "is_sqlite": is_db,
+                              "reason": "standby_symlink_unsupported"})
             continue
 
         live_exists = live_p.exists() and live_p.is_file()

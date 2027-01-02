@@ -21,6 +21,8 @@ import json
 import os
 import re
 import secrets
+import shutil
+import stat
 import sqlite3
 import struct
 import tempfile
@@ -520,6 +522,11 @@ class SqliteLaneShipper:
         # Only this uninterrupted shipper instance can rely on its previous remote check.
         # A new process, a crash, or a changed local state always starts by reconciling with R2.
         trusted = self._remote_checked is not None and self._remote_marker() == self._remote_checked
+        if not self.state_file:
+            # No shared state file records another shipper's new generation. Reconcile with R2
+            # before appending, otherwise this shipper may extend an older generation that
+            # restore will not select.
+            trusted = False
         if not trusted:
             self._remote_checked = None
         self._require_encryption()
@@ -690,6 +697,188 @@ class SqliteLaneShipper:
         }
 
 
+_RESTORE_SIDECARS = ("-wal", "-shm", "-journal")
+_RESTORE_UNDO_SUFFIX = ".ks-restore-undo"
+
+
+def _fsync_dir(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _is_regular(path: str) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _copy_restore_entry(src: str, dst: str) -> None:
+    """Durably copy a file or symlink without following the symlink."""
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+        return
+    shutil.copyfile(src, dst)
+    os.chmod(dst, stat.S_IMODE(os.lstat(src).st_mode))
+    with open(dst, "rb") as f:
+        os.fsync(f.fileno())
+
+
+def _checkpoint_restore_db(path: str) -> None:
+    conn = sqlite3.connect(_sqlite_uri(path, "rw"), uri=True, timeout=2.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA synchronous=FULL")
+        # Reading the schema also rolls back a hot rollback journal.
+        conn.execute("SELECT count(*) FROM sqlite_master").fetchall()
+        cp = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if cp is None or cp[0] != 0 or (cp[1] != cp[2] and cp[1] > 0):
+            raise SqliteLaneError(
+                f"Restore destination is busy; cannot checkpoint its previous database: {path}",
+                exit_code=5, reason="restore_destination_busy",
+            )
+    finally:
+        conn.close()
+    for suf in ("-wal", "-journal"):
+        side = path + suf
+        if suf == "-journal" and _is_regular(side):
+            # journal_mode=PERSIST keeps an inactive journal whose header has been zeroed.
+            with open(side, "rb") as f:
+                header = f.read(8)
+            if header and header == bytes(len(header)):
+                continue
+        if os.path.lexists(side) and (not _is_regular(side) or os.path.getsize(side) > 0):
+            raise SqliteLaneError(
+                f"Restore destination still has an active or uncheckpointed SQLite sidecar: {side}",
+                exit_code=5, reason="restore_destination_busy",
+            )
+    with open(path, "rb") as f:
+        os.fsync(f.fileno())
+
+
+def _consolidate_restore_destination(out_abs: str, stage: str) -> bool:
+    """Make an existing SQLite destination self-contained before any sidecar is removed.
+
+    The destination path is never absent. Returns False when the destination cannot be
+    interpreted as a SQLite database (the caller then preserves its sidecars in a durable undo log).
+    """
+    parent = os.path.dirname(out_abs)
+    sides = [out_abs + suf for suf in _RESTORE_SIDECARS if os.path.lexists(out_abs + suf)]
+    if not _is_regular(out_abs) or not all(_is_regular(x) for x in sides):
+        return False
+    with open(out_abs, "rb") as f:
+        header = f.read(16)
+    # A database whose first transaction is still only in the WAL can have an empty main file.
+    if header != b"SQLite format 3\x00" and not (header == b"" and os.path.getsize(out_abs) == 0):
+        return False
+
+    def sqlite_unavailable(e: sqlite3.Error) -> bool:
+        if isinstance(e, sqlite3.OperationalError):
+            msg = str(e).lower()
+            if "locked" in msg or "busy" in msg:
+                raise SqliteLaneError(
+                    f"Restore destination is busy: {out_abs}: {e}",
+                    exit_code=5, reason="restore_destination_busy",
+                ) from e
+            if "readonly" in msg or "read-only" in msg:
+                return True
+            raise e
+        return True
+
+    if os.access(out_abs, os.W_OK):
+        try:
+            _checkpoint_restore_db(out_abs)
+            _fsync_dir(parent)
+            return True
+        except sqlite3.Error as e:
+            sqlite_unavailable(e)
+            return False
+
+    # Read-only destination: consolidating a private copy keeps the ability to replace it.
+    private = os.path.join(stage, "previous-consolidated")
+    os.mkdir(private, 0o700)
+    copy = os.path.join(private, "old.db")
+    _copy_restore_entry(out_abs, copy)
+    os.chmod(copy, 0o600)
+    for suf in ("-wal", "-journal"):
+        if os.path.lexists(out_abs + suf):
+            _copy_restore_entry(out_abs + suf, copy + suf)
+            os.chmod(copy + suf, 0o600)
+    try:
+        _checkpoint_restore_db(copy)
+    except sqlite3.Error as e:
+        sqlite_unavailable(e)
+        return False
+    os.chmod(copy, stat.S_IMODE(os.lstat(out_abs).st_mode))
+    with open(copy, "rb") as f:
+        os.fsync(f.fileno())
+    # Until the sidecars are removed, the remaining old WAL/journal still describes the
+    # same committed state that this consolidated copy contains.
+    os.replace(copy, out_abs)
+    _fsync_dir(parent)
+    return True
+
+
+def _retire_restore_undo(out_abs: str) -> None:
+    parent = os.path.dirname(out_abs)
+    undo = out_abs + _RESTORE_UNDO_SUFFIX
+    _fsync_dir(parent)
+    with tempfile.TemporaryDirectory(prefix=".grail-sqlite-undo-", dir=parent) as td:
+        # Remove the undo log from its recovery name atomically.
+        os.replace(undo, os.path.join(td, "retired"))
+        _fsync_dir(parent)
+
+
+def _recover_restore_undo(out_abs: str) -> None:
+    undo = out_abs + _RESTORE_UNDO_SUFFIX
+    if not os.path.lexists(undo):
+        return
+    if os.path.islink(undo) or not os.path.isdir(undo):
+        raise SqliteLaneError(f"Unexpected restore recovery path: {undo}", exit_code=5, reason="restore_recovery_failed")
+    new = os.path.join(undo, "new")
+    try:
+        new_st = os.lstat(new)
+        published = False
+        if os.path.lexists(out_abs):
+            cur = os.lstat(out_abs)
+            published = (cur.st_dev, cur.st_ino) == (new_st.st_dev, new_st.st_ino)
+    except FileNotFoundError as e:
+        raise SqliteLaneError(f"Incomplete restore recovery data: {undo}", exit_code=5, reason="restore_recovery_failed") from e
+    if not published:
+        parent = os.path.dirname(out_abs)
+        with tempfile.TemporaryDirectory(prefix=".grail-sqlite-undo-", dir=parent) as td:
+            for suf in _RESTORE_SIDECARS:
+                saved = os.path.join(undo, "previous" + suf)
+                side = out_abs + suf
+                # A sidecar still in place has not been removed. Copy, never move, so a crash
+                # during recovery can repeat it.
+                if os.path.lexists(saved) and not os.path.lexists(side):
+                    tmp = os.path.join(td, "previous" + suf)
+                    _copy_restore_entry(saved, tmp)
+                    os.replace(tmp, side)
+    # After publication the sidecars belong to the new database; never put old ones back.
+    _retire_restore_undo(out_abs)
+
+
+def _create_restore_undo(out_abs: str, stage: str, staged: str) -> None:
+    undo = out_abs + _RESTORE_UNDO_SUFFIX
+    prepared = os.path.join(stage, "undo")
+    os.mkdir(prepared, 0o700)
+    for suf in _RESTORE_SIDECARS:
+        side = out_abs + suf
+        if os.path.lexists(side):
+            if not (_is_regular(side) or os.path.islink(side)):
+                raise SqliteLaneError(f"Unsupported restore destination sidecar: {side}", exit_code=2, reason="invalid_args")
+            _copy_restore_entry(side, os.path.join(prepared, "previous" + suf))
+    # The hard link identifies the new database after publication and keeps its inode reserved.
+    os.link(staged, os.path.join(prepared, "new"))
+    _fsync_dir(prepared)
+    os.replace(prepared, undo)
+    _fsync_dir(os.path.dirname(out_abs))
+
+
 def restore_sqlite_lane(
     store: s3_epoch.EpochStore,
     dataset_id: str,
@@ -706,6 +895,8 @@ def restore_sqlite_lane(
     t0 = time.monotonic()
     bp = store.base_prefix
     safe_id = _safe_db_id(db_id, db_id)
+    out_abs = os.path.abspath(out_path)
+    _recover_restore_undo(out_abs)
     prefix = f"{bp}/_grail_sqlite/{dataset_id}/{safe_id}/" if bp else f"_grail_sqlite/{dataset_id}/{safe_id}/"
     # Paginated ListObjectsV2 so long-running generations with >1000 WAL segments never truncate
     from sqlite_lane_gc import list_all_keys
@@ -752,7 +943,6 @@ def restore_sqlite_lane(
         return SqliteLaneError(message, exit_code=5, reason="corrupt_wal")
 
     base_bytes = _get_bytes(chosen["base"])
-    out_abs = os.path.abspath(out_path)
     parent = os.path.dirname(out_abs)
     os.makedirs(parent, exist_ok=True)
 
@@ -811,6 +1001,7 @@ def restore_sqlite_lane(
     frames_replayed = expected_next
     with tempfile.TemporaryDirectory(prefix=".grail-sqlite-restore-", dir=parent) as stage:
         staged = os.path.join(stage, "restored.db")
+        published = False
         try:
             fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as f:
@@ -854,26 +1045,45 @@ def restore_sqlite_lane(
             if os.path.isdir(out_abs):
                 raise SqliteLaneError(f"Restore destination is a directory: {out_abs}", exit_code=2, reason="invalid_args")
 
-            # Publish only a fully validated database. Move old sidecars aside so they cannot
-            # be replayed onto the new database, and put them back if publication fails.
+            # Publish only a fully validated database. The previous destination stays at its
+            # path throughout. Fold its WAL/journal into it before removing any sidecar, so
+            # every crash point leaves either the complete old database or the new one.
+            # If the old destination is not a readable SQLite database, keep a durable undo
+            # log of its sidecars instead.
+            has_sidecars = any(os.path.lexists(out_abs + suf) for suf in _RESTORE_SIDECARS)
+            use_undo = False
+            if has_sidecars and not _consolidate_restore_destination(out_abs, stage):
+                _create_restore_undo(out_abs, stage, staged)
+                use_undo = True
             moved: List[Tuple[str, str]] = []
             try:
-                for suf in ("-wal", "-shm", "-journal"):
+                for suf in _RESTORE_SIDECARS:
                     side = out_abs + suf
                     if os.path.lexists(side):
                         backup = os.path.join(stage, "previous" + suf)
                         os.replace(side, backup)
                         moved.append((side, backup))
+                if moved:
+                    # Sidecar removal must be durable before the new database can replace the
+                    # old one; otherwise a power loss could pair old sidecars with the new database.
+                    _fsync_dir(parent)
                 os.replace(staged, out_abs)
+                published = True
             except BaseException:
-                for side, backup in reversed(moved):
-                    os.replace(backup, side)
+                if not published:
+                    if use_undo:
+                        _recover_restore_undo(out_abs)
+                    else:
+                        for side, backup in reversed(moved):
+                            os.replace(backup, side)
                 raise
             fd = os.open(parent, os.O_RDONLY)
             try:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            if use_undo:
+                _retire_restore_undo(out_abs)
         except sqlite3.Error as e:
             raise SqliteLaneError(f"Restored SQLite database is invalid: {e}", exit_code=5, reason="integrity_failed") from e
 
