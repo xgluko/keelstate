@@ -10,17 +10,23 @@ Covered: deferred PITR (cadence, pre-unmount snapshot, deletes and SQLite, legac
 failed snapshot retried after restart, PITR disabled), budget halt, fencing (foreign owner,
 external epoch move, takeover between guard and flush), S3 outages (wrapped CAS timeout,
 `s3_error`, dead-mount bound), an ambiguous promote that commits without local evidence,
-and operator resume of an idle epoch.
+operator resume of an idle epoch,
+and adoption of an epoch moved by this host's own ambiguous promote.
 
-Not covered yet: adoption of an epoch from this host's own ambiguous promote. That path needs
-the real `promote_handover.json` evidence written by `grailctl promote`, which the watch-loop
-simulator does not model; it stays covered by `tests/test_daemon_adopt_own_promote.py`.
+Adoption vectors set `setup.promote_evidence`. The simulator then models `grailctl promote`'s
+durable attempt record: it writes `promote_handover.json` next to the registry `state.json`
+(deterministic `promote_id` `promote-0001`, `promote-0002`, ...), stores the committed id as the
+remote owner `promote_id`, and `status` reports `r2_promote_id`, `local_epoch`, `fenced` and
+`fenced_epoch_lag_only` like real `grailctl status`. A fault with `"evidence": true` commits and
+records its own id; `"evidence": "other_attempt"` commits a different id. `expect.promote_handover`
+and `expect.remote_promote_id` are recorded for these vectors.
 
 ## Format (schema `keelstate.daemon-parity/v1`)
 
 | Field | Meaning |
 |---|---|
 | `setup.preset` | `fresh` (unmounted volume at epoch 9, one file, one SQLite db), `legacy_unmounted` (an older daemon left an unmounted volume with a pending snapshot: `flushed_at` after the last snapshot), `idle_after_same_host_promote` (legacy state, no pending snapshot, remote and local epoch 10, daemon still knows 9). |
+| `setup.promote_evidence` | Model `promote_handover.json` evidence and the status promote fields (see above). |
 | `setup.*` | `pitr_enabled`, `idle_unmount_secs`, `owner`, `r2_epoch`, `budget`, `status_reports_fencing` (status adds `fenced` and `local_epoch` like real `grailctl status`). |
 | `faults[]` | `{id, op, rc, out, count?, commit?}`: while switched on, calls to `op` (`promote`, `export`, `flush`, `status`) return `rc`/`out`, at most `count` times. `commit: true` moves the remote epoch although the call failed. |
 | `runs[]` | One entry per daemon process (a restart keeps the state directory). Each run is a list of `{t, actions}`; `t` is seconds after T0 = `1898861375.818559`. The daemon sleeps until the next step; after the last step the run ends. |
