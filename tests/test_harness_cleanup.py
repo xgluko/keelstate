@@ -109,10 +109,11 @@ class HarnessCleanupTests(unittest.TestCase):
                 return original(fd) + 1000000
             return original(fd)
 
-        with mock.patch.object(_proc, "mounts", return_value=[]), mock.patch.object(_proc, "_mount_id", side_effect=identify):
+        with mock.patch.object(_proc, "mounts", return_value=[]), mock.patch.object(_proc, "_mount_id", side_effect=identify), mock.patch.object(_proc, "_orig_rmtree") as remove:
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 _proc._remove_dir(str(self.root))
         self.assertIsNotNone(mounted_identity)
+        remove.assert_not_called()
         self.assertEqual(self.mode(mounted), 0o500)
         self.assertTrue(mounted.is_dir())
         self.assertIn("mount still present", err.getvalue())

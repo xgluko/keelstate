@@ -499,11 +499,13 @@ def _restore_directory_access(path):
     try:
         mount_id = _mount_id(parent_fd)
 
-        def repair(directory_fd, entry):
+        def repair(directory_fd, entry, check_file=False):
             fd = os.open(entry, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISDIR(st.st_mode):
+                    if check_file and _mount_id(fd) != mount_id:
+                        raise _MountedDirectory(f"mount still present under {path}")
                     return False
                 # Mount IDs also distinguish bind mounts of the same filesystem.
                 if _mount_id(fd) != mount_id:
@@ -522,7 +524,7 @@ def _restore_directory_access(path):
             if not isinstance(error, FileNotFoundError):
                 raise error
 
-        for _current, dirs, _files, dir_fd in os.fwalk(root, topdown=True, onerror=onerror, follow_symlinks=False):
+        for _current, dirs, files, dir_fd in os.fwalk(root, topdown=True, onerror=onerror, follow_symlinks=False):
             if _mount_id(dir_fd) != mount_id:
                 raise _MountedDirectory(f"mount still present under {path}")
             keep = []
@@ -530,6 +532,11 @@ def _restore_directory_access(path):
                 try:
                     if repair(dir_fd, entry):
                         keep.append(entry)
+                except FileNotFoundError:
+                    continue
+            for entry in files:
+                try:
+                    repair(dir_fd, entry, check_file=True)
                 except FileNotFoundError:
                     continue
             dirs[:] = keep
@@ -543,23 +550,22 @@ def _remove_dir(path):
     absolute = os.path.abspath(path)
     canonical = os.path.join(os.path.realpath(os.path.dirname(absolute)), os.path.basename(absolute))
     # Never recurse through a mount that could not be detached.
-    for attempt in range(2):
+    if any(_within(m["mnt"], candidate) for m in mounts() for candidate in (path, canonical)):
+        print(f"[_proc] keeping {path}: mount still present", file=sys.stderr)
+        return
+    try:
+        # Verify mount identities throughout the tree before deleting anything.
+        # Restore access to restricted directories so hidden mounts are visible.
+        _restore_directory_access(path)
         if any(_within(m["mnt"], candidate) for m in mounts() for candidate in (path, canonical)):
-            print(f"[_proc] keeping {path}: mount still present", file=sys.stderr)
-            return
-        try:
-            if attempt:
-                _restore_directory_access(path)
-            _orig_rmtree(path)
-            return
-        except _MountedDirectory:
-            print(f"[_proc] keeping {path}: mount still present", file=sys.stderr)
-            return
-        except FileNotFoundError:
-            if not os.path.lexists(path):
-                return
-        except OSError:
-            pass
+            raise _MountedDirectory(f"mount still present under {path}")
+        _orig_rmtree(path)
+        return
+    except _MountedDirectory:
+        print(f"[_proc] keeping {path}: mount still present", file=sys.stderr)
+        return
+    except OSError:
+        pass
     if os.path.lexists(path):
         print(f"[_proc] could not remove {path}", file=sys.stderr)
 
