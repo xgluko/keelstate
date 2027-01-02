@@ -91,6 +91,44 @@ class HarnessCleanupTests(unittest.TestCase):
         self.assertEqual(remaining, 0o500)
         self.assertIn("mount still present", err.getvalue())
 
+    def test_hidden_mount_is_detected_by_mount_identity(self):
+        work = self.root / "work"
+        mounted = work / "mounted"
+        mounted.mkdir(parents=True)
+        mounted.chmod(0o500)
+        work.chmod(0o000)
+        original = _proc._mount_id
+        mounted_identity = None
+
+        # Simulate a bind mount hidden by an inaccessible parent directory.
+        def identify(fd):
+            nonlocal mounted_identity
+            location = os.readlink(f"/proc/self/fd/{fd}")
+            if location == str(mounted):
+                mounted_identity = True
+                return original(fd) + 1000000
+            return original(fd)
+
+        with mock.patch.object(_proc, "mounts", return_value=[]), mock.patch.object(_proc, "_mount_id", side_effect=identify):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                _proc._remove_dir(str(self.root))
+        self.assertIsNotNone(mounted_identity)
+        self.assertEqual(self.mode(mounted), 0o500)
+        self.assertTrue(mounted.is_dir())
+        self.assertIn("mount still present", err.getvalue())
+
+    def test_mount_under_symlinked_parent_is_preserved(self):
+        alias = Path(self.tmp.name) / "alias"
+        alias.symlink_to(Path(self.tmp.name), target_is_directory=True)
+        work = self.root / "work"
+        work.mkdir()
+        work.chmod(0o500)
+        with mock.patch.object(_proc, "mounts", return_value=[{"mnt": os.path.realpath(work)}]):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                _proc._remove_dir(str(alias / "test"))
+        self.assertEqual(self.mode(work), 0o500)
+        self.assertIn("mount still present", err.getvalue())
+
     def test_persistent_removal_failure_is_reported(self):
         with mock.patch.object(_proc, "_orig_rmtree", side_effect=PermissionError("denied")):
             with contextlib.redirect_stderr(io.StringIO()) as err:
