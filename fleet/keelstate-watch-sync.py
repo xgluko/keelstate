@@ -251,6 +251,21 @@ def resume_accepts_epoch_move(
     )
 
 
+
+def release_resume_transient_pause(ds_state: Dict[str, Any], outcome: str) -> None:
+    """After a deferred resume reconciliation succeeds, release a pause that was caused
+    by the transient status failure itself or by the guard seeing the stale pre-resume
+    epoch while reconciliation was still pending. Only the reconciled epoch is released."""
+    if outcome != "adopted":
+        return
+    paused = str(ds_state.get("paused_reason") or "")
+    if paused.startswith("status_check_failed") or paused == (
+        f"epoch_moved_externally:known={ds_state.get('resume_prev_known')},r2={ds_state.get('resume_epoch')}"
+    ):
+        ds_state.pop("paused_reason", None)
+        ds_state.pop("paused_at", None)
+
+
 def check_standby_epoch_guard(
     grailctl: str, cfg_path: str, ds_id: str, host_id: str, ds_state: Dict[str, Any], env: Dict[str, str]
 ) -> Tuple[bool, str, Dict[str, Any]]:
@@ -1330,6 +1345,7 @@ def main() -> int:
         if (ds_st.get("resume_accept_epoch") and ds_id not in args.resume_dataset
                 and "resume_epoch" not in ds_st):
             outcome, why = reconcile_resume_epoch(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+            release_resume_transient_pause(ds_st, outcome)
             startup_reconciled = True
             log_event(log_path, {"event": "resume_epoch_reconcile", "dataset": ds_id, "epoch_reconcile": outcome,
                                  "reason": str(why)[:160], "known_epoch": ds_st.get("known_epoch"), "startup": True})
@@ -1338,7 +1354,8 @@ def main() -> int:
         for ds in datasets:
             ds_st = state["datasets"].get(ds["dataset_id"]) or {}
             if ds_st.get("resume_accept_epoch") and ds_st.get("resume_reconcile_pending"):
-                reconcile_resume_epoch(args.grailctl, args.config, ds["dataset_id"], host_id, ds_st, env)
+                outcome, _why = reconcile_resume_epoch(args.grailctl, args.config, ds["dataset_id"], host_id, ds_st, env)
+                release_resume_transient_pause(ds_st, outcome)
                 startup_reconciled = True
     if startup_reconciled or args.resume_dataset:
         # Persist resume reconciliation before any early exit (for example a budget abort).
@@ -1449,10 +1466,7 @@ def main() -> int:
             ds_st = state["datasets"].get(ds_id) or {}
             if ds_st.get("resume_accept_epoch") and ds_st.get("resume_reconcile_pending"):
                 outcome, why = reconcile_resume_epoch(args.grailctl, args.config, ds_id, host_id, ds_st, env)
-                if outcome == "adopted" and str(ds_st.get("paused_reason") or "").startswith("status_check_failed"):
-                    # The pause came from a transient status failure during this resume.
-                    ds_st.pop("paused_reason", None)
-                    ds_st.pop("paused_at", None)
+                release_resume_transient_pause(ds_st, outcome)
                 if outcome != "deferred_transient":
                     log_event(log_path, {"event": "resume_epoch_reconcile", "dataset": ds_id, "epoch_reconcile": outcome,
                                          "reason": str(why)[:160], "known_epoch": ds_st.get("known_epoch"), "retry": True})
