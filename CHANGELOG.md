@@ -3,7 +3,11 @@
 All notable changes to Keelstate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+<<<<<<< HEAD
 - Fixed: fleet sync daemon — an operator resume no longer bypasses a genuine fence (lease expiry, recorded fence or fence in the server log) when the local epoch is behind the remote epoch, with or without a recorded `known_epoch`, or when the remote owner is absent. The dataset stays paused without promoting or exporting; failback after a clean unmount still resumes.
+=======
+- Fixed: retrying bot onboarding checks the owner and epoch saved in the pending journal and remounts with `--expect-epoch`; it stops without promoting if the owner or epoch changed or no fence was recorded.
+>>>>>>> origin/main
 - Fixed: `keelstate-roster-sync.py` now onboards bots resumably. It adds the PITR entry to the primary config, promotes each uninitialized dataset once with `--expect-epoch 0`, checks local ownership and mount health, and publishes the manifest only after seeding succeeds. A failed run keeps a `.pending.json` journal; a retry resumes without a second promote and rescans agent-data sources that appeared after the first attempt. Each new dataset is unmounted after its seed, so a batch larger than the mount limit can finish, and a retry remounts it. Configs whose `datasets` is a list and ZFS-backed datasets (status mapped from `owner_record`) are supported. New options: `--config`, `--work-dir BOT_UUID=PATH`, `--workspace-root`, `--backup-dir`, `--daemon-ctl`. A one-shot `keelstate-watch-sync.py --mode once` now exits 1 when a dataset is skipped because of backoff, and `--require-mounted` fails a seed whose local mount is lost. Unpublished onboarding mounts are not evicted by the daemon.
 - Upgrade: data, PITR snapshots and S3-only configs from `v0.1.3` remain compatible in both directions; see [Upgrading from v0.1.3](docs/examples.md#upgrading-from-v013-to-the-upcoming-014).
 - Added: experimental reverse migration from ZFS to S3/ZeroFS, retaining PITR history and saving entries omitted by PITR in an encrypted sidecar (#66).
@@ -14,6 +18,9 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 - Security: ZFS backend hardening — validate gate helper pool/scope/commands/recv argv, use private mktemp dir for remote SSH gate helper, block nested destination symlinks in restore while preserving snapshot symlinks, restrict zfs-tune apply/rollback properties and paths with scratch ownership checks, use mkstemp/O_NOFOLLOW for tuner temp and lock files, and sanitize secret environment variables across ZFS subprocesses.
 
 ### Fixed
+- SQLite lane restore checkpoints an existing destination database before removing its WAL or journal, so a crash during publication leaves either the complete previous database or the restored one. Destinations that are not readable SQLite databases keep a durable undo record of their sidecars.
+- SQLite lane shippers without a state file reconcile with remote storage before appending WAL, so newly shipped commits are not left in an older generation.
+- Fleet merge-back reports standby symlinks as conflicts instead of deleting the corresponding live files; migrate export keeps the last replicated copy of files or directories replaced by symlinks.
 - `zfs-tune plan` uses the dedup advisor's rules (schema 3.0, vendored `dedup_rules.json`) instead of legacy thresholds; the Pareto dominance check is a callable `pareto_front()`.
 - `bot-ws` honours `ks_backend_guard` from the config file (`GRAIL_KS_BACKEND_GUARD` still takes precedence).
 - `grailctl replicate` without `--snapshot` no longer fails with `NameError` (`datetime` was not imported).
