@@ -629,17 +629,28 @@ class Sweeper:
 
     def _settle_after_delete(self, key, sid, qkey, meta, snap, item, report):
         """After DELETE, look again; undo the deletion if anything moved."""
-        present = self.store.list(key).get(key)
+        try:
+            present = self.store.list(key).get(key)
+            qmeta = self.store.list(qkey).get(qkey) if present is not None else None
+            same = present is None or (qmeta is not None and present["size"] == qmeta["size"]
+                                       and self.store.same_content(qkey, key, qmeta["size"]))
+        except SweepError as exc:
+            if exc.code == 7:
+                self._note_quarantined(report, qkey)
+                report["unverified_deletes"] = report.get("unverified_deletes", []) + [key]
+                raise
+            self._undo(key, qkey, meta, item, report)
+            raise
+        except Exception:
+            self._undo(key, qkey, meta, item, report)
+            raise
         if present is not None:
-            # Outside the undo handler: a mismatch must not trigger a restore.
             # The DELETE did not happen, or the key was written again.
-            qmeta = self.store.list(qkey).get(qkey)
-            require(qmeta is not None and present["size"] == qmeta["size"]
-                    and self.store.same_content(qkey, key, qmeta["size"]),
-                    f"{key} exists after DELETE but differs from {qkey}; inspect both",
-                    "concurrent_change", 4)
             if item in report["deleted"]:
                 report["deleted"].remove(item)
+            # A mismatch is reported as is; nothing is restored or deleted.
+            require(same, f"{key} exists after DELETE but differs from {qkey}; inspect both",
+                    "concurrent_change", 4)
             report["kept"][key] = "delete_not_applied"
             return
         try:
