@@ -5344,6 +5344,10 @@ def build_parser(command: Optional[str] = None) -> "argparse.ArgumentParser":
     sp_rd.add_argument("--interval-secs", type=float, default=30.0, help="Replication interval seconds (default: 30)")
     sp_rd.add_argument("--max-cycles", type=int, default=None, help="Stop after N cycles (default: run until SIGTERM/SIGINT)")
     sp_rd.add_argument("--dst-mountpoint", default=None)
+    sp_rd.add_argument("--retention-keep", type=int, default=None, metavar="N",
+                       help="Opt in to pruning daemon cycle snapshots on source and destination, keeping at least the newest N (default: off)")
+    sp_rd.add_argument("--retention-dry-run", action="store_true",
+                       help="With --retention-keep, report which snapshots would be pruned without deleting any")
 
     sp_prof = sub.add_parser("zfs-profile", help="ZFS backend: list/show dataset property profiles (vendored PROPS-CANDIDATES schema 4.0) or apply one")
     add_common(sp_prof, require_dataset=False)
@@ -6241,6 +6245,8 @@ def _dispatch_zfs_backend(args, cfg: Dict[str, Any], ds: Dict[str, Any]) -> int:
                     dataset=dataset_id, src_storage=storage, dst_ds=args.dst_dataset,
                     peer_id=args.peer_id, replicator=repl,
                     interval_secs=float(args.interval_secs), dst_mountpoint=args.dst_mountpoint,
+                    retention_keep=getattr(args, "retention_keep", None),
+                    retention_dry_run=bool(getattr(args, "retention_dry_run", False)),
                 )
                 res = daemon.run_forever(max_cycles=args.max_cycles)
             finally:

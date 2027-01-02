@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -639,7 +641,12 @@ class ZfsStorageBackend:
         parent = ds_path.rsplit("/", 1)[0]
         r = self.runner.run(["zfs", "list", "-Hp", "-r", "-o", "name", parent], check=False)
         if r.returncode != 0:
-            return
+            err_l = r.stderr.lower()
+            if "does not exist" in err_l or "no such" in err_l:
+                return
+            raise BackendOpError(
+                f"Cannot check '{parent}' for interrupted restores of '{ds_path}'; "
+                f"refusing to create a new dataset: {r.stderr.strip()}")
         prefix = f"{ds_path}-prerestore-"
         olds = sorted(n.strip() for n in r.stdout.splitlines() if n.strip().startswith(prefix))
         if not olds:
@@ -1212,13 +1219,17 @@ def _safe_restore_tree(src_root: Path, dst_root: Path) -> int:
             elif stat.S_ISREG(st.st_mode):
                 if dst_item.is_dir() and not dst_item.is_symlink():
                     raise BackendOpError(f"Refusing to overwrite directory with file: {dst_item}")
-                src_fd = os.open(str(src_item), os.O_RDONLY | nofollow)
                 try:
-                    dst_fd = os.open(
-                        str(dst_item),
-                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow,
-                        stat.S_IMODE(st.st_mode) or 0o644,
-                    )
+                    existing = os.lstat(dst_item)
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None and not stat.S_ISREG(existing.st_mode):
+                    raise BackendOpError(f"Refusing to overwrite non-regular restore destination: {dst_item}")
+                src_fd = os.open(str(src_item), os.O_RDONLY | nofollow)
+                tmp_path = None
+                try:
+                    # Replace only after a complete copy so an interrupted restore keeps the old file.
+                    dst_fd, tmp_path = tempfile.mkstemp(prefix=".ks-restore-", dir=str(cur_dst))
                     try:
                         while True:
                             chunk = os.read(src_fd, 262144)
@@ -1230,18 +1241,43 @@ def _safe_restore_tree(src_root: Path, dst_root: Path) -> int:
                                 if written <= 0:
                                     raise BackendIOError(f"Short/zero write restoring {dst_item}")
                                 view = view[written:]
+                        if existing is not None:
+                            current = os.fstat(dst_fd)
+                            if (existing.st_uid, existing.st_gid) != (current.st_uid, current.st_gid):
+                                os.fchown(dst_fd, existing.st_uid, existing.st_gid)
                         try:
                             os.fchmod(dst_fd, stat.S_IMODE(st.st_mode) or 0o644)
                         except OSError:
                             pass
+                        if existing is not None and hasattr(os, "listxattr"):
+                            try:
+                                old_xattrs = {n: os.getxattr(dst_item, n, follow_symlinks=False)
+                                              for n in os.listxattr(dst_item, follow_symlinks=False)}
+                            except OSError as e:
+                                if e.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                                    raise
+                                old_xattrs = None
+                            if old_xattrs is not None:
+                                for n in os.listxattr(dst_fd):
+                                    if n not in old_xattrs:
+                                        os.removexattr(dst_fd, n)
+                                for n, value in old_xattrs.items():
+                                    os.setxattr(dst_fd, n, value)
                     finally:
                         os.close(dst_fd)
+                    try:
+                        os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+                    except (OSError, NotImplementedError):
+                        pass
+                    os.replace(tmp_path, dst_item)
+                    tmp_path = None
                 finally:
                     os.close(src_fd)
-                try:
-                    os.utime(str(dst_item), ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
-                except (OSError, NotImplementedError):
-                    pass
+                    if tmp_path is not None:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
                 copied += 1
             else:
                 raise BackendOpError(f"Refusing to restore special file: {src_item}")
@@ -1280,7 +1316,7 @@ class ZfsPitrBackend:
         gen = int(rec.get("generation", 0)) if rec else 0
         return epoch, gen
 
-    def _list_raw_snapshots(self) -> List[Dict[str, Any]]:
+    def _list_raw_snapshots(self, physical_order: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         ds_path = self.storage.dataset_path(self.dataset)
         if not self.storage.dataset_exists(ds_path):
             return []
@@ -1328,13 +1364,16 @@ class ZfsPitrBackend:
                 "referenced_bytes": int(parts[3]) if parts[3].isdigit() else 0,
                 "clones": clones,
             })
+        if physical_order is not None:
+            # Default zfs list order follows snapshot creation on disk.
+            physical_order.extend(s["name"] for s in snaps)
         snaps.sort(key=lambda s: (s["created_epoch"], s["short_name"]), reverse=True)
         return snaps
 
-    def _get_holds(self, snap_full: str) -> List[str]:
+    def _get_holds(self, snap_full: str, fail_closed: bool = False):
         r = self.runner.run(["zfs", "holds", "-H", snap_full], check=False)
         if r.returncode != 0:
-            return []
+            return None if fail_closed else []
         tags: List[str] = []
         for line in r.stdout.splitlines():
             parts = line.split("\t")
@@ -1562,7 +1601,10 @@ class ZfsPitrBackend:
             clone_name = f"{ds_path}-restore-{uuid.uuid4().hex[:8]}"
             tmp_mnt = tempfile.mkdtemp(prefix="ks-zfs-restore-")
             clone_created = False
+            clone_attempted = False
+            restore_error = None
             try:
+                clone_attempted = True
                 self.runner.run([
                     "zfs", "clone",
                     "-o", "readonly=on",
@@ -1585,25 +1627,99 @@ class ZfsPitrBackend:
                     "entries_restored": copied,
                     "verified": True,
                 }
+            except BaseException as e:
+                restore_error = e
+                raise
             finally:
-                if clone_created:
-                    self.runner.run(["zfs", "unmount", clone_name], check=False)
-                    self.runner.run(["zfs", "destroy", clone_name], check=False)
-                shutil.rmtree(tmp_mnt, ignore_errors=True)
+                cleanup_error = None
+                pending = restore_error
+                try:
+                    if not clone_created and clone_attempted:
+                        # A timeout can occur after ZFS created the uniquely named clone.
+                        probe = self.runner.run(["zfs", "list", "-H", "-o", "name", clone_name], check=False)
+                        if probe.returncode == 0:
+                            origin = self.runner.run(["zfs", "get", "-Hp", "-o", "value", "origin", clone_name], check=False)
+                            clone_created = origin.returncode == 0 and origin.stdout.strip() == snap["name"]
+                            if not clone_created:
+                                cleanup_error = f"Cannot verify ownership of temporary clone '{clone_name}'"
+                        elif not ("does not exist" in probe.stderr.lower() or "no such" in probe.stderr.lower()):
+                            cleanup_error = f"Cannot determine whether temporary clone '{clone_name}' exists"
+                    if clone_created:
+                        self.runner.run(["zfs", "unmount", clone_name], check=False)
+                        dr = self.runner.run(["zfs", "destroy", clone_name], check=False)
+                        if dr.returncode != 0:
+                            probe = self.runner.run(["zfs", "list", "-H", "-o", "name", clone_name], check=False)
+                            if probe.returncode == 0 or not (
+                                "does not exist" in probe.stderr.lower() or "no such" in probe.stderr.lower()
+                            ):
+                                cleanup_error = f"Failed to remove temporary restore clone '{clone_name}': {dr.stderr.strip()}"
+                except Exception as e:
+                    cleanup_error = f"Failed to clean up temporary restore clone '{clone_name}': {e}"
+                if cleanup_error is None:
+                    shutil.rmtree(tmp_mnt, ignore_errors=True)
+                else:
+                    # Never recursively delete a mount point while its snapshot clone may still be mounted.
+                    msg = f"{cleanup_error}; temporary mount point kept at {tmp_mnt}"
+                    if pending is not None:
+                        pending.add_note(msg)
+                    else:
+                        raise BackendOpError(msg)
 
         # Forward-commit in-place restore: preserves pre-restore history & rolls back on swap failure!
         mnt = self.storage.get_prop(ds_path, "mountpoint")
         ts = _now_utc().strftime("%Y%m%dT%H%M%SZ")
+        original_mounted = self.storage.get_prop(ds_path, "mounted")
+        original_readonly = self.storage.get_prop(ds_path, "readonly")
+        if original_readonly not in ("on", "off"):
+            raise BackendOpError(f"Cannot read readonly state of '{ds_path}'; refusing in-place restore")
+        original_guid = self.storage.get_prop(ds_path, "guid")
+        if not original_guid or original_guid == "-":
+            raise BackendOpError(f"Cannot read GUID of '{ds_path}'; refusing in-place restore")
         pre_snap = make_snapshot_name(ds_path, f"ks-pre-restore-e{epoch}-{ts}")
-        self.runner.run(["zfs", "snapshot", "-o", f"org.keelstate:epoch={epoch}", pre_snap])
+        # A retry within the same second must preserve the previous pre-restore snapshot.
+        self.storage._create_snapshot_unique(pre_snap, ["-o", f"org.keelstate:epoch={epoch}"])
         old_ds = f"{ds_path}-prerestore-{uuid.uuid4().hex[:8]}"
-        if self.storage.get_prop(ds_path, "mounted") == "yes":
-            self.runner.run(["zfs", "unmount", ds_path])
-        self.runner.run(["zfs", "rename", ds_path, old_ds])
-        created_replacement = False
+        renamed = False
+        initial_error = None
         try:
+            if original_mounted == "yes":
+                self.runner.run(["zfs", "unmount", ds_path])
+            self.runner.run(["zfs", "rename", ds_path, old_ds])
+            renamed = True
+        except (Exception, KeyboardInterrupt) as e:
+            initial_error = e
+        if initial_error is not None:
+            # Commands may complete even when the caller times out or is interrupted.
+            try:
+                old = self.runner.run(["zfs", "get", "-Hp", "-o", "value", "guid", old_ds], check=False)
+                current = self.runner.run(["zfs", "get", "-Hp", "-o", "value", "guid", ds_path], check=False)
+                if old.returncode == 0 and old.stdout.strip() == original_guid and current.returncode != 0 and (
+                        "does not exist" in current.stderr.lower()):
+                    renamed = True
+                elif current.returncode == 0 and current.stdout.strip() == original_guid:
+                    if original_mounted == "yes":
+                        mounted = self.runner.run(
+                            ["zfs", "get", "-Hp", "-o", "value", "mounted", ds_path], check=False)
+                        if mounted.returncode == 0 and mounted.stdout.strip() == "no":
+                            remount = self.runner.run(["zfs", "mount", ds_path], check=False)
+                            if remount.returncode != 0:
+                                initial_error.add_note(
+                                    f"Could not remount original dataset '{ds_path}': {remount.stderr.strip()}")
+                else:
+                    initial_error.add_note(
+                        f"Cannot determine state of '{ds_path}' and '{old_ds}'; neither dataset was changed")
+            except Exception as probe_error:
+                initial_error.add_note(f"Could not restore original dataset state: {probe_error}")
+            if not renamed:
+                raise initial_error
+        created_replacement = False
+        clone_attempted = False
+        old_snap_ref = f"{old_ds}@{snap['short_name']}"
+        try:
+            if initial_error is not None:
+                raise initial_error
             self.runner.run(["zfs", "set", "canmount=noauto", "readonly=on", "mountpoint=none", old_ds])
-            old_snap_ref = f"{old_ds}@{snap['short_name']}"
+            clone_attempted = True
             self.runner.run([
                 "zfs", "clone",
                 "-o", "readonly=off",
@@ -1616,14 +1732,33 @@ class ZfsPitrBackend:
             self.runner.run(["zfs", "promote", ds_path])
             self.storage._ensure_key_loaded(self.dataset, ds_path, self.master_key)
             self.runner.run(["zfs", "mount", ds_path])
-        except Exception:
+        except (Exception, KeyboardInterrupt):
+            if not created_replacement and clone_attempted:
+                # A timeout can occur after the replacement clone was created.
+                try:
+                    current = self.runner.run(
+                        ["zfs", "get", "-Hp", "-o", "value", "origin", ds_path], check=False)
+                    if current.returncode == 0 and current.stdout.strip() == old_snap_ref:
+                        created_replacement = True
+                    elif current.returncode == 0 or "does not exist" not in current.stderr.lower():
+                        sys.exc_info()[1].add_note(
+                            f"Cannot verify ownership of replacement dataset '{ds_path}'; leaving it unchanged")
+                except Exception as probe_error:
+                    sys.exc_info()[1].add_note(
+                        f"Could not check replacement dataset '{ds_path}': {probe_error}")
             if created_replacement:
                 self.runner.run(["zfs", "unmount", ds_path], check=False)
                 self.runner.run(["zfs", "promote", old_ds], check=False)
                 self.runner.run(["zfs", "destroy", ds_path], check=False)
-            self.runner.run(["zfs", "rename", old_ds, ds_path], check=False)
-            self.runner.run(["zfs", "set", f"mountpoint={mnt}", "readonly=off", ds_path], check=False)
-            self.runner.run(["zfs", "mount", ds_path], check=False)
+            rb = self.runner.run(["zfs", "rename", old_ds, ds_path], check=False)
+            if rb.returncode != 0:
+                # The canonical name may still refer to the incomplete replacement.
+                sys.exc_info()[1].add_note(
+                    f"Restore rollback could not rename '{old_ds}' back to '{ds_path}': {rb.stderr.strip()}")
+                raise
+            self.runner.run(["zfs", "set", f"mountpoint={mnt}", f"readonly={original_readonly}", ds_path], check=False)
+            if original_mounted == "yes":
+                self.runner.run(["zfs", "mount", ds_path], check=False)
             raise
         fwd_snap = self.storage._next_snap_name(ds_path, "restore", epoch, gen + 1)
         fwd_snap = self.storage._create_snapshot_unique(fwd_snap, [
@@ -1657,6 +1792,12 @@ class ZfsPitrBackend:
         self._verify_epoch(expected_epoch)
         if not unsafe_grace and int(grace_secs) < 60:
             raise BackendConfigError("grace_secs < 60 requires unsafe_grace=True")
+        for label, value in (("keep_daily", keep_daily), ("keep_weekly", keep_weekly)):
+            if int(value) < 0:
+                raise BackendConfigError(f"{label} must be >= 0, got {value!r}")
+        if isinstance(keep_hot, (int, float)) and (not math.isfinite(keep_hot) or keep_hot < 0):
+            raise BackendConfigError(f"keep_hot must be finite and >= 0, got {keep_hot!r}")
+        _parse_duration_secs(keep_hot)
         pinned_name: Optional[str] = None
         if pin_selector:
             pin_snap = self._resolve_selector(pin_selector)
@@ -1669,13 +1810,17 @@ class ZfsPitrBackend:
         hot_window = _parse_duration_secs(keep_hot)
 
         # Restrict prune candidates strictly to managed ks-pitr-* snapshots (never manual or ks-pre-restore-*)
-        snaps = [s for s in self._list_raw_snapshots() if s["short_name"].startswith(SNAP_PREFIX)]
+        physical_order: List[str] = []
+        snaps = [s for s in self._list_raw_snapshots(physical_order) if s["short_name"].startswith(SNAP_PREFIX)]
         keep_set = set()
         if pinned_name:
             keep_set.add(pinned_name)
-        # Always keep the newest managed snapshot
+        # Always keep the newest managed snapshot, both by logical PITR time and on disk.
         if snaps:
             keep_set.add(snaps[0]["name"])
+            physical_latest = next(n for n in reversed(physical_order)
+                                   if n.split("@", 1)[-1].startswith(SNAP_PREFIX))
+            keep_set.add(physical_latest)
         daily_buckets = set()
         weekly_buckets = set()
         for s in snaps:
@@ -1698,8 +1843,8 @@ class ZfsPitrBackend:
         for s in snaps:
             if s["name"] in keep_set:
                 continue
-            holds = self._get_holds(s["name"])
-            if holds or s["clones"]:
+            holds = self._get_holds(s["name"], fail_closed=True)
+            if holds is None or holds or s["clones"]:
                 held_skipped.append(s["name"])
                 continue
             to_destroy.append(s["name"])
