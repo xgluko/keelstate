@@ -639,6 +639,29 @@ class EpochStore:
                 ) from orig_err
         raise orig_err
 
+    def _read_back_after_ambiguous_put(
+        self, dataset: str,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Read owner.json after an ambiguous conditional PUT.
+
+        The PUT may have committed even though its response was lost. If this
+        read fails too, retry it a bounded number of times so a transient read
+        error does not hide our own committed promote_id. If every read fails,
+        the outcome stays unknown and the last read error is reported, as before.
+        """
+        last: Optional[Exception] = None
+        for rb in range(4):
+            if rb:
+                time.sleep(0.3 * rb)
+            try:
+                return self.get_owner(dataset)
+            except S3AuthError:
+                raise
+            except S3RemoteTimeoutError as exc:
+                last = exc
+        assert last is not None
+        raise last
+
     def promote_epoch(
         self,
         dataset: str,
@@ -710,7 +733,7 @@ class EpochStore:
                     if st not in (500, 502, 503, 504):
                         raise failure
 
-            fresh, etag = self.get_owner(dataset)
+            fresh, etag = self._read_back_after_ambiguous_put(dataset)
             if fresh is not None and fresh.get("promote_id") == pid:
                 self.last_replaced_rec = cur
                 return fresh, etag
