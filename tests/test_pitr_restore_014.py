@@ -198,6 +198,36 @@ class RestoreFollowupTests(unittest.TestCase):
         with mock.patch.object(p, "_syncfs_fd", side_effect=AssertionError("verify-only synced")):
             self.assertTrue(self.store.restore("latest", verify_only=True)["verified"])
 
+    def test_syncfs_only_on_known_local_filesystems(self):
+        self.small_files()
+        self.store.snapshot(str(self.src))
+        for i, (fstype, expect_syncfs) in enumerate(
+            (("ext4", True), ("xfs", True), ("overlay", False), ("nfs4", False), (None, False))
+        ):
+            calls = []
+            real = p._syncfs_fd
+
+            def counting(fd):
+                calls.append(fd)
+                return real(fd)
+
+            dest = self.root / f"fs-{i}"
+            with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
+                    mock.patch.object(p, "_mount_fs_type", return_value=fstype), \
+                    mock.patch.object(p, "_syncfs_fd", side_effect=counting):
+                self.store.restore("latest", to_dir=str(dest))
+            self.assertEqual(bool(calls), expect_syncfs, fstype)
+            self.assert_same_tree(dest)
+        self.assertFalse(self.leftovers())
+
+    def test_parallel_init_failure_cleans_staging(self):
+        self.small_files()
+        self.store.snapshot(str(self.src))
+        with mock.patch.object(p._ChunkReader, "enable_parallel", side_effect=MemoryError("boom")):
+            with self.assertRaises(MemoryError):
+                self.store.restore("latest", to_dir=str(self.root / "out"))
+        self.assertFalse(self.leftovers())
+
     def test_kernel_gate_requires_linux_5_8(self):
         cases = {"5.7.19": False, "5.8.0": True, "6.12.115+": True, "4.19.0-1": False}
         for release, expected in cases.items():

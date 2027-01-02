@@ -521,10 +521,62 @@ def _open_syncfs_fd(stage_dir: str) -> Optional[int]:
         return None
     try:
         _syncfs_fd(fd)
-    except (AttributeError, OSError):
+    except (ImportError, AttributeError, OSError):
         os.close(fd)
         return None
     return fd
+
+
+# Local filesystems whose syncfs() reports writeback errors like fsync() on each file.
+# Overlay, network and unknown filesystems keep per-file fsync.
+_SYNCFS_FILESYSTEMS = frozenset({
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "tmpfs", "ramfs", "zfs", "bcachefs", "jfs", "reiserfs",
+})
+
+
+def _mount_fs_type(path):
+    """Filesystem type of the mount holding path, or None if it cannot be determined."""
+    if os.name != "posix" or not sys.platform.startswith("linux"):
+        return None
+    target = os.path.realpath(path)
+    best = -1
+    fstype = None
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                left, sep, right = line.partition(" - ")
+                if not sep:
+                    continue
+                fields = left.split()
+                other = right.split()
+                if len(fields) < 5 or not other:
+                    continue
+                mount = fields[4]
+                if "\\" in mount:
+                    # mountinfo escapes space, tab, newline and backslash as octal.
+                    decoded = bytearray()
+                    raw = os.fsencode(mount)
+                    i = 0
+                    while i < len(raw):
+                        if raw[i] == 0x5C and raw[i + 1:i + 4].isdigit() and len(raw[i + 1:i + 4]) == 3:
+                            decoded.append(int(raw[i + 1:i + 4], 8))
+                            i += 4
+                        else:
+                            decoded.append(raw[i])
+                            i += 1
+                    mount = os.fsdecode(bytes(decoded))
+                if target == mount or target.startswith(mount if mount.endswith("/") else mount + "/"):
+                    if len(mount) >= best:
+                        best = len(mount)
+                        fstype = other[0].lower()
+    except OSError:
+        return None
+    return fstype
+
+
+def _syncfs_supported_fs(path: str) -> bool:
+    """True only when the filesystem holding path is a known local filesystem."""
+    return _mount_fs_type(path) in _SYNCFS_FILESYSTEMS
 
 
 PARALLEL_RESTORE_MIN_FILES = 32
@@ -2634,15 +2686,15 @@ class PitrStore:
         reconstructed_entries: List[Dict[str, Any]] = []
         seen_out_paths: set = set()
         syncer: Optional[_RestoreSyncer] = None
+        syncfs_fd: Optional[int] = None
         try:
             chunk_reader.enable_parallel(manifest, pack_cache)
             # Keep sequential synchronization on FUSE, where concurrent fsync
             # measurements were inconsistent across different restore sizes.
             syncfs_deferred = False
-            syncfs_fd: Optional[int] = None
             if (not verify_only and os.name == "posix"
                     and len(manifest["files"]) >= PARALLEL_RESTORE_MIN_FILES
-                    and not _source_is_fuse(stage_dir)):
+                    and _syncfs_supported_fs(stage_dir)):
                 # One syncfs() flushes the whole staging filesystem and, since Linux 5.8,
                 # reports writeback errors, so it replaces the per-file fsync calls.
                 if _syncfs_reports_errors():
