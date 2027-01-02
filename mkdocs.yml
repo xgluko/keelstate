@@ -91,6 +91,8 @@ nav:
   - Experimental:
       - ZFS over ZeroFS NBD: experimental/zfs-over-nbd.md
       - ZFS crash recovery and replication: experimental/zfs-replication.md
+      - Native OpenZFS backend (opt-in): zfs-backend.md
+      - ZFS failover invariants: zfs-failover-spec.md
 
 extra:
   social:

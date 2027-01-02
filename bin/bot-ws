@@ -2203,6 +2203,32 @@ def main() -> int:
 
     cfg = load_cfg(args)
     try:
+        _bypass = getattr(args, "unsafe_bypass_epoch", False) or (
+            os.environ.get("BOT_WS_ALLOW_DIRECT_MOUNT", "").strip().lower() in ("1", "true", "yes"))
+        _guard_raw = os.environ.get("GRAIL_KS_BACKEND_GUARD", cfg.get("ks_backend_guard"))
+        _guard = _guard_raw is True or str(_guard_raw or "").strip().lower() in ("1", "true", "yes", "on")
+        if _guard and args.cmd in ("mount", "handover") and not _bypass and cfg.get("s3_endpoint") and cfg.get("s3_url"):
+            # ks_backend binding lives in the S3 owner record (absent == legacy, no check).
+            try:
+                _bkt, _pref = s3_epoch.parse_s3_url(cfg["s3_url"])
+                _rec, _ = s3_epoch.EpochStore(s3_epoch.S3Client(
+                    endpoint=cfg["s3_endpoint"], bucket=_bkt, access_key=cfg["access_key"],
+                    secret_key=cfg["secret_key"], region=cfg.get("region") or "auto", timeout=10.0,
+                ), base_prefix=_pref).get_owner(args.workspace)
+            except s3_epoch.S3EpochError:
+                # Same as cmd_mount: S3 unreachable or a non-epoch bucket; let the existing mount path decide.
+                _rec = None
+            except Exception as _e:
+                # Fail closed on unexpected errors: the owner record may bind the workspace to another backend.
+                print(json.dumps({"ok": False, "reason": "backend_binding_unreadable", "workspace": args.workspace,
+                                  "error": str(_e)[:200]}), file=sys.stderr)
+                return 4
+            _bound = _rec.get("ks_backend") if isinstance(_rec, dict) else None
+            if isinstance(_rec, dict) and (str(_rec.get("owner", "")).startswith("ks-migration:")
+                                           or (_bound and _bound != "s3_zerofs")):
+                print(json.dumps({"ok": False, "reason": "backend_mismatch", "workspace": args.workspace,
+                                  "ks_backend": _bound, "owner": _rec.get("owner")}), file=sys.stderr)
+                return 4
         if args.cmd == "mount":
             return cmd_mount(args, cfg, is_handover=False)
         if args.cmd == "handover":

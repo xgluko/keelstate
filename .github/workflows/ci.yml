@@ -135,6 +135,21 @@ jobs:
           python3 tests/test_daemon_adopt_own_promote.py
           python3 tests/test_s3_request_count.py
 
+      - name: ZFS backend and migration unit tests
+        run: |
+          python3 tests/test_zfs_backend_unit.py
+          python3 tests/test_zfs_lease_unit.py
+          python3 tests/test_zfs_round6_unit.py
+          python3 tests/test_zfs_round7_model.py
+          python3 tests/test_zfs_round8_unit.py
+          python3 tests/test_zfs_round9_unit.py
+          python3 tests/test_zfs_round11_unit.py
+          python3 tests/test_zfs_keys_fixes.py
+          python3 tests/test_zfs_dedup_rules_alignment.py
+          python3 tests/test_ks_backend_binding_unit.py
+          python3 tests/test_ks_migrate_round2.py
+          python3 tests/test_ks_migrate_round3.py
+          python3 tests/test_zfs_round17_unit.py
       - name: Security & correctness audit regression tests
         run: python3 tests/test_security_audit_fixes.py
 
