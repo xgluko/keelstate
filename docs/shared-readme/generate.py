@@ -33,12 +33,16 @@ BADGES = {
 ASSETS = ["measured-results.png", "measured-results-mobile.png", "measured-results.svg", "measured-results-mobile.svg",
           "rust-vs-python.png", "rust-vs-python-mobile.png", "rust-vs-python.svg", "rust-vs-python-mobile.svg"]
 
+BLOOD_ASSETS = ["blood-vs-rust.png", "blood-vs-rust-mobile.png", "blood-vs-rust.svg", "blood-vs-rust-mobile.svg"]
+CONDITIONAL = re.compile(r"<!-- if:blood -->\n(.*?)<!-- else -->\n(.*?)<!-- endif -->\n\n?", re.S)
+
 def dashboard_block(readme_text):
     m = re.search(re.escape(START) + r".*?" + re.escape(END), readme_text, re.S)
     return m.group(0) if m else ""
 
 def render(impl, repo, shared_images=False):
     t = (HERE / "template.md").read_text(encoding="utf-8")
+    t = CONDITIONAL.sub(lambda m: m.group(1) if impl == "blood" else m.group(2), t)
     block = (HERE / "impl" / f"{impl}.md").read_text(encoding="utf-8").strip()
     readme = repo / "README.md"
     old = readme.read_text(encoding="utf-8") if readme.exists() else ""
@@ -87,7 +91,7 @@ def main():
     readme.write_text(new, encoding="utf-8")
     if a.copy_assets and a.impl != "python" and not a.shared_images:
         dst = repo / "docs" / "assets"; dst.mkdir(parents=True, exist_ok=True)
-        for n in ASSETS:
+        for n in ASSETS + (BLOOD_ASSETS if a.impl == "blood" else []):
             shutil.copy(HERE / "assets" / n, dst / n)
     print(f"wrote {readme}")
 

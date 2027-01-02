@@ -80,6 +80,17 @@ The optional patched ZeroFS build is not shipped in releases. Its older request-
 
 Full tables and method: [benchmarks and cost model]({{PY}}docs/benchmarks.md).
 
+<!-- if:blood -->
+## Comparison: Blood vs Rust
+
+<picture>
+  <source media="(max-width: 600px)" srcset="{{ASSET}}blood-vs-rust-mobile.png">
+  <img alt="Blood vs Rust: Blood is 2.7x faster at startup and 4.1x faster at listing snapshots, uses 1.4x less peak memory and has a 7.8x smaller binary; Rust restores snapshots 2.2x faster, has 18/18 working features compared with Blood's 2/18 plus 12 partial, and uses audited cryptography." src="{{ASSET}}blood-vs-rust.png" width="100%">
+</picture>
+
+Compared with [Rust](https://github.com/xgluko/keelstate-rs), Blood starts 2.7× faster, lists snapshots 4.1× faster, uses 1.4× less peak memory and has a 7.8× smaller binary, while Rust restores snapshots 2.2× faster and implements far more features with audited cryptography. Blood's comparison with Rust is in the [Blood repository](https://github.com/xgluko/keelstate-blood#comparison-blood-vs-rust).
+
+<!-- else -->
 ## Speed: Rust vs Python
 
 <picture>
@@ -87,7 +98,9 @@ Full tables and method: [benchmarks and cost model]({{PY}}docs/benchmarks.md).
   <img alt="Rust vs Python, Keelstate v0.1.3, median latency on local mock S3: startup 19.2x to 37.4x faster in Rust; local commands 8.5x to 32.0x faster; S3/PITR commands 1.7x to 2.5x faster; peak memory 1.7x to 6.6x lower." src="{{ASSET}}rust-vs-python.png" width="100%">
 </picture>
 
-The [Rust edition](https://github.com/xgluko/keelstate-rs) starts 19.2×–37.4× faster than [Python](https://github.com/xgluko/keelstate) and uses 1.7×–6.6× less peak memory; mounted file I/O runs in the same stock ZeroFS binary in both. Exact figures: [Rust vs Python benchmarks]({{PY}}docs/readme-details.md#rust-vs-python-benchmarks). Blood's comparison with Rust is in the [Blood repository](https://github.com/xgluko/keelstate-blood#blood-implementation).
+The [Rust edition](https://github.com/xgluko/keelstate-rs) starts 19.2×–37.4× faster than [Python](https://github.com/xgluko/keelstate) and uses 1.7×–6.6× less peak memory; mounted file I/O runs in the same stock ZeroFS binary in both. Exact figures: [Rust vs Python benchmarks]({{PY}}docs/readme-details.md#rust-vs-python-benchmarks). Blood's comparison with Rust is in the [Blood repository](https://github.com/xgluko/keelstate-blood#comparison-blood-vs-rust).
+
+<!-- endif -->
 
 ## Cost model
 
