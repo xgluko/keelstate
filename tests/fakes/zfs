@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Test-only 'zfs' executable backed by tools/ks_migrate/zfs_fake.ZfsCommandFake (KS_ZFS_FAKE_ROOT)."""
+import os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.environ["KS_MIGRATE_TOOLS"])
+from zfs_fake import ZfsCommandFake
+
+argv = ["zfs"] + sys.argv[1:]
+fake = ZfsCommandFake(os.environ["KS_ZFS_FAKE_ROOT"])
+if len(argv) > 2 and argv[1] == "get":
+    args = argv[2:]
+    props = [a for a in args if a not in ("-Hp", "-o", "value")][0]
+    target = args[-1]
+    out = []
+    for p in props.split(","):
+        rc, o, e = fake.run(["zfs", "get", "-Hp", "-o", "value", p, target])
+        if rc:
+            sys.stderr.write(e); sys.exit(rc)
+        out.append(o.strip())
+    sys.stdout.write("\n".join(out) + "\n")
+    sys.exit(0)
+if len(argv) > 2 and argv[1] == "load-key":
+    sys.exit(0)
+if len(argv) > 2 and argv[1] == "create" and any(a.startswith("mountpoint=") for a in argv):
+    mp = next(a.split("=", 1)[1] for a in argv if a.startswith("mountpoint="))
+    if mp not in ("none", "legacy"):
+        fake._dir = lambda name, mp=mp: mp  # store data at the mountpoint so .zfs/snapshot is visible there
+rc, out, err = fake.run(argv, sys.stdin.buffer.read() if not sys.stdin.isatty() else None)
+sys.stdout.write(out); sys.stderr.write(err); sys.exit(rc)

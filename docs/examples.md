@@ -137,6 +137,25 @@ During an actual prune, Keelstate verifies the retained snapshots before removin
 
 Run snapshots and pruning on the host that currently owns the dataset. See [Troubleshooting](troubleshooting.md) for errors. To delete unreferenced ZeroFS segments, which is separate from PITR pruning, see [Orphan segment sweeper](orphan-sweeper.md).
 
+## Upgrading from `v0.1.3` to the upcoming 0.1.4
+
+1. Stop workloads and the fleet sync daemon, then flush and unmount all volumes on every host, using the commands in the next section.
+2. Install the current version. Existing configuration files need no changes: without a backend setting, Keelstate continues to use S3/ZeroFS, and the backend binding guard remains off by default.
+3. Run `keelstate preflight` and promote each dataset on the host that should own it.
+4. For datasets with PITR, run `keelstate history list --verify --config keelstate.json --dataset <DATASET> --json`. Optionally restore a snapshot with `--at txg:<N> --verify-only`.
+
+The storage format is unchanged. Tested on local S3 with stock ZeroFS 2.3.7, with and without PITR:
+both versions read, verify and restore the other version's S3 snapshots, including SQLite databases,
+and both can continue writing after switching. Existing CLI options and their defaults remain available;
+the new `--backend` option defaults to the configured backend or S3/ZeroFS.
+
+To roll S3-only datasets back to `v0.1.3`, stop workloads, flush and unmount, reinstall `v0.1.3`, and
+promote the datasets. Before rolling back:
+
+- Resolve any pending operator resume as described in [Troubleshooting](troubleshooting.md#rollback-to-v013-from-a-later-version).
+- `v0.1.3` has no native ZFS backend and silently ignores `backend` and `zfs` configuration settings. Before rolling back, migrate every native ZFS dataset back to S3 with the current version, and do not roll back while a migration is in progress. Remove `--backend` from scripts: `v0.1.3` rejects that option.
+- `v0.1.3` does not create the quarantine copies that the current `sweep-orphans --apply` keeps under `<prefix>_grail_meta/<dataset>/orphan-quarantine/` before deleting orphan segments. Review that directory with the current version before rolling back, and use a maintenance window for orphan sweeping.
+
 ## Compatibility between 0.1.3 development builds and `v0.1.2`
 
 Stop workloads, then flush and unmount all volumes on every host before switching versions:

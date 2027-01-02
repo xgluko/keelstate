@@ -14,6 +14,7 @@ The caller must hold the migration fence (owner = ks-migration sentinel) so no p
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import pwd
@@ -21,10 +22,11 @@ import shutil
 import signal
 import stat
 import subprocess
+import contextlib
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Iterator, Dict, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -93,6 +95,56 @@ def _write_pid_record(pid_file: str, rec: Dict[str, Any]) -> None:
         pass
 
 
+
+_REAL_POPEN = subprocess.Popen
+
+
+def _pdeathsig_preexec(parent: int) -> Callable[[], None]:
+    def _fn() -> None:
+        # Runs in the child after fork, before exec: no file on disk is executed, so a noexec /tmp is fine.
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG
+        if os.getppid() != parent:
+            os._exit(143)
+    return _fn
+
+
+class _DieWithParentPopen(_REAL_POPEN):  # type: ignore[misc,valid-type]
+    """Popen that arms PR_SET_PDEATHSIG in ZeroFS children started by zfs-migrate."""
+
+    def __init__(self, args: Any, *a: Any, **kw: Any) -> None:
+        # Every child started while a migration ZeroFS operation runs (the binary may have any name).
+        if kw.get("preexec_fn") is None and sys.platform.startswith("linux"):
+            kw["preexec_fn"] = _pdeathsig_preexec(os.getpid())
+        super().__init__(args, *a, **kw)
+
+
+@contextlib.contextmanager
+def _zerofs_dies_with_parent(lib: Any = None) -> Iterator[None]:
+    """Make ZeroFS processes started through lib (start_zerofs_pair, zerofs_flush) die with this process."""
+    lib_sp = getattr(lib, "subprocess", subprocess)
+    patched = subprocess.Popen is not _REAL_POPEN or lib_sp.Popen is not _REAL_POPEN
+    if patched or not sys.platform.startswith("linux"):
+        yield
+        return
+    subprocess.Popen = _DieWithParentPopen  # type: ignore[misc]
+    try:
+        yield
+    finally:
+        subprocess.Popen = _REAL_POPEN  # type: ignore[misc]
+
+
+def _exit_with_parent() -> None:
+    """Worker (sudo path): terminate like Ctrl-C/SIGTERM when the zfs-migrate parent dies."""
+    if not sys.platform.startswith("linux"):
+        return
+    ppid = int(os.environ.get("KS_MIGRATE_PARENT_PID") or os.getppid())
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)
+    except Exception:
+        return
+    if os.getppid() != ppid:
+        os.kill(os.getpid(), signal.SIGTERM)
+
 def _run_zerofs_op(lib: Any, cfg: Dict[str, Any], s3_url: str, zerofs_bin: str, workdir: str,
                    data_subdir: str, op: str, src_dir: Optional[str] = None,
                    dest_dir: Optional[str] = None, pid_file: Optional[str] = None) -> Dict[str, Any]:
@@ -117,54 +169,55 @@ def _run_zerofs_op(lib: Any, cfg: Dict[str, Any], s3_url: str, zerofs_bin: str, 
         if pid_file:
             _write_pid_record(pid_file, pids)
 
-    try:
-        srv_pid, mnt_pid = lib.start_zerofs_pair(zerofs_bin, cfg_path, sock_9p, sock_rpc, mnt,
-                                                 srv_log, mnt_log, read_only=read_only, access="owner",
-                                                 writeback=not read_only, sudo_mount=False,
-                                                 on_srv_started=_on_srv)
-        pids.update(srv_pid=srv_pid, mnt_pid=mnt_pid)
-        if pid_file:
-            _write_pid_record(pid_file, pids)
-        data_dir = os.path.join(mnt, data_subdir)
-        if os.path.islink(data_dir):
-            raise ZeroFsLoadError(f"ZeroFS volume {data_subdir!r} is a symlink; refusing")
-        if op == "load":
-            assert src_dir is not None
-            stats = CopyStats()
-            sync_tree(src_dir, data_dir, stats, preserve_owner=True)
-            _test_pause("in_load", {"worker_pid": os.getpid(), "srv_pid": srv_pid, "mnt_pid": mnt_pid,
-                                    "euid": os.geteuid()})
-            res: Dict[str, Any] = {"digest": tree_digest(data_dir), "stats": stats.as_dict()}
-        elif op == "verify":
-            res = {"digest": tree_digest(data_dir) if os.path.isdir(data_dir) else tree_digest(mnt)}
-        elif op == "export_existing":
-            assert dest_dir is not None
-            if os.path.isdir(data_dir) and any(os.scandir(data_dir)):
-                sync_tree(data_dir, dest_dir, preserve_owner=True)
-                has_files = any(True for _, _, files in os.walk(dest_dir) for _ in files)
-                res = {"exists": True, "has_files": has_files}
-            else:
-                res = {"exists": os.path.isdir(data_dir), "has_files": False}
-        else:
-            raise ZeroFsLoadError(f"unknown op: {op}")
-
-        if not read_only:
-            lib.fsync_tree(mnt)
-        if not lib.unmount_fuse(mnt):
-            raise ZeroFsLoadError(f"could not unmount {mnt}")
-        if not read_only:
-            lib.zerofs_flush(zerofs_bin, cfg_path, timeout=120.0)
-        return res
-    finally:
+    with _zerofs_dies_with_parent(lib):
         try:
-            lib.unmount_fuse(mnt, lazy_only=True)
-        except Exception:
-            pass
-        if mnt_pid:
-            _stop(mnt_pid, timeout=5.0)
-        if srv_pid:
-            _stop(srv_pid, timeout=20.0)
-        shutil.rmtree(rdir, ignore_errors=True)
+          srv_pid, mnt_pid = lib.start_zerofs_pair(zerofs_bin, cfg_path, sock_9p, sock_rpc, mnt,
+                                                   srv_log, mnt_log, read_only=read_only, access="owner",
+                                                   writeback=not read_only, sudo_mount=False,
+                                                   on_srv_started=_on_srv)
+          pids.update(srv_pid=srv_pid, mnt_pid=mnt_pid)
+          if pid_file:
+              _write_pid_record(pid_file, pids)
+          data_dir = os.path.join(mnt, data_subdir)
+          if os.path.islink(data_dir):
+              raise ZeroFsLoadError(f"ZeroFS volume {data_subdir!r} is a symlink; refusing")
+          if op == "load":
+              assert src_dir is not None
+              stats = CopyStats()
+              sync_tree(src_dir, data_dir, stats, preserve_owner=True)
+              _test_pause("in_load", {"worker_pid": os.getpid(), "srv_pid": srv_pid, "mnt_pid": mnt_pid,
+                                      "euid": os.geteuid()})
+              res: Dict[str, Any] = {"digest": tree_digest(data_dir), "stats": stats.as_dict()}
+          elif op == "verify":
+              res = {"digest": tree_digest(data_dir) if os.path.isdir(data_dir) else tree_digest(mnt)}
+          elif op == "export_existing":
+              assert dest_dir is not None
+              if os.path.isdir(data_dir) and any(os.scandir(data_dir)):
+                  sync_tree(data_dir, dest_dir, preserve_owner=True)
+                  has_files = any(True for _, _, files in os.walk(dest_dir) for _ in files)
+                  res = {"exists": True, "has_files": has_files}
+              else:
+                  res = {"exists": os.path.isdir(data_dir), "has_files": False}
+          else:
+              raise ZeroFsLoadError(f"unknown op: {op}")
+
+          if not read_only:
+              lib.fsync_tree(mnt)
+          if not lib.unmount_fuse(mnt):
+              raise ZeroFsLoadError(f"could not unmount {mnt}")
+          if not read_only:
+              lib.zerofs_flush(zerofs_bin, cfg_path, timeout=120.0)
+          return res
+        finally:
+          try:
+              lib.unmount_fuse(mnt, lazy_only=True)
+          except Exception:
+              pass
+          if mnt_pid:
+              _stop(mnt_pid, timeout=5.0)
+          if srv_pid:
+              _stop(srv_pid, timeout=20.0)
+          shutil.rmtree(rdir, ignore_errors=True)
 
 
 def _stage_readable_for(src: str, stage: str, uid: int, gid: int) -> None:
@@ -279,7 +332,7 @@ class ZeroFsLiveLoader:
 
         # Never leave extra_groups=None (which would inherit root's supplementary groups).
         extra_groups: List[int] = []
-        env = dict(os.environ)
+        env = dict(os.environ, KS_MIGRATE_PARENT_PID=str(os.getpid()))
         try:
             pw = pwd.getpwuid(uid)
             env["HOME"] = pw.pw_dir
@@ -355,6 +408,7 @@ class ZeroFsLiveLoader:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
         import bot_ws_lib
+        _exit_with_parent()
         req = json.loads(sys.stdin.read())
         out = _run_zerofs_op(
             bot_ws_lib, req["cfg"], req["s3_url"], req["zerofs_bin"], req["workdir"],

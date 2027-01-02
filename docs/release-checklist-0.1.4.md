@@ -14,10 +14,18 @@ Roadmap 0.1.4 item 3. Draft of 2 Jan 2027. Commits compared: Python `4cf6b52`, R
 - [ ] Every **fix** row of `parity-matrix-0.1.4.md` is closed in Rust or reclassified with a reason: wrapped CAS timeout (#53), transient marker (#55), resume reconciliation (#51), adopt own promote (#59), read-back retry (#57), sweeper quarantine (#54), Rust replayer.
 - [ ] The matrix names the final release-candidate commits of both repos.
 
+## Upgrade and rollback
+
+- [ ] On a local S3 server, upgrade from the previous release `v0.1.3` to the release candidate and roll back, with and without PITR: read, verify and restore PITR snapshots, continue writing, and check fencing. CI runs `tests/test_upgrade_rollback.py` against both `v0.1.2` and `v0.1.3`.
+- [ ] Existing S3-only configs without a backend setting still select S3/ZeroFS, with `ks_backend_guard` off.
+- [ ] Changelog and upgrade guide describe every rollback caveat, including a pending operator resume ([Troubleshooting](troubleshooting.md#rollback-to-v013-from-a-later-version)) and datasets that use native ZFS.
+
+Tested on 2 Jan 2027 between `v0.1.3` (`0d54303`) and Python `dd5a4f5`, using local rclone S3 and stock ZeroFS 2.3.7: five upgrade, rollback and installation tests passed, as did an additional check of SQLite and multi-file snapshots. Repeat on the final release candidate. See [Upgrade guide](examples.md#upgrading-from-v013-to-the-upcoming-014).
+
 ## Release rules
 
 - [ ] Python and Rust ship 0.1.4 together with the same feature set.
 - [ ] Storage format unchanged; owner.json CAS epoch fencing, PITR ring fencing and fail-closed checks unchanged.
 - [ ] Canary TXG 1 retention constraint (roadmap item 6) holds.
-- [ ] Native OpenZFS backend: PR #60 was open on 2 Jan 2027. If it lands, it is opt-in and Python-only, so it is not part of 0.1.4 unless Rust has the same backend, or it is behind a clearly marked experimental flag in both.
+- [ ] Native OpenZFS backend: PR #60 merged as `1e1f4fb`; it is opt-in and currently Python-only. It is not part of 0.1.4 unless Rust has the same backend, or it is behind a clearly marked experimental flag in both.
 - [ ] No release or tag before all boxes above are checked.
