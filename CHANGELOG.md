@@ -4,23 +4,21 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.3] - 2027-01-02
+
+> **Rust edition:** [Keelstate Rust v0.1.3](https://github.com/xgluko/keelstate-rs/releases/tag/v0.1.3) ships alongside this release with shared wire format and CLI parity (19.2×–37.4× faster startup, 8.5×–32.0× faster local metadata commands, 1.7×–2.5× faster S3/PITR operations, and 1.7×–6.6× lower Peak RSS).
+
 ### Upgrade & Rollback Notes
 - `reconcile --autostart` now restarts independent datasets concurrently. Use `--parallel 1` for sequential restarts.
 - The storage format is unchanged from `v0.1.2`. Before upgrading or rolling back, flush and unmount all volumes. `v0.1.2` does not support `reconcile --parallel`, `status --fail-on-remote-error` or `sweep-orphans`; remove these from scripts before rolling back.
 
-### Fixed
-- Fleet sync daemon: a PITR snapshot deferred by the cadence interval is now completed when the interval expires, before idle or hot-cap unmount, and for datasets left unmounted by the previous daemon (approach of the Grail fix 1c1ab32). Deferred completion does not snapshot a destination left partial by a failed or interrupted export and repairs it through the normal export path, respects priority-cadence budget pauses, bounds retries after rc=6 not_mounted, holds retries when the source is empty, keeps pending intent if the registry cannot be read around an export, and resolves the registry directory and list-form datasets like grailctl.
-- PITR snapshots no longer treat a database as a plain file when the SQLite header probe fails (for example EMFILE during parallel detection on FUSE). Resource errors retry detection serially and abort the snapshot if they persist; other read errors abort it. A database detected from its contents in the single-pass path now also excludes its `-wal`/`-shm` sidecars.
-- Parallel PITR compression and chunk decoding fall back to `os.cpu_count()` when `sched_getaffinity` fails.
-- `reconcile --p PATH` again means `--pp-bin PATH`, as before `--parallel` was added.
-- Parallel `reconcile --autostart` re-checks Class A headroom (host and per-volume limits) before admitting each concurrent restart.
-
 ### Added
 - Opt-in `keelstate sweep-orphans` for stock ZeroFS 2.3.7. Disabled by default and dry-run unless `--apply` is given; preserves referenced segments, SlateDB checkpoints, and PITR history (#35).
-- Documentation for concurrent reconciliation, orphan sweeping, PITR restore and pruning, and a troubleshooting section for their errors.
+- Documentation refreshed across quickstart, CLI reference, troubleshooting, and examples for concurrent reconciliation, orphan sweeping, PITR restore/pruning, and v0.1.3 diagnostics (#42).
 - Upgrade and rollback integration tests against pinned `v0.1.2`, with and without PITR (#38).
 
 ### Changed
+- **CLI startup caching:** `bin/grailctl` is now a thin launcher that imports `lib/grailctl_cli.py` so Python caches compiled bytecode; direct `grailctl` startup with warm cache drops from 86.4 ms to 45.0 ms (−48%, 10/10 pairs) with corrupt-cache fallback (#43).
 - Hardened `sweep-orphans` with owner and PITR epoch checks, compacted SST change detection, fresh reference checks before each deletion, continuous monthly Class A limits and an optional `--max-class-a` cap. The sweeper checks for `cryptography>=44` before contacting storage (#40).
 - PITR restore synchronizes files concurrently on local destinations and decodes large data with up to four workers. Snapshots of workspaces without known SQLite databases detect them while reading each file. History listing and pruning reuse ring verification. Prune reuses verified manifests only when the current listing confirms the same pack ETag. Storage format, encryption and restore durability are unchanged (#39).
 - PITR snapshots compress large amounts of new data in parallel and read small files on FUSE concurrently. Verification and restore reuse the downloaded pack containing the manifest (#37).
@@ -33,6 +31,7 @@ All notable changes to Keelstate are documented here. The format follows [Keep a
 - PITR documentation and CLI messages now specify `cryptography>=51.0.1`, matching `requirements.txt` and `pyproject.toml` (#34).
 
 ### Fixed
+- Fleet sync daemon: a PITR snapshot deferred by the cadence interval is now completed when the interval expires, before idle or hot-cap unmount, and for datasets left unmounted by a previous daemon. Deferred completion refuses to snapshot a destination left partial by a failed or interrupted export and repairs it through the normal export path, respects priority-cadence budget pauses, bounds retries after `rc=6 not_mounted`, holds retries when the source is empty, keeps pending intent if the registry cannot be read around an export, and resolves the registry directory and list-form datasets like `grailctl` (#44).
 - PITR snapshots and restores without the optional `cryptography` package now report `pitr_unavailable` and exit with code `3`, instead of reporting an internal error or an authentication failure (#33).
 - PITR snapshots no longer treat a database as a plain file when the SQLite header probe fails (for example EMFILE during parallel detection on FUSE). Resource errors retry detection serially and abort the snapshot if they persist; other read errors abort it. A database detected from its contents in the single-pass path now also excludes its `-wal`/`-shm` sidecars (#41).
 - Parallel PITR compression and chunk decoding, and `reconcile` worker sizing, fall back to `os.cpu_count()` when `sched_getaffinity` fails (#41).
