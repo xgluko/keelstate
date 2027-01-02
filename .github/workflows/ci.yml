@@ -233,6 +233,21 @@ jobs:
         timeout-minutes: 16
         run: python3 tests/test_upgrade_rollback.py
 
+      - name: Upgrade, rollback, and installation compatibility with v0.1.3
+        timeout-minutes: 16
+        run: |
+          set -euo pipefail
+          baseline=0d54303b49012d97abfa1316b227a6684c4c85e0
+          if ! git cat-file -e "$baseline^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$baseline" ||               git fetch --no-tags --depth=1 origin refs/tags/v0.1.3
+          fi
+          test "$(git rev-parse "$baseline^{commit}")" = "$baseline"
+          dir="$RUNNER_TEMP/keelstate-v0.1.3"
+          mkdir -p "$dir"
+          git archive "$baseline" bin lib scripts | tar -x -C "$dir"
+          trap 'rm -rf "$dir"' EXIT
+          python3 tests/test_upgrade_rollback.py --baseline-dir "$dir"
+
       - name: Prepare and build the local WAN proxy
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         shell: bash

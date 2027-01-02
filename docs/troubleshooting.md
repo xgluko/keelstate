@@ -107,6 +107,7 @@ keelstate sweep-orphans --config /path/to/keelstate.json --dataset my-dataset \
 ## Rollback to `v0.1.3` from a later version
 
 - **Rollback to v0.1.3 with a pending operator resume:** The current fleet sync daemon binds an operator resume to the epoch recorded in `resume_epoch` and keeps `resume_accept_epoch` until the volume is mounted or promoted. `v0.1.3` ignores `resume_epoch`. If `resume_accept_epoch` is still set, the older daemon can accept a later epoch that the operator did not approve, when this host owns the dataset or no owner exists. Before rolling back, stop the daemon and check the datasets in its state file (`watch-sync.json` by default). If any dataset still has `resume_accept_epoch`, either complete that resume on the current version by syncing the dataset, or, with the daemon stopped, remove `resume_accept_epoch` and set `paused_reason` to `rollback_pending_resume` for that dataset. After rolling back, check the owner and epoch before resuming it again.
+- Before rolling S3 datasets back to `v0.1.3`, see [Upgrading from v0.1.3](examples.md#upgrading-from-v013-to-the-upcoming-014). `v0.1.3` cannot serve native ZFS datasets; migrate those back to S3 first.
 
 ## Upgrade and rollback caveats (`v0.1.1 ↔ v0.1.2`)
 
