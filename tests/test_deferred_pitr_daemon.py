@@ -1002,6 +1002,92 @@ class ReviewFindingTests(unittest.TestCase):
         self.assertFalse(s.ds().get("pitr_rc6_retries"), s.ds())
         self.assertGreater(s.ops().count("export"), 6, s.ops())
 
+    def cas_timeout_setup(self, s, recover_after=None, dirty=False):
+        """Backlog whose cold promote hits an S3 timeout inside the owner CAS.
+
+        grailctl wraps that S3EpochError as rc=5 reason=epoch_promote_failed and
+        keeps the timeout text only in "error", exactly as lib/grailctl_cli.py does.
+        """
+        s.legacy_unmounted()
+        orig = s.command
+        outage = {"on": False, "failures": 0}
+
+        def command(cmd, env, timeout=120):
+            c = [str(x) for x in cmd]
+            if outage["on"] and c[0] == "fake-grailctl" and c[1] == "promote":
+                if recover_after is None or outage["failures"] < recover_after:
+                    outage["failures"] += 1
+                    s.calls.append(("promote", c))
+                    return 5, {
+                        "ok": False,
+                        "error": "S3 network/timeout error on PUT /bucket/owner.json: timed out",
+                        "exit_code": 5,
+                        "reason": "epoch_promote_failed",
+                    }
+            return orig(cmd, env, timeout)
+        s.command = command
+        s.at(5000, lambda: outage.update(on=True))
+        for k in range(30):
+            s.at(5601 + 2000 * k, (lambda i=k: s.write("dirty.txt", f"v{i}")) if dirty else None)
+        return outage
+
+    def test_backlog_cas_timeout_promote_is_not_counted(self):
+        s = self.sim
+        self.cas_timeout_setup(s)
+        s.run()
+        self.assertGreater(s.ops().count("promote"), 6, s.ops())
+        self.assertFalse(s.ds().get("pitr_rc6_retries"), s.ds())
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+
+    def test_backlog_long_cas_timeout_outage_recovers_without_pause(self):
+        s = self.sim
+        # Storage is down for 12 promote attempts, then comes back.
+        self.cas_timeout_setup(s, recover_after=12)
+        s.run()
+        self.assertGreaterEqual(s.ops().count("promote"), 12, s.ops())
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        self.assertEqual(s.snapshot, s.live)
+        self.assertNotIn("pitr_pending", s.ds())
+        self.assertNotIn("pitr_rc6_retries", s.ds())
+
+    def test_backlog_dirty_source_long_cas_timeout_outage_recovers(self):
+        s = self.sim
+        self.cas_timeout_setup(s, recover_after=12, dirty=True)
+        s.run()
+        self.assertGreaterEqual(s.ops().count("promote"), 12, s.ops())
+        self.assertFalse(s.ds().get("paused_reason"), s.ds())
+        self.assertEqual(s.snapshot, s.live)
+
+    def promote_failure_setup(self, s, rc, payload):
+        s.legacy_unmounted()
+        orig = s.command
+
+        def command(cmd, env, timeout=120):
+            c = [str(x) for x in cmd]
+            if c[0] == "fake-grailctl" and c[1] == "promote":
+                s.calls.append(("promote", c))
+                return rc, dict(payload)
+            return orig(cmd, env, timeout)
+        s.command = command
+        for k in range(30):
+            s.at(5601 + 2000 * k)
+
+    def test_backlog_wrapped_epoch_promote_failed_rc3_is_still_counted(self):
+        s = self.sim
+        self.promote_failure_setup(s, 3, {"ok": False, "reason": "epoch_promote_failed",
+                                          "error": "S3 access denied (HTTP 403) writing owner record"})
+        s.run()
+        self.assertEqual(s.ds().get("paused_reason"), "not_mounted_rc6_retry_exhausted", s.ds())
+        self.assertEqual(s.ops().count("promote"), 5, s.ops())
+
+    def test_backlog_wrapped_epoch_promote_failed_rc4_still_pauses_epoch_guard(self):
+        s = self.sim
+        self.promote_failure_setup(s, 4, {"ok": False, "reason": "epoch_promote_failed",
+                                          "error": "Concurrent promote conflict (HTTP 412)"})
+        s.run()
+        self.assertTrue(str(s.ds().get("paused_reason")).startswith("epoch_moved_during_promote"), s.ds())
+        self.assertEqual(s.ops().count("promote"), 1, s.ops())
+
 class FollowupFindingTests(unittest.TestCase):
     def setUp(self):
         self.sim = Sim()

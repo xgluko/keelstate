@@ -1179,7 +1179,13 @@ def main() -> int:
                 if prc == 5 and ("owner_check_failed" in reason or "ro_password_check_failed" in reason):
                     event = "promote_transient_retry"
                 # Timeouts and S3 errors are transient network conditions, not a dead mount.
-                transient_promote_net = prc == 124 or "s3_error" in reason or "command_timeout" in reason
+                # A CAS/S3 failure inside promote is wrapped as rc=5 reason=epoch_promote_failed
+                # (the timeout text stays in "error"), so that pair is transient storage too.
+                # rc=4 epoch conflicts never reach here; they pause as an epoch guard above.
+                transient_promote_net = (
+                    prc == 124 or "s3_error" in reason or "command_timeout" in reason
+                    or (prc == 5 and pjson.get("reason") == "epoch_promote_failed")
+                )
                 if (args.mode == "watch" and prc != 7 and event != "promote_transient_retry"
                         and not transient_promote_net
                         and (ds_st.get("pitr_force_cold") or cold_pitr_recovery)):
