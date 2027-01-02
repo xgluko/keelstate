@@ -59,6 +59,19 @@ Exit status is 0 only for `GO`.
 
 A self-comparison (same revision on both sides) should give `GO` with 0 regressions, but only with enough pairs on a quiet machine. One or two pairs are dominated by noise, especially in `fsync_4k` percentiles and the startup-sweep split.
 
+### Paired confirmation, startup-sweep split and minimum pairs
+
+The pooled thresholds above are unchanged. Calibration on 0.1.3 (A/A with 10 pairs in both cache states, and A/B against a copy whose `bin/keelstate` sleeps 40 ms before every command) added these rules on top of them:
+
+- **Paired statistics.** Runs are AB/BA pairs, so each metric also gets a paired comparison: the median of the per-pair candidate-minus-baseline differences, the number of pairs in which the candidate was worse or better, and a two-sided sign-test p-value. These are recorded under `paired` in every metric row of `summary.json`.
+- **Confirmation.** A threshold `REGRESSION` counts toward the verdict only if the paired median difference is also worse and the candidate was worse in more pairs than better. Otherwise the status is `UNCONFIRMED`, listed in `unconfirmed`, and does not fail the verdict. The status from the pooled thresholds alone is kept as `threshold_status`.
+- **Startup-sweep split.** `cold_promote_s3_*` counts only requests until `promote` returns, while the stock ZeroFS startup sweep continues afterwards. A slower `promote` lets more sweep requests land in that window: with the injected 40 ms slowdown, `cold_promote_s3_class_a` rose in both cache states while `cold_plus_sweep_s3_class_a` stayed 281. A `cold_promote_s3_*` regression is reported as `SPLIT` (listed in `split`, not counted) when `cold_plus_sweep_s3_*` for the same class did not increase: pooled median not higher, no higher maximum, and no pair in which the candidate total was higher. If the total increased, both stay regressions.
+- **Minimum pairs.** With fewer than 10 complete pairs the verdict is `INCONCLUSIVE` instead of GO/NO-GO, because A/A runs with 1-2 pairs flagged 2-11 noise regressions. `--min-pairs N` changes the minimum; use it only for smoke runs.
+
+Verdicts: `GO`, `NO-GO`, `INCONCLUSIVE`, `INVALID`. The exit status is 0 only for `GO`.
+
+Known limit: S3 counts of some phases occasionally include a background request (for example `handover_s3_class_b` 86-91, `failback_s3_class_a` 21 or 26). With zero tolerance, a median that lands on the higher value is still flagged when it happens in most pairs. Check `base_values` and `cand_values` of a flagged wire metric.
+
 ## Rust vs Python
 
 ```sh

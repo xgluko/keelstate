@@ -13,6 +13,20 @@ Rules (unchanged from the 0.1.3 scorecard):
   candidate median over the baseline median is a regression (zero tolerance).
 - Metrics ending in _mb_s or _ops_s are higher-is-better; all others lower-is-better.
 
+Calibration additions (0.1.4), which keep the thresholds above unchanged:
+- Paired statistics per metric: within each AB/BA pair the candidate is compared
+  with the baseline; the result records the median paired difference, how many
+  pairs the candidate was worse/better, and a two-sided sign-test p-value.
+- Confirmation: a threshold REGRESSION counts only if the paired median also
+  shows the candidate worse and the candidate was worse in more pairs than
+  better. Otherwise it is UNCONFIRMED and does not fail the verdict.
+- cold_promote_s3_* counts only requests until promote returns, while the stock
+  ZeroFS startup sweep continues afterwards. A slower promote lets more sweep
+  requests land in that window. Such a flag is SPLIT (not counted) when the
+  total cold_plus_sweep_s3_* for the same class did not increase.
+- Fewer than --min-pairs (default 10) complete pairs gives INCONCLUSIVE instead
+  of GO/NO-GO, because A/A runs with 1-2 pairs flag noise.
+
 Writes a machine-readable verdict (GO / NO-GO / INVALID) to DIR/scorecard.json
 unless --out is given, and prints a Markdown table.
 """
@@ -21,12 +35,18 @@ import glob
 import json
 import re
 import statistics as st
+from math import comb
 import sys
 from pathlib import Path
 
 FLOOR_PCT = 3.0
 MAD_MULTIPLIER = 2.0
 NON_METRIC_KEYS = {"bytecode_cache"}
+
+MIN_PAIRS = 10
+SPLIT_METRICS = {"cold_promote_s3_class_a": "cold_plus_sweep_s3_class_a",
+                 "cold_promote_s3_class_b": "cold_plus_sweep_s3_class_b",
+                 "cold_promote_s3_delete": "cold_plus_sweep_s3_delete"}
 
 THRESHOLDS = {
     "timing_and_rss": "regression if candidate median is worse by more than max(2*MAD_baseline/median_baseline, 3%)",
@@ -35,6 +55,11 @@ THRESHOLDS = {
     "wire": "S3 request counts (_s3_): zero tolerance, candidate median > baseline median is a regression",
     "higher_is_better_suffixes": ["_mb_s", "_ops_s"],
     "pooling": "all repeats of a side pooled; medians compared",
+    "confirmation": "a threshold REGRESSION counts only if the paired median difference is worse "
+                    "and the candidate was worse in more pairs than better; otherwise UNCONFIRMED",
+    "startup_sweep_split": "cold_promote_s3_* REGRESSION is SPLIT (not counted) if cold_plus_sweep_s3_* "
+                           "for the same class did not increase",
+    "min_pairs": MIN_PAIRS,
 }
 
 
@@ -106,6 +131,95 @@ def compare(base_runs, cand_runs):
     for k in cand_only:
         rows.append(dict(metric=k, status="MISSING", note="reported by candidate only"))
     return rows, regressions
+
+
+def sign_test_p(worse, better):
+    """Two-sided sign test; ties are dropped."""
+    n = worse + better
+    if n == 0:
+        return 1.0
+    k = min(worse, better)
+    return min(1.0, 2 * sum(comb(n, i) for i in range(k + 1)) / 2 ** n)
+
+
+def load_pairs(directory, baseline, candidate):
+    def by_id(side):
+        found = {}
+        for f in sorted(Path(directory).glob(f"{side}-r*.json")):
+            m = re.search(re.escape(side) + r"-r(\d+)\.json$", f.name)
+            if m:
+                found.setdefault(int(m.group(1)), []).append(f)
+        return found
+    fa, fb = by_id(baseline), by_id(candidate)
+    pairs, problems = [], []
+    for pid in sorted(set(fa) | set(fb)):
+        if len(fa.get(pid, [])) != 1 or len(fb.get(pid, [])) != 1:
+            problems.append(f"pair {pid}: expected one baseline and one candidate file, got "
+                            f"{len(fa.get(pid, []))} and {len(fb.get(pid, []))}")
+            continue
+        a = json.loads(fa[pid][0].read_text())["runs"]
+        b = json.loads(fb[pid][0].read_text())["runs"]
+        if not a or not b:
+            problems.append(f"pair {pid}: empty runs")
+        elif len(a) != len(b):
+            problems.append(f"pair {pid}: unequal repeats baseline={len(a)} candidate={len(b)}")
+        else:
+            pairs.append((pid, a, b))
+    return pairs, problems
+
+
+def paired_stats(pairs, metric):
+    higher = metric.endswith(("_mb_s", "_ops_s"))
+    diffs, rel = [], []
+    for _, a_rows, b_rows in pairs:
+        a = [r[metric] for r in a_rows if metric in r]
+        b = [r[metric] for r in b_rows if metric in r]
+        if not a or not b:
+            continue
+        x, y = st.median(a), st.median(b)
+        d = (x - y) if higher else (y - x)  # positive: candidate worse
+        diffs.append(d)
+        rel.append(d / x * 100 if x else (0.0 if d == 0 else None))
+    worse = sum(1 for d in diffs if d > 0)
+    better = sum(1 for d in diffs if d < 0)
+    rel_known = [r for r in rel if r is not None]
+    return dict(pairs=len(diffs), paired_median_diff=st.median(diffs) if diffs else None,
+                paired_median_worse_pct=round(st.median(rel_known), 4) if rel_known else None,
+                pairs_candidate_worse=worse, pairs_candidate_better=better,
+                pairs_tied=len(diffs) - worse - better, sign_test_p=round(sign_test_p(worse, better), 6))
+
+
+def apply_confirmation(rows, pairs):
+    by_name = {r["metric"]: r for r in rows}
+    for r in rows:
+        if r["status"] != "MISSING":
+            r["paired"] = paired_stats(pairs, r["metric"])
+            r["threshold_status"] = r["status"]
+    for r in rows:
+        if r["status"] == "MISSING":
+            continue
+        ps = r["paired"]
+        if r["status"] != "REGRESSION":
+            continue
+        paired_worse = ps["paired_median_diff"] is not None and ps["paired_median_diff"] > 0
+        consistent = ps["pairs_candidate_worse"] > ps["pairs_candidate_better"]
+        if not (paired_worse and consistent):
+            r["status"] = "UNCONFIRMED"
+            r["note"] = "threshold exceeded on pooled medians, but paired comparison does not confirm it"
+            continue
+        total = SPLIT_METRICS.get(r["metric"])
+        t = by_name.get(total) if total else None
+        tp = (t or {}).get("paired") or {}
+        total_unchanged = (t is not None and t.get("cand_median") is not None
+                           and t["cand_median"] <= t["base_median"]
+                           and t.get("base_values") is not None
+                           and max(t["cand_values"]) <= max(t["base_values"])
+                           and tp.get("pairs_candidate_worse", 1) == 0)
+        if total_unchanged:
+            r["status"] = "SPLIT"
+            r["note"] = (f"startup-sweep split: {total} did not increase "
+                         f"({t['base_median']} -> {t['cand_median']}); a slower promote shifts sweep "
+                         "requests into the cold_promote window")
 
 
 def pair_ids(files, side):
@@ -189,17 +303,20 @@ def cache_consistency(reports_by_side, requested):
     return observed, problems
 
 
-def score_dir(directory, baseline="baseline", candidate="candidate", requested=None):
+def score_dir(directory, baseline="baseline", candidate="candidate", requested=None, min_pairs=MIN_PAIRS):
     fa, ra, A = load_side(directory, baseline)
     fb, rb, B = load_side(directory, candidate)
     result = dict(schema="keelstate-scorecard-verdict/1", baseline=baseline, candidate=candidate,
-                  n_baseline=len(A), n_candidate=len(B), thresholds=THRESHOLDS,
+                  n_baseline=len(A), n_candidate=len(B), thresholds=dict(THRESHOLDS, min_pairs=min_pairs),
                   baseline_files=[Path(f).name for f in fa], candidate_files=[Path(f).name for f in fb])
     if not A or not B:
         result.update(verdict="INVALID", reason="missing runs for one or both sides", metrics=[], regressions=[])
         return result
-    rows, regressions = compare(A, B)
-    incomplete = []
+    rows, _ = compare(A, B)
+    pairs, pair_problems = load_pairs(directory, baseline, candidate)
+    apply_confirmation(rows, pairs)
+    regressions = [r["metric"] for r in rows if r["status"] == "REGRESSION"]
+    incomplete = list(pair_problems)
     if len(A) != len(B):
         incomplete.append(f"unequal repeat counts: {baseline}={len(A)} {candidate}={len(B)}")
     ids_a, ids_b = pair_ids(fa, baseline), pair_ids(fb, candidate)
@@ -217,12 +334,18 @@ def score_dir(directory, baseline="baseline", candidate="candidate", requested=N
     if len({rep.get("cache_state") for rep in ra + rb if rep.get("cache_state") is not None}) > 1:
         problems.append("runs recorded different cache states")
     result.update(cache_state=requested or "unrecorded", cache_observed_files=observed,
+                  n_pairs=len(pairs), min_pairs=min_pairs,
+                  unconfirmed=[r["metric"] for r in rows if r["status"] == "UNCONFIRMED"],
+                  split=[r["metric"] for r in rows if r["status"] == "SPLIT"],
                   cache_problems=problems, metrics=rows, regressions=regressions,
                   n_metrics=len(rows), n_regressions=len(regressions))
     problems = incomplete + problems
     result["incomplete"] = incomplete
     if problems:
         result["verdict"] = "INVALID"
+    elif len(pairs) < min_pairs:
+        result["verdict"] = "INCONCLUSIVE"
+        result["reason"] = f"{len(pairs)} complete pairs, minimum {min_pairs}"
     else:
         result["verdict"] = "NO-GO" if regressions else "GO"
     return result
@@ -230,17 +353,25 @@ def score_dir(directory, baseline="baseline", candidate="candidate", requested=N
 
 def markdown(result):
     lines = [f"cache_state={result.get('cache_state')} n baseline={result['n_baseline']} candidate={result['n_candidate']}",
-             f"| Metric | {result['baseline']} median (MAD) | {result['candidate']} median (MAD) | Delta | Threshold | Status |",
-             "|---|---:|---:|---:|---:|---|"]
+             f"| Metric | {result['baseline']} median (MAD) | {result['candidate']} median (MAD) | Delta | Threshold | Paired worse/better | Status |",
+             "|---|---:|---:|---:|---:|---:|---|"]
     for r in result["metrics"]:
         if r["status"] == "MISSING":
-            lines.append(f"| {r['metric']} | | | | | MISSING |")
+            lines.append(f"| {r['metric']} | | | | | | MISSING |")
             continue
         thr = r["threshold"] if isinstance(r["threshold"], str) else f"{r['threshold']:.2f}%"
         delta_s = "n/a" if r["delta_pct"] is None else f"{r['delta_pct']:+.2f}%"
+        ps = r.get("paired") or {}
+        paired = f"{ps.get('pairs_candidate_worse', '')}/{ps.get('pairs_candidate_better', '')}"
         lines.append(f"| {r['metric']} | {r['base_median']:.2f} ({r['base_mad']:.2f}) | "
-                     f"{r['cand_median']:.2f} ({r['cand_mad']:.2f}) | {delta_s} | {thr} | {r['status']} |")
-    lines.append(f"metrics={result.get('n_metrics', 0)} regressions={result.get('n_regressions', 0)} verdict={result['verdict']}")
+                     f"{r['cand_median']:.2f} ({r['cand_mad']:.2f}) | {delta_s} | {thr} | {paired} | {r['status']} |")
+    lines.append(f"metrics={result.get('n_metrics', 0)} regressions={result.get('n_regressions', 0)} "
+                 f"pairs={result.get('n_pairs')} verdict={result['verdict']}")
+    if result.get("reason"):
+        lines.append(f"reason: {result['reason']}")
+    for key in ("unconfirmed", "split"):
+        if result.get(key):
+            lines.append(f"{key}: " + ", ".join(result[key]))
     for p in result.get("cache_problems", []):
         lines.append(f"problem: {p}")
     return "\n".join(lines)
@@ -253,8 +384,9 @@ def main():
     ap.add_argument("--candidate", default="candidate")
     ap.add_argument("--cache-state", choices=("cached", "nocache"), default=None)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--min-pairs", type=int, default=MIN_PAIRS)
     args = ap.parse_args()
-    result = score_dir(args.dir, args.baseline, args.candidate, args.cache_state)
+    result = score_dir(args.dir, args.baseline, args.candidate, args.cache_state, args.min_pairs)
     out = Path(args.out) if args.out else Path(args.dir) / "scorecard.json"
     out.write_text(json.dumps(result, indent=1, allow_nan=False) + "\n")
     print(markdown(result))

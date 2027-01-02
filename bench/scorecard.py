@@ -82,13 +82,15 @@ def main():
     ap.add_argument("--timeout", type=int, default=300, help="seconds per benchmark run")
     ap.add_argument("--nice", type=int, default=10, help="niceness for benchmark runs (default 10)")
     ap.add_argument("--score-only", action="store_true", help="only (re)score an existing --out directory")
+    ap.add_argument("--min-pairs", type=int, default=score.MIN_PAIRS,
+                    help=f"complete pairs required for GO/NO-GO; fewer gives INCONCLUSIVE (default {score.MIN_PAIRS})")
     args = ap.parse_args()
 
     out = args.out.resolve()
     if args.score_only:
         if not out.is_dir():
             ap.error(f"no such directory {out}")
-        return finish(out, args.cache_state)
+        return finish(out, args.cache_state, args.min_pairs)
     if out.exists() and any(out.iterdir()):
         ap.error(f"output directory {out} is not empty; use a new directory so old runs are not pooled")
     out.mkdir(parents=True, exist_ok=True)
@@ -172,11 +174,11 @@ def main():
     manifest["finished"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
     manifest["loadavg_end"] = list(os.getloadavg())
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
-    return finish(out, args.cache_state)
+    return finish(out, args.cache_state, args.min_pairs)
 
 
-def finish(out, state):
-    verdict = score.score_dir(out, "baseline", "candidate", state)
+def finish(out, state, min_pairs=score.MIN_PAIRS):
+    verdict = score.score_dir(out, "baseline", "candidate", state, min_pairs)
     manifest_path = out / "manifest.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
