@@ -154,6 +154,9 @@ def compute_effective_cadence(
     min_int = int(policy["min_interval_secs"])
     max_int = int(policy["max_interval_secs"])
 
+    # Negative counters mean a corrupt or invalid usage reading. Treating them
+    # as zero would admit syncs on unknown usage, so pause instead.
+    invalid_usage = int(used_class_a) < 0 or int(used_class_b) < 0
     used_a = max(0, int(used_class_a))
     used_b = max(0, int(used_class_b))
 
@@ -176,11 +179,12 @@ def compute_effective_cadence(
         projected_b = int(used_b / frac)
 
     # 1. Hard-limit gate (pause only at true hard limit)
-    if used_a >= hard_a or used_b >= hard_b:
+    if invalid_usage or used_a >= hard_a or used_b >= hard_b:
         return {
             "admitted": False,
             "tier": "paused_hard_limit",
-            "reason": f"hard_limit_reached(a={used_a}/{hard_a},b={used_b}/{hard_b})",
+            "reason": (f"invalid_negative_usage(a={int(used_class_a)},b={int(used_class_b)})" if invalid_usage
+                       else f"hard_limit_reached(a={used_a}/{hard_a},b={used_b}/{hard_b})"),
             "lane": "priority" if is_priority else "normal",
             "configured_interval_secs": base_int,
             "effective_interval_secs": None,

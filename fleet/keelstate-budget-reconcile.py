@@ -49,6 +49,7 @@ def utc_month() -> str:
 def sum_local_ledgers(month: str):
     ta = tb = 0
     seen = set()
+    unreadable = []
     for g in LEDGER_GLOBS:
         for p in glob.glob(g):
             rp = os.path.realpath(p)
@@ -57,11 +58,25 @@ def sum_local_ledgers(month: str):
             seen.add(rp)
             try:
                 t = json.loads(Path(p).read_text(encoding="utf-8")).get("months", {}).get(month, {}).get("total", {})
-                ta += int(t.get("class_a", 0))
-                tb += int(t.get("class_b", 0))
-            except Exception:
+                a, b = int(t.get("class_a", 0)), int(t.get("class_b", 0))
+                if a < 0 or b < 0:
+                    raise ValueError("negative local usage counter")
+                ta += a
+                tb += b
+            except Exception as e:
+                # A corrupt ledger silently counted as 0 understated local usage and
+                # inflated drift while the reconcile still reported ok.
+                unreadable.append(f"{p}: {type(e).__name__}")
                 continue
+    if unreadable:
+        raise LedgerUnreadable(unreadable)
     return ta, tb
+
+
+class LedgerUnreadable(Exception):
+    def __init__(self, items):
+        super().__init__("; ".join(items))
+        self.items = items
 
 
 def sum_manifest_bytes(manifest_path: str) -> int:
@@ -118,6 +133,8 @@ def query_cf_graphql(account_id: str, token: str, month: str):
         b = row["dimensions"].get("bucketName") or "(account)"
         act = row["dimensions"].get("actionType")
         n = int(row["sum"].get("requests") or 0)
+        if n < 0:
+            raise RuntimeError("CF GraphQL returned a negative request count")
         by_b.setdefault(b, {"class_a": 0, "class_b": 0})
         if act in CLASS_A:
             tot_a += n
@@ -156,9 +173,19 @@ def main() -> int:
     ap.add_argument("--cf-by-bucket-json", default=None)
     ap.add_argument("--cf-storage-by-bucket-json", default=None)
     args = ap.parse_args()
+    for name in ("cf_class_a", "cf_class_b", "cf_storage_bytes"):
+        v = getattr(args, name)
+        if v is not None and v < 0:
+            print(json.dumps({"ok": False, "error": f"--{name.replace('_', '-')} must be >= 0 (got {v})"}))
+            return 2
 
     month = utc_month()
-    loc_a, loc_b = sum_local_ledgers(month)
+    try:
+        loc_a, loc_b = sum_local_ledgers(month)
+    except LedgerUnreadable as e:
+        print(json.dumps({"ok": False, "error": "local_ledger_unreadable", "ledgers": e.items,
+                          "hint": "repair or quarantine the corrupt r2_usage.json before reconciling"}))
+        return 2
     manifest_bytes = sum_manifest_bytes(args.manifest)
     by_bucket = None
     stor_by_bucket = None
@@ -171,13 +198,28 @@ def main() -> int:
     if out_p.is_file():
         try:
             pr = json.loads(out_p.read_text(encoding="utf-8"))
+            if not isinstance(pr, dict):
+                raise ValueError("previous reconcile record is not a JSON object")
             if pr.get("ok"):
+                # A floor record whose counters cannot be read is unusable, not zero.
+                for fld in ("cf_account_class_a", "cf_account_class_b"):
+                    if pr.get(fld) is not None and int(pr[fld]) < 0:
+                        raise ValueError(f"previous reconcile record has negative {fld}")
+                if pr.get("month") == month:
+                    int(pr.get("cf_account_class_a") or 0)
+                    int(pr.get("cf_account_class_b") or 0)
+                    prev_rec = pr
                 if pr.get("cf_storage_bytes") is not None and int(pr["cf_storage_bytes"]) > 0:
                     prev_any_month_stor = int(pr["cf_storage_bytes"])
-                if pr.get("month") == month:
-                    prev_rec = pr
-        except Exception:
-            prev_rec = None
+        except Exception as exc:
+            # The previous floor is unknown. Overwriting it with a possibly lower
+            # reading would silently drop the account-wide floor, so fail closed.
+            print(json.dumps({
+                "ok": False,
+                "error": f"previous reconcile record {out_p} is unreadable; refusing to replace the retained floor ({type(exc).__name__})",
+                "retained_previous_floor": None,
+            }))
+            return 2
 
     if args.cf_class_a is not None and args.cf_class_b is not None:
         cf_a, cf_b = args.cf_class_a, args.cf_class_b
@@ -205,6 +247,10 @@ def main() -> int:
         try:
             cf_a, cf_b, by_bucket, cf_stor, stor_by_bucket = query_cf_graphql(args.account_id, tok, month)
             source = "cf_graphql_api"
+            if cf_a < 0 or cf_b < 0 or (cf_stor is not None and cf_stor < 0):
+                print(json.dumps({"ok": False, "error": "negative Cloudflare usage or storage value",
+                                  "retained_previous_floor": bool(prev_rec)}))
+                return 2
         except Exception as e:
             print(json.dumps({
                 "ok": False,

@@ -27,6 +27,8 @@ VERIFIED_SUFFIX = ".verified"
 RESTORE_MAX_BYTES = 256 << 20
 RETAINED_SUFFIX = ".retained"
 DEFAULT_GRACE = 3600.0
+# Local clock may lead storage time by at most this much before --apply refuses.
+MAX_CLOCK_SKEW = 120.0
 SEGMENT_RE = re.compile(r"([0-9a-f]{2})/([0-9a-f]{16})/([0-9a-f]{16})")
 MANIFEST_RE = re.compile(r"([0-9]{20})\.manifest")
 SIDECAR_RE = re.compile(r"[A-Za-z0-9_.-]+[.]tar")
@@ -535,6 +537,15 @@ class Sweeper:
         marked = self.store.put_empty(qkey + VERIFIED_SUFFIX)
         require(marked, f"verification marker for {qkey} already exists; retry the command",
                 "concurrent_change", 4)
+        # Some backends (for example rclone serve s3) give a copy the source
+        # object's LastModified. In that case use the verification marker, which
+        # was just written with a direct PUT. Backends that stamp copies with the
+        # current time need no extra request.
+        if not self._fresh_storage_time(copied["mtime"]):
+            marker_key = qkey + VERIFIED_SUFFIX
+            marker = self.store.list(marker_key).get(marker_key)
+            self._check_clock(marker["mtime"] if marker is not None and marker["size"] == 0 else None,
+                              "quarantine verification marker")
         return qkey
 
     def _drop_unverified(self, qkey):
@@ -565,11 +576,54 @@ class Sweeper:
         require(good, f"restore of {key} from {qkey} could not be verified")
         return "restored" if created else "present"
 
+    def _fresh_storage_time(self, storage_mtime):
+        # Grace and retention are measured as local clock minus a storage
+        # LastModified. Whole seconds and coarser rounding (for example whole
+        # minutes) fit within MAX_CLOCK_SKEW. A missing, epoch (zero) or
+        # non-finite timestamp is not evidence of storage time.
+        if storage_mtime is None:
+            return False
+        if not math.isfinite(storage_mtime) or storage_mtime <= 0:
+            return False
+        now = self.clock()
+        return math.isfinite(now) and now - storage_mtime <= MAX_CLOCK_SKEW
+
+    def _storage_clock_trusted(self):
+        """Sample storage time with a transient, directly written object."""
+        key = self.prefix + "_grail_meta/" + self.dataset + "/orphan-sweep-clock-" + secrets.token_hex(8)
+        if not self.store.put_if_absent(key, b""):
+            return False
+        try:
+            probe = self.store.list(key).get(key)
+        finally:
+            try:
+                self.store.delete(key)
+            except Exception:
+                pass
+        return probe is not None and self._fresh_storage_time(probe["mtime"])
+
+    def _check_clock(self, storage_mtime, what):
+        # If the local clock leads storage time, young segments look old, so
+        # refuse to delete unless a fresh direct write proves otherwise.
+        require(self._fresh_storage_time(storage_mtime),
+                f"local clock is ahead of storage time or storage time is unavailable ({what}); "
+                "refusing to delete anything",
+                "clock_skew", 4)
+
     def _recover_quarantine(self, snap, refs, report, grace):
         """Restore quarantined segments that became referenced; expire old copies."""
+        listed = self.store.list(self.quarantine_root)
+        # Expiry is decided lazily: only when a copy is otherwise eligible, the
+        # storage clock is sampled with a transient probe object (see
+        # _storage_clock_trusted). None = not sampled yet.
+        clock_ok = [None]
         seg_prefix = self.root + "segments/"
         groups = {}
-        listed = self.store.list(self.quarantine_root)
+        def expiry_clock_ok():
+            if clock_ok[0] is None:
+                clock_ok[0] = self._storage_clock_trusted()
+            return clock_ok[0]
+
         markers = {k for k in listed if k.endswith(VERIFIED_SUFFIX)}
         retained = {k[:-len(RETAINED_SUFFIX)]: listed[k] for k in listed if k.endswith(RETAINED_SUFFIX)}
         # Validate the whole listing before any cleanup.
@@ -599,7 +653,8 @@ class Sweeper:
                 # Never verified (interrupted or failed verification): not a recovery source.
                 suffix = qkey[len(self.quarantine_root):].rpartition("/")[0]
                 if (self.clock() - qmeta["mtime"] >= grace
-                        and self.store.list(seg_prefix + suffix).get(seg_prefix + suffix) is None):
+                        and self.store.list(seg_prefix + suffix).get(seg_prefix + suffix) is None
+                        and expiry_clock_ok()):
                     self.store.delete(qkey)
                     report["quarantine_expired"].append(qkey)
                 else:
@@ -644,6 +699,9 @@ class Sweeper:
                     continue
                 else:
                     # Re-read state immediately before dropping a copy.
+                    if not expiry_clock_ok():
+                        self._note_quarantined(report, qkey)
+                        continue
                     fresh = self.snapshot(snap)
                     self._check_signature(snap, fresh)
                     fresh_refs, _, _, _ = self.references(fresh)

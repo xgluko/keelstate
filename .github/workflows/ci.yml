@@ -130,6 +130,8 @@ jobs:
           python3 tests/test_orphan_sweeper_faults.py
           python3 tests/test_orphan_sweeper_hardening.py
           python3 tests/test_orphan_sweeper_atomicity.py
+          python3 tests/test_sweeper_budget_properties.py
+          python3 tests/test_budget_reconcile_failclosed.py
           python3 tests/test_audit013_fixes.py
           python3 tests/test_cli_startup_launcher.py
           python3 tests/test_deferred_pitr_daemon.py
