@@ -17,6 +17,8 @@ _grailctl_impl = os.path.join(
 
 if not os.path.isfile(_grailctl_impl):
     sys.stderr.write("grailctl: CLI implementation not found: %s\n" % _grailctl_impl)
+    print('{\n  "ok": false,\n  "error": "CLI implementation not found: %s",\n  "exit_code": 6,\n  "reason": "internal_error"\n}'
+          % _grailctl_impl.replace("\\", "\\\\").replace('"', '\\"'))
     sys.exit(6)
 
 from importlib.machinery import SourceFileLoader
@@ -30,5 +32,6 @@ except Exception:
             _grailctl_code = compile(_grailctl_f.read(), _grailctl_impl, "exec", dont_inherit=True)
     except OSError as _grailctl_e:
         sys.stderr.write("grailctl: cannot read CLI implementation %s: %s\n" % (_grailctl_impl, _grailctl_e))
+        print('{\n  "ok": false,\n  "error": "cannot read CLI implementation",\n  "exit_code": 6,\n  "reason": "internal_error"\n}')
         sys.exit(6)
 exec(_grailctl_code, globals())
