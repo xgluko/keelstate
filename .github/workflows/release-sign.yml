@@ -34,6 +34,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Verify documentation review for the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            v0.1.0|v0.1.1|v0.1.2|v0.1.3)
+              echo "$RELEASE_TAG predates the documentation review gate; skipping."
+              exit 0
+              ;;
+          esac
+          bash scripts/check-release-tag.sh "$RELEASE_TAG"
+
       - name: Create source archive from the existing tag
         shell: bash
         run: |

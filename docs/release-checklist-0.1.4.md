@@ -22,6 +22,12 @@ Roadmap 0.1.4 item 3. Draft of 2 Jan 2027. Commits compared: Python `4cf6b52`, R
 
 Tested on 2 Jan 2027 between `v0.1.3` (`0d54303`) and Python `dd5a4f5`, using local rclone S3 and stock ZeroFS 2.3.7: five upgrade, rollback and installation tests passed, as did an additional check of SQLite and multi-file snapshots. Repeat on the final release candidate. See [Upgrade guide](examples.md#upgrading-from-v013-to-the-upcoming-014).
 
+## Documentation and infographics
+
+- [ ] Before tagging or publishing the release, recheck README and the shared README, documentation, dashboard and measured-results infographics, Rust vs Python and Blood vs Rust comparisons, known issues, and release notes.
+- [ ] In each released repository, commit `docs/release-review/<version>.json` with every item marked `updated` or `rechecked-unchanged`, the versions of the measurements, and current SHA-256 hashes. See [Documentation review](release-review/README.md).
+- [ ] `python3 scripts/check_release_docs.py release v0.1.4` passes for the exact release version in each released repository. No tag or release before this check passes.
+
 ## Release rules
 
 - [ ] Python and Rust ship 0.1.4 together with the same feature set.

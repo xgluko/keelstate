@@ -48,6 +48,10 @@ Thanks for helping improve Keelstate. Please follow the [Code of Conduct](CODE_O
    given `--report PATH`, leaving the recorded reports in the repository unchanged.
 5. Open a pull request against `main`, describe what changed and how you tested it, and make sure CI passes.
 
+## Preparing a release
+
+Before every release, human contributors and automated agents must recheck documentation and infographics and commit a completed review record for that exact version. Follow [the documentation review procedure](docs/release-review/README.md). Update documentation when a change affects behavior, and run `python3 scripts/check_release_docs.py ci`. Ordinary pull requests do not need a release review record.
+
 ## License
 
 By contributing, you agree that your contributions to Keelstate's own code are licensed under the [MIT License](LICENSE). Changes to the optional ZeroFS patch in `patches/` remain under AGPL-3.0. See [NOTICE](NOTICE).
