@@ -15,9 +15,11 @@ Key properties:
 from __future__ import annotations
 
 import argparse
+import datetime as _pitr_datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -606,7 +608,355 @@ def main() -> int:
             eff = max(eff, 900)
         return eff
 
+    # Deferred PITR: grailctl suppresses snapshots inside the cadence window.
+    # Keep the unfinished snapshot independent of the source dirty flags.
+    def pitr_context(ds_id: str):
+        try:
+            current_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+            datasets_cfg = current_cfg.get("datasets") or {}
+            if isinstance(datasets_cfg, list):
+                row = next((dict(d) for d in datasets_cfg if isinstance(d, dict) and d.get("id") == ds_id), {})
+            elif isinstance(datasets_cfg, dict):
+                row = datasets_cfg.get(ds_id) or {}
+            else:
+                row = {}
+            enabled = row.get("pitr_enabled", False)
+            if isinstance(enabled, str):
+                enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+            if not enabled or not row.get("pitr_source_dir"):
+                return None
+            # Same precedence as grailctl: GRAIL_REGISTRY_DIR, config, then default.
+            reg = os.environ.get("GRAIL_REGISTRY_DIR") or current_cfg.get("registry_dir")
+            if not reg:
+                host = os.environ.get("GRAIL_HOST_ID") or current_cfg.get("host_id") or os.uname().nodename
+                reg = os.path.join(tempfile.gettempdir(), f"grail-state-{os.getuid()}", str(host))
+            p = Path(reg) / "workspaces" / ds_id / "state.json"
+            vol = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(vol, dict) or not isinstance(row, dict):
+                return None
+            return row, vol
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def pitr_configured(ds_id: str) -> bool:
+        """True if PITR is enabled for the dataset, or the config cannot be read."""
+        try:
+            current_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return True
+        if not isinstance(current_cfg, dict):
+            return True
+        datasets_cfg = current_cfg.get("datasets") or {}
+        if isinstance(datasets_cfg, list):
+            row = next((d for d in datasets_cfg if isinstance(d, dict) and d.get("id") == ds_id), {})
+        elif isinstance(datasets_cfg, dict):
+            row = datasets_cfg.get(ds_id) or {}
+        else:
+            row = {}
+        if not isinstance(row, dict):
+            return False
+        enabled = row.get("pitr_enabled", False)
+        if isinstance(enabled, str):
+            enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+        return bool(enabled and row.get("pitr_source_dir"))
+
+    def now_pending_fallback() -> float:
+        return time.time()
+
+    def _pitr_num_valid(value: Any) -> bool:
+        try:
+            return value is not None and not isinstance(value, bool) and math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def _pitr_num(value: Any) -> float:
+        if isinstance(value, bool):
+            return 0.0
+        try:
+            num = float(value or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return num if math.isfinite(num) else 0.0
+
+    def pitr_pending(ds_id: str) -> Optional[float]:
+        if ds_id not in {d["dataset_id"] for d in datasets}:
+            return None
+        ctx = pitr_context(ds_id)
+        if ctx is None:
+            return None
+        row, vol = ctx
+        ds_st = state["datasets"].setdefault(ds_id, {})
+        snap = _pitr_num(vol.get("pitr_last_snapshot_ts"))
+        marker = ds_st.get("pitr_pending")
+        if isinstance(marker, dict):
+            if marker.get("baseline_unknown"):
+                # Baseline could not be read around the export. Only a snapshot taken
+                # at or after the pending intent proves completion.
+                since_ok = _pitr_num_valid(marker.get("since"))
+                if snap and since_ok and snap >= _pitr_num(marker.get("since")):
+                    ds_st.pop("pitr_pending", None)
+                    ds_st.pop("pitr_retry_ts", None)
+                    ds_st.pop("pitr_failures", None)
+                    ds_st.pop("pitr_rc6_retries", None)
+                    ds_st.pop("pitr_force_cold", None)
+                else:
+                    return _pitr_num(marker.get("since")) or now_pending_fallback()
+            elif (
+                snap > _pitr_num(marker.get("snapshot_before"))
+                and _pitr_num_valid(marker.get("snapshot_before"))
+            ):
+                ds_st.pop("pitr_pending", None)
+                ds_st.pop("pitr_retry_ts", None)
+                ds_st.pop("pitr_failures", None)
+                ds_st.pop("pitr_rc6_retries", None)
+                ds_st.pop("pitr_force_cold", None)
+            else:
+                return _pitr_num(marker.get("since")) or now_pending_fallback()
+        # Discover work left by the previous daemon, including already unmounted volumes.
+        # A flush happens before its snapshot hook; flushed_at is truncated to seconds.
+        try:
+            flushed = vol.get("flushed_at")
+            if flushed:
+                ft = _pitr_datetime.datetime.fromisoformat(str(flushed)).timestamp()
+                if not snap or ft > snap:
+                    return ft
+        except (ValueError, TypeError, OverflowError):
+            pass
+        return None
+
+    def pitr_retry(ds_id: str, reason: str, rc: Optional[int] = None) -> None:
+        ds_st = state["datasets"].setdefault(ds_id, {})
+        n = int(ds_st.get("pitr_failures") or 0) + 1
+        ds_st["pitr_failures"] = n
+        delay = min(900, 60 * (2 ** min(n - 1, 4)))
+        ds_st["pitr_retry_ts"] = time.time() + delay
+        log_event(log_path, {"event": "pitr_deferred_retry", "dataset": ds_id, "reason": reason, "rc": rc, "retry_in_s": delay})
+        save_state(state_path, state)
+
+    def export_journal_open(ds_id: str) -> bool:
+        # An interrupted export leaves in-progress.json until the next export rolls it back.
+        try:
+            override = os.environ.get("GRAIL_EXPORT_JOURNAL_DIR")
+            root = Path(override) if override else Path(args.manifest).resolve().parent / "state" / "export-journal"
+            base = root / ds_id / "in-progress.json"
+            try:
+                base.stat()
+            except FileNotFoundError:
+                return False
+            return True
+        except OSError:
+            return True
+
+    def pitr_budget_ok() -> bool:
+        return pitr_cycle_budget
+
+
+
+    def count_dead_mount_retry(ds_id: str, ds_st: Dict[str, Any]) -> bool:
+        # Dead mount: rc=6 recovery keeps failing or finding the volume unmounted.
+        tries = int(ds_st.get("pitr_rc6_retries") or 0) + 1
+        ds_st["pitr_rc6_retries"] = tries
+        if tries >= 5:
+            ds_st["paused_reason"] = "not_mounted_rc6_retry_exhausted"
+            ds_st["paused_at"] = int(time.time())
+            save_state(state_path, state)
+            log_event(log_path, {"event": "paused_fenced_after_flush", "dataset": ds_id, "reason": ds_st["paused_reason"]})
+            return True
+        save_state(state_path, state)
+        return False
+
+    def finish_pitr(ds_id: str, before_unmount: bool = False) -> bool:
+        pending = pitr_pending(ds_id)
+        if pending is None:
+            return True
+        ds_st = state["datasets"].setdefault(ds_id, {})
+        if ds_st.get("paused_reason") or not pitr_budget_ok():
+            return False
+        if ds_st.get("pitr_export_inconsistent") or export_journal_open(ds_id):
+            if not ds_st.get("pitr_export_inconsistent"):
+                ds_st["pitr_export_inconsistent"] = True
+                save_state(state_path, state)
+            return False
+        if ds_st.get("pitr_empty_hold"):
+            return False
+        if ds_id in priority_ids and priority_cadence().get("status") == "paused":
+            return False
+        now = time.time()
+        if now < (_pitr_num(ds_st.get("pitr_retry_ts"))):
+            return False
+        ctx0 = pitr_context(ds_id)
+        if ctx0 is None:
+            pitr_retry(ds_id, "pitr_context_unavailable")
+            return False
+        row, vol = ctx0
+        snap = _pitr_num(vol.get("pitr_last_snapshot_ts"))
+        interval = int(_pitr_num(row.get("pitr_interval_secs", 0)))
+        if not before_unmount and snap and now - snap < interval:
+            return False
+        ds_st.setdefault("pitr_pending", {"since": pending, "snapshot_before": snap})
+        save_state(state_path, state)
+
+        live_mounted = vol.get("status") == "mounted" and not ds_st.get("pitr_force_cold")
+        if live_mounted and not before_unmount:
+            probe_rc, probe = run_json_cmd([args.grailctl, "status", "--config", args.config, "--dataset", ds_id, "--json"], env=env, timeout=30)
+            if probe_rc == 0 and probe.get("mounted") is False:
+                live_mounted = False
+                # Stale mounted registry entry: treat recovery like the rc=6 dead-mount case.
+                ds_st["pitr_force_cold"] = True
+        if not live_mounted:
+            if before_unmount:
+                return False
+            nonlocal cold_recovery_done
+            if cold_recovery_done:
+                return False
+            cold_recovery_done = True
+            # Reuse the normal guarded promote/export path and hot-mount limits.
+            ds = next(d for d in datasets if d["dataset_id"] == ds_id)
+            res = sync_one(ds, now)
+            if pitr_pending(ds_id) is None:
+                return True
+            if res.get("action") != "synced":
+                if ds_st.get("pitr_force_cold") and res.get("action") == "export_failed":
+                    if ds_st.get("paused_reason") == "not_mounted_rc6_retry_exhausted":
+                        return False
+                pitr_retry(ds_id, str(res.get("action") or "sync_failed"))
+                return False
+            # An unchanged export deliberately skips its flush hook.
+            ctx = pitr_context(ds_id)
+            if ctx is None:
+                return False
+            row, vol = ctx
+            if vol.get("status") != "mounted":
+                if ds_st.get("pitr_force_cold") and count_dead_mount_retry(ds_id, ds_st):
+                    return False
+                pitr_retry(ds_id, "volume_not_mounted")
+                return False
+            snap = _pitr_num(vol.get("pitr_last_snapshot_ts"))
+            ds_st.setdefault("pitr_pending", {"since": pending, "snapshot_before": snap})
+
+        safe, reason, status = check_standby_epoch_guard(args.grailctl, args.config, ds_id, host_id, ds_st, env)
+        if (not safe and ds_st.get("resume_accept_epoch") and reason.startswith("epoch_moved_externally")
+                and status.get("r2_owner") in (None, host_id)):
+            safe = True
+        if ds_st.get("resume_accept_epoch") and safe and status.get("r2_owner") in (None, host_id):
+            if status.get("r2_epoch") is not None:
+                ds_st["known_epoch"] = status.get("r2_epoch")
+            ds_st.pop("resume_accept_epoch", None)
+        if not safe:
+            if status.get("_transient"):
+                pitr_retry(ds_id, reason)
+            else:
+                ds_st["paused_reason"] = reason
+                ds_st["paused_at"] = int(now)
+                save_state(state_path, state)
+                log_event(log_path, {"event": "paused_epoch_guard", "dataset": ds_id, "reason": reason})
+            return False
+        epoch = vol.get("epoch")
+        if (
+            epoch is None
+            or status.get("r2_epoch") != epoch
+            or status.get("r2_owner") != host_id
+            or vol.get("host_id") != host_id
+        ):
+            ds_st["paused_reason"] = f"pitr_epoch_mismatch:local={epoch},r2={status.get('r2_epoch')}"
+            ds_st["paused_at"] = int(now)
+            save_state(state_path, state)
+            log_event(log_path, {"event": "paused_epoch_guard", "dataset": ds_id, "reason": ds_st["paused_reason"]})
+            return False
+
+        cmd = [args.grailctl, "flush", "--config", args.config, "--dataset", ds_id,
+               "--epoch", str(int(epoch)), "--json"]
+        if args.cheap_flags:
+            cmd.append("--skip-owner-update")
+        if before_unmount:
+            # Bypass only the cadence gate; keep zero-delta suppression.
+            cmd += ["--pitr-interval-secs", "0"]
+        rc, out = run_json_cmd(cmd, env=env, timeout=60 if before_unmount else 300)
+        flush_err = str(out.get("reason") or out.get("error") or "")
+        flush_reason = str(out.get("reason") or "")
+        stale_not_mounted = rc == 6
+        specific_not_mounted = rc == 6 and flush_reason == "not_mounted"
+        if specific_not_mounted:
+            prc, pst = run_json_cmd([args.grailctl, "status", "--config", args.config, "--dataset", ds_id, "--json"], env=env, timeout=30)
+            owner_ok = (
+                prc == 0
+                and not pst.get("_transient")
+                and pst.get("r2_ok") is True
+                and pst.get("r2_owner") == host_id
+                and epoch is not None
+                and pst.get("r2_epoch") == epoch
+                and vol.get("host_id") == host_id
+            )
+            tries = int(ds_st.get("pitr_rc6_retries") or 0)
+            if owner_ok and tries < 5:
+                ds_st["pitr_rc6_retries"] = tries + 1
+                ds_st["pitr_force_cold"] = True
+                pitr_retry(ds_id, "not_mounted_rc6", rc)
+                return False
+            if owner_ok and tries >= 5:
+                ds_st["paused_reason"] = "not_mounted_rc6_retry_exhausted"
+                ds_st["paused_at"] = int(time.time())
+                save_state(state_path, state)
+                log_event(log_path, {"event": "paused_fenced_after_flush", "dataset": ds_id, "rc": rc, "reason": ds_st["paused_reason"]})
+                return False
+        if rc == 4 or stale_not_mounted:
+            ds_st["paused_reason"] = "fenced_after_flush:pitr" if rc == 4 else "fenced_after_flush:not_mounted_rc6"
+            ds_st["paused_at"] = int(time.time())
+            save_state(state_path, state)
+            log_event(log_path, {"event": "paused_fenced_after_flush", "dataset": ds_id, "rc": rc})
+            return False
+        pitr = out.get("pitr") or {}
+        if rc == 0 and pitr.get("skipped") and pitr.get("reason") == "source_empty":
+            # Empty source is a safety refusal, not a transient failure. Do not
+            # remount and retry forever; wait until a later successful export.
+            ds_st["pitr_empty_hold"] = True
+            ds_st.pop("pitr_retry_ts", None)
+            log_event(log_path, {"event": "pitr_deferred_empty_hold", "dataset": ds_id, "reason": "source_empty"})
+            save_state(state_path, state)
+            return False
+        ctx = pitr_context(ds_id)
+        after = _pitr_num(ctx[1].get("pitr_last_snapshot_ts") or 0.0) if ctx else 0.0
+        ok = (
+            rc == 0 and pitr.get("ok") is True
+            and (not pitr.get("skipped") or pitr.get("reason") == "unchanged")
+            and after > 0 and after >= now
+        )
+        if ok:
+            ds_st.pop("pitr_pending", None)
+            ds_st.pop("pitr_retry_ts", None)
+            ds_st.pop("pitr_failures", None)
+            ds_st.pop("pitr_rc6_retries", None)
+            ds_st.pop("pitr_force_cold", None)
+            if pitr_pending(ds_id) is not None:
+                ok = False
+                ds_st["pitr_pending"] = {"since": pending, "snapshot_before": after}
+        if ok:
+            log_event(log_path, {"event": "pitr_deferred_done", "dataset": ds_id,
+                                 "before_unmount": before_unmount,
+                                 "result": "unchanged" if pitr.get("skipped") else "snapshot"})
+            save_state(state_path, state)
+            return True
+        pitr_retry(ds_id, str(pitr.get("reason") or "snapshot_failed"), rc)
+        return False
+
     def unmount_ds(ds_id: str) -> bool:
+        ds_st_u = state["datasets"].setdefault(ds_id, {})
+        if args.mode == "watch" and (ds_st_u.get("pitr_export_inconsistent") or export_journal_open(ds_id)):
+            # Do not flush or unmount a destination that a failed export may have left partial.
+            log_event(log_path, {"event": "unmount_blocked_partial_export", "dataset": ds_id})
+            probe_rc, probe = run_json_cmd([args.grailctl, "status", "--config", args.config, "--dataset", ds_id, "--json"], env=env, timeout=30)
+            # Preserve the cached mount unless status explicitly confirms the volume is gone.
+            if probe_rc == 0 and probe.get("mounted") is False:
+                ds_st_u["mounted"] = False
+            else:
+                ds_st_u["mounted"] = True
+            save_state(state_path, state)
+            return False
+        if args.mode == "watch":
+            # Snapshot the current durable copy before losing access to a mounted volume.
+            # A PITR failure remains pending and must not prevent required eviction;
+            # grailctl unmount still performs its own mandatory durability checks.
+            finish_pitr(ds_id, before_unmount=True)
         # Never pass --force: a failed flush must leave the volume mounted so data is not dropped.
         urc, ujson = run_json_cmd([args.grailctl, "unmount", "--config", args.config, "--dataset", ds_id, "--json"], env=env, timeout=60)
         reason = str(ujson.get("reason") or ujson.get("error") or "")
@@ -632,6 +982,14 @@ def main() -> int:
         ds_st = state["datasets"].setdefault(ds_id, {})
         if ds_st.get("paused_reason"):
             return {"dataset_id": ds_id, "action": "skipped_paused", "reason": ds_st["paused_reason"]}
+        if args.mode == "watch":
+            pitr_initial = pitr_context(ds_id)
+            legacy = pitr_pending(ds_id)
+            if legacy is not None and pitr_initial is not None:
+                ds_st.setdefault("pitr_pending", {
+                    "since": legacy,
+                    "snapshot_before": _pitr_num(pitr_initial[1].get("pitr_last_snapshot_ts") or 0.0),
+                })
         if now < float(ds_st.get("next_retry_ts", 0) or 0):
             return {"dataset_id": ds_id, "action": "backoff", "next_retry_ts": ds_st.get("next_retry_ts")}
 
@@ -659,6 +1017,8 @@ def main() -> int:
 
         # Promote only if not currently mounted locally
         if not st_json.get("mounted"):
+            if ds_st.get("mounted") and (ds_st.get("pitr_export_inconsistent") or export_journal_open(ds_id)):
+                ds_st["mounted"] = False
             hot = active_mounts_map()
             blocked_lru = set()
             while len(hot) >= args.max_hot_mounts:
@@ -703,6 +1063,8 @@ def main() -> int:
                 event = "promote_failed"
                 if prc == 5 and ("owner_check_failed" in reason or "ro_password_check_failed" in reason):
                     event = "promote_transient_retry"
+                if args.mode == "watch" and ds_st.get("pitr_force_cold") and prc != 7:
+                    count_dead_mount_retry(ds_id, ds_st)
                 log_event(log_path, {"event": event, "dataset": ds_id, "rc": prc, "reason": reason[:160]})
                 return {"dataset_id": ds_id, "action": event, "rc": prc, "error": reason[:160]}
             ds_st["known_epoch"] = pjson.get("epoch")
@@ -725,6 +1087,17 @@ def main() -> int:
                 scrub_args = ["--scrub-hash-max", str(args.scrub_hash_max)]
                 did_scrub = True
 
+        pitr_before = None
+        if args.mode == "watch":
+            # Preserve any legacy pending work before a no-op export or remount changes state.
+            pitr_before = pitr_context(ds_id)
+            legacy = pitr_pending(ds_id)
+            if legacy is not None and pitr_before is not None:
+                ds_st.setdefault("pitr_pending", {
+                    "since": legacy,
+                    "snapshot_before": _pitr_num(pitr_before[1].get("pitr_last_snapshot_ts") or 0.0),
+                })
+
         # Incremental export + single flush after pointer
         flush_cmd = f"{args.grailctl} flush --config {args.config} --dataset {{dataset}} --json" + (" --skip-owner-update" if args.cheap_flags else "")
         erc, ejson = run_json_cmd([
@@ -741,6 +1114,8 @@ def main() -> int:
             # removed after fencing. Never treat it as success; pause like rc=4.
             stale_not_mounted = "flush_barrier_failed_rc=6" in err and "not_mounted" in err
             if "fenced_after_flush" in err or "flush_barrier_failed_rc=4" in err or stale_not_mounted:
+                if args.mode == "watch":
+                    ds_st["pitr_export_inconsistent"] = True
                 ds_st["paused_reason"] = "fenced_after_flush" if not stale_not_mounted else "fenced_after_flush:not_mounted_rc6"
                 ds_st["paused_at"] = int(now)
                 ds_st["mounted"] = False
@@ -749,9 +1124,64 @@ def main() -> int:
                 return {"dataset_id": ds_id, "action": "paused_fenced_after_flush", "rc": erc}
             _note_failure(ds_st, now)
             save_state(state_path, state)
+            clean_deferral = erc == 7 or "admission_control_rc7" in err
+            published_flush_only = "flush_barrier_failed" in err and "fenced" not in err and "not_mounted" not in err
+            # source_root_missing is refused before the destination is touched.
+            pre_mutation = (
+                "source_root_missing" in err
+                or "shadow_guard_blocked" in err
+                or "promote_failed_rc=" in err
+            )
+            if args.mode == "watch" and not clean_deferral and not published_flush_only and not pre_mutation:
+                ds_st["pitr_export_inconsistent"] = True
+                if pitr_pending(ds_id) is not None or ds_st.get("pitr_pending"):
+                    ds_st.setdefault("pitr_pending", {"since": now, "snapshot_before": 0.0})
+            save_state(state_path, state)
+            if args.mode == "watch" and ds_st.get("pitr_force_cold"):
+                count_dead_mount_retry(ds_id, ds_st)
             log_event(log_path, {"event": "export_failed", "dataset": ds_id, "rc": erc})
             return {"dataset_id": ds_id, "action": "export_failed", "rc": erc, "error": ejson.get("error")}
 
+        # Record deferred/failed PITR snapshots before clearing source dirty flags.
+        if args.mode == "watch":
+            ds_st.pop("pitr_export_inconsistent", None)
+            ds_st.pop("pitr_empty_hold", None)
+            ctx = pitr_context(ds_id)
+            if (pitr_before is None or ctx is None) and pitr_configured(ds_id):
+                # Snapshot completion could not be verified; keep durable pending intent.
+                marker = ds_st.get("pitr_pending")
+                if not isinstance(marker, dict) or not marker.get("baseline_unknown"):
+                    ds_st["pitr_pending"] = {"since": now, "snapshot_before": 0.0, "baseline_unknown": True}
+            if ctx is not None and pitr_before is not None:
+                snap = _pitr_num(ctx[1].get("pitr_last_snapshot_ts") or 0.0)
+                before_snap = _pitr_num(pitr_before[1].get("pitr_last_snapshot_ts") or 0.0)
+                flushed = ctx[1].get("flushed_at")
+                flushed_changed = flushed != pitr_before[1].get("flushed_at")
+                changed = bool(
+                    ejson.get("files_copied") or ejson.get("files_deleted")
+                    or fp_before != ds_st.get("last_fp") or flushed_changed
+                )
+                legacy_pending = False
+                try:
+                    if flushed and snap:
+                        legacy_pending = _pitr_datetime.datetime.fromisoformat(str(flushed)).timestamp() > snap
+                except (ValueError, TypeError, OverflowError):
+                    pass
+                if snap > before_snap and snap >= now and not legacy_pending:
+                    ds_st.pop("pitr_pending", None)
+                    ds_st.pop("pitr_retry_ts", None)
+                    ds_st.pop("pitr_failures", None)
+                    ds_st.pop("pitr_rc6_retries", None)
+                    ds_st.pop("pitr_force_cold", None)
+                elif snap > before_snap and snap >= now:
+                    # The snapshot ran, but a later flush is still uncovered.
+                    ds_st["pitr_pending"] = {"since": now, "snapshot_before": snap}
+                elif changed or legacy_pending:
+                    marker = ds_st.get("pitr_pending")
+                    if not isinstance(marker, dict):
+                        ds_st["pitr_pending"] = {"since": now, "snapshot_before": snap}
+                    else:
+                        marker["snapshot_before"] = snap
         ds_st["failures"] = 0
         ds_st.pop("next_retry_ts", None)
         ds_st["last_sync_ts"] = now
@@ -864,6 +1294,7 @@ def main() -> int:
             except Exception:
                 pass
         ok_bud, used_a = check_budget_ok(now)
+        pitr_cycle_budget = bool(ok_bud)
         eff_interval = state.get("budget_effective_interval_secs") or args.min_sync_interval_secs
         pc = priority_cadence()
         if state.get("budget_tier") != state.get("budget_tier_logged"):
@@ -895,6 +1326,9 @@ def main() -> int:
                 ds_eff_interval = adaptive_min_interval(ds, eff_interval, now)
                 ds_debounce = args.debounce_secs
                 ds_max_dirty = args.max_dirty_age_secs
+                if ds_id in priority_ids and pc.get("status") == "paused":
+                    # A paused priority cadence also holds retries of a failed export.
+                    continue
                 if (
                     ds_id in priority_ids
                     and state.get("budget_tier") == "normal"
@@ -915,6 +1349,54 @@ def main() -> int:
                         save_state(state_path, state)
                         sync_one(ds, cur_now)
                         state["heartbeat_ts"] = time.time()
+
+        # Finish deferred snapshots even when the source has not changed again.
+        if ok_bud:
+            cold_recovery_done = False
+            for ds in datasets:
+                ds_id = ds["dataset_id"]
+                ds_st = state["datasets"].setdefault(ds_id, {})
+                if ds_st.get("paused_reason"):
+                    continue
+                if ds_st.get("pitr_export_inconsistent") or export_journal_open(ds_id):
+                    # Repair independently of pending PITR work and of an empty-source hold.
+                    if time.time() < float(ds_st.get("next_retry_ts") or 0.0):
+                        continue
+                    if ds_id in priority_ids and priority_cadence().get("status") == "paused":
+                        continue
+                    repair_ctx = pitr_context(ds_id)
+                    repair_mounted = bool(repair_ctx and repair_ctx[1].get("status") == "mounted")
+                    if not repair_mounted:
+                        if cold_recovery_done:
+                            continue
+                        cold_recovery_done = True
+                    sync_one(ds, time.time())
+                    state["heartbeat_ts"] = time.time()
+                    continue
+                pending = pitr_pending(ds_id)
+                if pending is None:
+                    continue
+                ctx_loop = pitr_context(ds_id)
+                if ctx_loop is None:
+                    continue
+                row, vol = ctx_loop
+                snap = _pitr_num(vol.get("pitr_last_snapshot_ts"))
+                interval = int(_pitr_num(row.get("pitr_interval_secs", 0)))
+                t = time.time()
+                if snap and t - snap < interval:
+                    continue
+                if t < (_pitr_num(ds_st.get("pitr_retry_ts"))):
+                    continue
+                if ds_st.get("pitr_empty_hold"):
+                    continue
+                if vol.get("status") != "mounted":
+                    if cold_recovery_done:
+                        continue
+                    if ds_st.get("first_dirty_ts"):
+                        # Let the regular debounce path synchronize newer source data.
+                        continue
+                finish_pitr(ds_id)
+                state["heartbeat_ts"] = time.time()
 
         # Idle unmount to cap Class B background polls (~96 Class B/min per warm mount).
         # Under budget pressure, unmount idle volumes sooner.
