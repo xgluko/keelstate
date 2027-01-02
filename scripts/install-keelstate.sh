@@ -42,11 +42,13 @@ echo "[install-keelstate] prefix=$PREFIX bin_dir=$BIN_LINK_DIR"
 mkdir -p "$PREFIX/bin" "$PREFIX/lib" "$PREFIX/scripts" "$BIN_LINK_DIR"
 
 # 1. Install Python engine files (idempotent atomic copy)
-for f in bin/grailctl bin/keelstate bin/bot-ws; do
-  install -m 755 "$SRC_DIR/$f" "$PREFIX/$f"
-done
+# Libraries first: bin/grailctl is a launcher for lib/grailctl_cli.py, so the implementation
+# must be in place before the launcher replaces a previous version.
 for f in "$SRC_DIR"/lib/*.py; do
   install -m 644 "$f" "$PREFIX/lib/$(basename "$f")"
+done
+for f in bin/grailctl bin/keelstate bin/bot-ws; do
+  install -m 755 "$SRC_DIR/$f" "$PREFIX/$f"
 done
 if [[ -f "$SRC_DIR/scripts/keelstate-restore-hook.sh" ]]; then
   install -m 755 "$SRC_DIR/scripts/keelstate-restore-hook.sh" "$PREFIX/scripts/keelstate-restore-hook.sh"

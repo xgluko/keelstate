@@ -18,6 +18,7 @@ from mount_guard import MountGuard
 import r2_usage as usage
 
 LOCKED_RUNTIME = (
+    ROOT / "bin" / "grailctl",
     ROOT / "lib" / "grailctl_cli.py",
     ROOT / "bin" / "bot-ws",
     ROOT / "lib" / "bot_ws_lib.py",

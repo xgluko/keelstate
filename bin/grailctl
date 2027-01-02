@@ -21,5 +21,14 @@ if not os.path.isfile(_grailctl_impl):
 
 from importlib.machinery import SourceFileLoader
 
-_grailctl_code = SourceFileLoader("grailctl_cli", _grailctl_impl).get_code("grailctl_cli")
+try:
+    _grailctl_code = SourceFileLoader("grailctl_cli", _grailctl_impl).get_code("grailctl_cli")
+except Exception:
+    # An unreadable or corrupt bytecode cache must not break the CLI: compile the source.
+    try:
+        with open(_grailctl_impl, "rb") as _grailctl_f:
+            _grailctl_code = compile(_grailctl_f.read(), _grailctl_impl, "exec", dont_inherit=True)
+    except OSError as _grailctl_e:
+        sys.stderr.write("grailctl: cannot read CLI implementation %s: %s\n" % (_grailctl_impl, _grailctl_e))
+        sys.exit(6)
 exec(_grailctl_code, globals())
