@@ -3,6 +3,8 @@
 All notable changes to Keelstate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+- Fixed: orphan sweeper apply runs compare the local clock with storage time before deleting a segment or expiring a quarantine copy. If the local clock is more than 120 seconds ahead, or storage time is unavailable, the segment is not deleted (clock_skew) and quarantine copies are kept. PITR pruning and retention are unchanged: PRUNE_HOLD must remain in place through the canary TXG 1 retention period (about 25 January 2027), and only the owner may lift it.
+- Fixed: budget reconciliation refuses to replace an unreadable previous reconcile record, stops when a local usage ledger is unreadable or has negative counters, and rejects negative Cloudflare usage values. RPO cadence pauses when usage counters are negative.
 - Upgrade: data, PITR snapshots and S3-only configs from `v0.1.3` remain compatible in both directions; see [Upgrading from v0.1.3](docs/examples.md#upgrading-from-v013-to-the-upcoming-014).
 - Added: experimental reverse migration from ZFS to S3/ZeroFS, retaining PITR history and saving entries omitted by PITR in an encrypted sidecar (#66).
 - Added: mixed S3/ZFS fleets with per-dataset `backend` and `zfs` settings; conflicting ZFS snapshot names get a `-rN` suffix (#67).

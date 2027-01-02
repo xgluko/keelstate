@@ -202,6 +202,7 @@ deletions are listed in `deleted`.
 | `epoch_mismatch` | 8 | The PITR ring starts ahead of the owner |
 | `epoch_moved` | 4 | The owner or ring epoch changed during the sweep |
 | `concurrent_change` | 4 | Other protected metadata changed |
+| `clock_skew` | 4 | Local clock is more than 120 seconds ahead of storage time, or storage time is unavailable; the segment was not deleted |
 | `r2_class_a_hard_limit` | 7 | A monthly Class A limit was reached |
 | `class_a_budget_exhausted` | 7 | Another Class A request would exceed `--max-class-a` |
 | `r2_usage_unavailable` | 7 | The sweeper could not check or record usage |
