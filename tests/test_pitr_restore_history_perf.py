@@ -113,13 +113,13 @@ class RestoreHistoryPerformanceTests(unittest.TestCase):
                         self.assertIn((st.st_dev, st.st_ino), synced, str(f))
             return real_rename(a, b)
 
-        real_syncfs = p._syncfs_tree
+        real_syncfs = p._syncfs_fd
         synced_fs = set()
 
-        def tracking_syncfs(path):
-            result = real_syncfs(path)
+        def tracking_syncfs(fd):
+            result = real_syncfs(fd)
             # syncfs() flushes every dirty file of the filesystem (sync(2)).
-            synced_fs.add(os.stat(path).st_dev)
+            synced_fs.add(os.fstat(fd).st_dev)
             return result
 
         def rename_or_syncfs(a, b):
@@ -132,7 +132,7 @@ class RestoreHistoryPerformanceTests(unittest.TestCase):
                         self.assertIn((st.st_dev, st.st_ino), synced, str(f))
             return real_rename(a, b)
 
-        with mock.patch.object(p.os, "fsync", side_effect=tracking),                 mock.patch.object(p, "_syncfs_tree", side_effect=tracking_syncfs),                 mock.patch.object(p.os, "rename", side_effect=rename_or_syncfs):
+        with mock.patch.object(p.os, "fsync", side_effect=tracking),                 mock.patch.object(p, "_syncfs_fd", side_effect=tracking_syncfs),                 mock.patch.object(p.os, "rename", side_effect=rename_or_syncfs):
             self.store.restore("latest", to_dir=str(dest))
         for f in self.src.rglob("*"):
             if f.is_file():
@@ -160,11 +160,17 @@ class RestoreHistoryPerformanceTests(unittest.TestCase):
         self.assertFalse(dest.exists())
         self.assertFalse(self.leftovers())
 
-        def fail_syncfs(path):
-            raise OSError(errno.EIO, "injected writeback failure")
+        calls = []
+        real_syncfs_fd = p._syncfs_fd
+
+        def fail_syncfs(fd):
+            calls.append(fd)
+            if len(calls) > 1:  # the first call probes availability before writing
+                raise OSError(errno.EIO, "injected writeback failure")
+            return real_syncfs_fd(fd)
 
         dest = self.root / "out-syncfs"
-        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True),                 mock.patch.object(p, "_syncfs_tree", side_effect=fail_syncfs):
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True),                 mock.patch.object(p, "_syncfs_fd", side_effect=fail_syncfs):
             with self.assertRaises(OSError) as cm:
                 self.store.restore("latest", to_dir=str(dest))
         self.assertEqual(cm.exception.errno, errno.EIO)

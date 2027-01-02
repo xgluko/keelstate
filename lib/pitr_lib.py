@@ -496,26 +496,35 @@ def _syncfs_reports_errors() -> bool:
     return version >= (5, 8)
 
 
-def _syncfs_tree(path: str) -> None:
-    """Flush every dirty file of the filesystem holding path (same guarantee as fsync on each file)."""
+def _syncfs_fd(fd: int) -> None:
+    """Flush every dirty file of the filesystem holding fd (same guarantee as fsync on each file).
+
+    The descriptor must have been opened before the files were written: Linux records the
+    filesystem error sequence at open, so a descriptor opened later can miss a writeback
+    error that another descriptor already observed.
+    """
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    if libc.syncfs(fd) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def _open_syncfs_fd(stage_dir: str) -> Optional[int]:
+    """Open the staging directory before writing and confirm syncfs() works on it.
+
+    Returns None when syncfs() is unavailable, so the caller keeps per-file fsync.
+    """
     try:
-        if libc.syncfs(fd) != 0:
-            err = ctypes.get_errno()
-            raise OSError(err, os.strerror(err), path)
-    finally:
+        fd = os.open(stage_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return None
+    try:
+        _syncfs_fd(fd)
+    except (AttributeError, OSError):
         os.close(fd)
-
-
-def _fsync_restored_files(stage_dir: str, manifest: Dict[str, Any]) -> None:
-    for fe in manifest["files"]:
-        fd = os.open(os.path.join(stage_dir, os.path.normpath(fe["path"])), os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        return None
+    return fd
 
 
 PARALLEL_RESTORE_MIN_FILES = 32
@@ -978,6 +987,8 @@ class _ChunkReader:
             self._stage_next()
 
     def _remember(self, k: Tuple[str, int, str], raw: bytes) -> bytes:
+        if k in self.cache:
+            return raw
         if self.size + len(raw) <= DECODED_CHUNK_CACHE_BYTES and len(self.cache) < 4096:
             self.cache[k] = raw
             self.size += len(raw)
@@ -990,7 +1001,7 @@ class _ChunkReader:
         predecoded = False
         raw: Any = None
         if self.ahead is not None:
-            if not self.ahead and self.refs is not None:
+            if not self.ahead and (self.refs is not None or self.staged is not None):
                 self._fill()
             if self.ahead:
                 expected_k, predecoded, raw = self.ahead.popleft()
@@ -2628,12 +2639,16 @@ class PitrStore:
             # Keep sequential synchronization on FUSE, where concurrent fsync
             # measurements were inconsistent across different restore sizes.
             syncfs_deferred = False
+            syncfs_fd: Optional[int] = None
             if (not verify_only and os.name == "posix"
                     and len(manifest["files"]) >= PARALLEL_RESTORE_MIN_FILES
                     and not _source_is_fuse(stage_dir)):
                 # One syncfs() flushes the whole staging filesystem and, since Linux 5.8,
                 # reports writeback errors, so it replaces the per-file fsync calls.
-                syncfs_deferred = _syncfs_reports_errors()
+                if _syncfs_reports_errors():
+                    # Open before any restored file is written (see _syncfs_fd).
+                    syncfs_fd = _open_syncfs_fd(stage_dir)
+                    syncfs_deferred = syncfs_fd is not None
                 if not syncfs_deferred:
                     try:
                         syncer = _RestoreSyncer()
@@ -2741,16 +2756,12 @@ class PitrStore:
                 syncer.close()
             if syncfs_deferred:
                 # Every restored file must be durable before the tree is published.
+                # Any failure here aborts the restore; nothing is published.
                 try:
-                    _syncfs_tree(stage_dir)
-                except AttributeError:
-                    # libc without syncfs(): fall back to fsync of every restored file.
-                    _fsync_restored_files(stage_dir, manifest)
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOSYS, errno.EPERM, errno.EINVAL):
-                        raise
-                    # syncfs unavailable: fall back to fsync of every restored file.
-                    _fsync_restored_files(stage_dir, manifest)
+                    _syncfs_fd(syncfs_fd)  # type: ignore[arg-type]
+                finally:
+                    os.close(syncfs_fd)  # type: ignore[arg-type]
+                    syncfs_fd = None
 
             dest = os.path.abspath(target_dir if promote else to_dir)  # type: ignore[arg-type]
             if not promote:
@@ -2809,6 +2820,9 @@ class PitrStore:
         except BaseException:
             if syncer is not None:
                 syncer.close()
+            if syncfs_fd is not None:
+                os.close(syncfs_fd)
+                syncfs_fd = None
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 

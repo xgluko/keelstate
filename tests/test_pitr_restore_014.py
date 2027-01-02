@@ -84,11 +84,16 @@ class RestoreFollowupTests(unittest.TestCase):
         self.store.snapshot(str(self.src))
         dest = self.root / "out"
         events = []
-        real_syncfs, real_rename = p._syncfs_tree, os.rename
+        real_syncfs, real_rename, real_open = p._syncfs_fd, os.rename, os.open
 
-        def syncfs(path):
+        def syncfs(fd):
             events.append("syncfs")
-            return real_syncfs(path)
+            return real_syncfs(fd)
+
+        def opener(path, *a, **k):
+            if ".keelstate-partial-" in str(path):
+                events.append("open-stage")
+            return real_open(path, *a, **k)
 
         def rename(a, b):
             if Path(b) == dest:
@@ -96,10 +101,16 @@ class RestoreFollowupTests(unittest.TestCase):
             return real_rename(a, b)
 
         with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
-                mock.patch.object(p, "_syncfs_tree", side_effect=syncfs), \
+                mock.patch.object(p, "_syncfs_fd", side_effect=syncfs), \
+                mock.patch.object(p.os, "open", side_effect=opener), \
                 mock.patch.object(p.os, "rename", side_effect=rename):
             self.store.restore("latest", to_dir=str(dest))
-        self.assertEqual(events, ["syncfs", "rename"])
+        # Descriptor opened and probed before writing, final flush before publication.
+        # Descriptor opened and probed before writing, final flush before publication.
+        self.assertEqual(events[:2], ["open-stage", "syncfs"])
+        self.assertEqual(events[-1], "rename")
+        self.assertLess(max(i for i, e in enumerate(events) if e == "syncfs"), len(events) - 1)
+        self.assertEqual(events.count("syncfs"), 2)
 
     def test_syncfs_unavailable_falls_back_to_fsync_of_every_file(self):
         self.small_files()
@@ -109,7 +120,7 @@ class RestoreFollowupTests(unittest.TestCase):
             synced = set()
             real_fsync, real_rename = os.fsync, os.rename
 
-            def unavailable(path, err=err):
+            def unavailable(fd, err=err):
                 raise OSError(err, "syncfs unavailable")
 
             def tracking(fd):
@@ -127,7 +138,7 @@ class RestoreFollowupTests(unittest.TestCase):
                 return real_rename(a, b)
 
             with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
-                    mock.patch.object(p, "_syncfs_tree", side_effect=unavailable), \
+                    mock.patch.object(p, "_syncfs_fd", side_effect=unavailable), \
                     mock.patch.object(p.os, "fsync", side_effect=tracking), \
                     mock.patch.object(p.os, "rename", side_effect=rename):
                 self.store.restore("latest", to_dir=str(dest))
@@ -139,20 +150,52 @@ class RestoreFollowupTests(unittest.TestCase):
         self.store.snapshot(str(self.src))
         dest = self.root / "out"
 
-        def fail(path):
-            raise OSError(errno.EIO, "injected writeback failure")
+        calls = []
+        real = p._syncfs_fd
 
+        def fail(fd):
+            calls.append(fd)
+            if len(calls) > 1:  # the first call probes availability before writing
+                raise OSError(errno.EIO, "injected writeback failure")
+            return real(fd)
+
+        before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
         with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
-                mock.patch.object(p, "_syncfs_tree", side_effect=fail):
+                mock.patch.object(p, "_syncfs_fd", side_effect=fail):
             with self.assertRaises(OSError):
                 self.store.restore("latest", to_dir=str(dest))
+        self.assertEqual(len(calls), 2)
         self.assertFalse(dest.exists())
         self.assertFalse(self.leftovers())
+        if before is not None:
+            self.assertLessEqual(len(os.listdir("/proc/self/fd")), before)
+
+    def test_syncfs_descriptor_is_opened_before_files_are_written(self):
+        self.small_files()
+        self.store.snapshot(str(self.src))
+        order = []
+        real_open_syncfs, real_open = p._open_syncfs_fd, open
+
+        def open_syncfs(stage_dir):
+            order.append("syncfs-fd")
+            return real_open_syncfs(stage_dir)
+
+        def tracked_open(path, mode="r", *a, **k):
+            if "w" in mode and ".keelstate-partial-" in str(path):
+                order.append("write")
+            return real_open(path, mode, *a, **k)
+
+        with mock.patch.object(p, "_syncfs_reports_errors", return_value=True), \
+                mock.patch.object(p, "_open_syncfs_fd", side_effect=open_syncfs), \
+                mock.patch("builtins.open", side_effect=tracked_open):
+            self.store.restore("latest", to_dir=str(self.root / "out"))
+        self.assertEqual(order[0], "syncfs-fd")
+        self.assertIn("write", order)
 
     def test_verify_only_never_syncs(self):
         self.small_files()
         self.store.snapshot(str(self.src))
-        with mock.patch.object(p, "_syncfs_tree", side_effect=AssertionError("verify-only synced")):
+        with mock.patch.object(p, "_syncfs_fd", side_effect=AssertionError("verify-only synced")):
             self.assertTrue(self.store.restore("latest", verify_only=True)["verified"])
 
     def test_kernel_gate_requires_linux_5_8(self):
